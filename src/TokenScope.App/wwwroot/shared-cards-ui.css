@@ -1,0 +1,230 @@
+/* Shared cards extend the original balance and usage styles. Keep the OpenAI
+   dashboard's own sizing, including its compact container queries, untouched. */
+:where(.ts-hero-card, .ts-provider-row) { --series: var(--accent); }
+:where(.ts-hero-card, .ts-provider-row):where([data-provider="openai"]) { --series: var(--series-openai, var(--model-1)); }
+:where(.ts-hero-card, .ts-provider-row):where([data-provider="anthropic"]) { --series: var(--series-anthropic, var(--model-2)); }
+:where(.ts-hero-card, .ts-provider-row):where([data-provider="google"]) { --series: var(--series-google, var(--model-3)); }
+
+.ts-balance-overview, .ts-hero-card, .ts-usage-card, .ts-usage-popover {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+.balance-overview.ts-balance-overview {
+  padding: 0;
+  border: 0;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+.ts-balance-overview .balance-meter {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  min-width: 0;
+  gap: 9px;
+}
+.ts-balance-overview .balance-meter strong { font-size: calc(19px * var(--ui-scale)); }
+.ts-balance-overview .balance-reset { text-align: end; }
+.ts-balance-overview .balance-reset b { font-size: var(--fs-num-sm); }
+
+.balance-dial.ts-balance-ring {
+  flex: none;
+  width: 45px;
+  height: 45px;
+  stroke-width: 4.5;
+  stroke-linecap: round;
+}
+.ts-balance-ring[width="44"] { width: 44px; height: 44px; }
+/* The original last-child rule also matches a lone track at zero or in a gap.
+   Even in a low meter the empty track must not look like a full amber ring. */
+.balance-dial.ts-balance-ring circle.ts-ring-track:only-child,
+.balance-dial.ts-balance-ring .ts-ring-track { stroke: var(--line-strong); }
+.balance-dial.ts-balance-ring .ts-ring-value { stroke: var(--accent); }
+.balance-dial.ts-balance-ring.low .ts-ring-value { stroke: var(--warning); }
+.balance-dial.ts-balance-ring[data-state="aged"] .ts-ring-value { stroke: var(--subtle); }
+.ts-balance-ring[data-state="gap"] .ts-ring-track { stroke-dasharray: 3 7; }
+.ts-balance-ring[data-state="withdrawn"] path { stroke: var(--subtle); }
+
+.balance-spotlight:has(> .ts-hero-card) {
+  width: 100%;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, calc(192px * var(--ui-scale))), 1fr));
+  gap: var(--space-3);
+}
+.balance-feature.ts-hero-card {
+  container-type: inline-size;
+  padding: 12px 14px;
+  background:
+    linear-gradient(120deg, color-mix(in srgb, var(--text) 2%, transparent), transparent 50%),
+    color-mix(in srgb, var(--series) 6%, var(--card-solid));
+}
+.ts-hero-card h3 {
+  margin: 0;
+  gap: 5px 9px;
+  font-size: calc(15px * var(--ui-scale));
+  line-height: 1.25;
+  font-weight: 680;
+}
+.ts-hero-card h3 .model-dot { flex: none; }
+.ts-hero-card h3 > span:first-of-type { min-width: 0; }
+.ts-provider-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-self: start;
+  inline-size: fit-content;
+  max-width: 100%;
+  padding: 2px 8px;
+  border: 1px solid color-mix(in srgb, var(--series, var(--accent)) 35%, var(--line));
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--series, var(--accent)) 9%, transparent);
+  color: var(--text);
+  font-size: var(--fs-caption);
+  line-height: 1.35;
+  font-weight: 600;
+}
+.ts-hero-card h3 .ts-provider-pill { margin-inline-start: auto; }
+.ts-hero-reading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  margin-block: 9px 4px;
+}
+.ts-hero-card .balance-forecast { margin: 0; min-width: 0; }
+.ts-hero-card .balance-primary {
+  font-size: calc(clamp(24px, 13cqi, 29px) * var(--ui-scale));
+  font-weight: 680;
+  line-height: 1.17;
+  letter-spacing: -.028em;
+}
+.ts-hero-card .balance-forecast .ts-hero-sub {
+  margin-block: 2px;
+  font-size: var(--fs-body);
+  font-weight: 550;
+  color: var(--text);
+}
+.ts-hero-card .balance-total { gap: 3px 6px; align-items: baseline; }
+.ts-hero-card .balance-full { font-size: var(--fs-num-sm); }
+.ts-hero-status, .ts-usage-coverage { font-size: var(--fs-caption); line-height: 1.45; color: var(--muted); }
+
+/* One strip, five periods. Only the two daily cards carry inline tables. */
+.ts-usage-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1.1fr)) repeat(3, minmax(0, 1fr));
+  gap: var(--space-2);
+  align-items: start;
+}
+.ts-usage-card {
+  container-type: inline-size;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  background: color-mix(in srgb, var(--text) 1.5%, transparent);
+  text-align: start;
+  line-height: 1.35;
+  font-size: var(--fs-caption);
+}
+.ts-usage-card .ts-usage-label { color: var(--subtle); letter-spacing: .02em; }
+.ts-usage-card .ts-usage-value {
+  margin: 0;
+  font-size: calc(clamp(22px, 17cqi, 28px) * var(--ui-scale));
+  font-weight: 700;
+  letter-spacing: -.015em;
+  line-height: 1.2;
+  color: var(--text);
+}
+.ts-usage-card :is(span, strong, small):not(.sr-only) { overflow: visible; white-space: normal; overflow-wrap: anywhere; }
+.ts-usage-card .ts-usage-delta, .ts-usage-popover .ts-usage-delta {
+  margin: 0;
+  color: var(--sem-warn-text);
+  font-size: var(--fs-caption);
+  line-height: 1.4;
+}
+.ts-usage-exact { display: block; color: var(--muted); font-size: var(--fs-caption); }
+.ts-usage-card:has(.ts-provider-list), .ts-usage-trigger:has(.ts-usage-exact, .ts-usage-delta) { align-self: stretch; }
+.ts-usage-trigger:is(:hover, :focus-visible, .active, [aria-expanded="true"]) {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 7%, var(--card-solid));
+}
+.ts-usage-trigger:focus-visible { outline: 2px solid var(--accent-2); outline-offset: 2px; }
+.ts-usage-card .ts-usage-action {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  padding-top: 7px;
+  margin-top: auto;
+  border-top: 1px solid var(--line);
+  color: var(--accent);
+  font-weight: 600;
+}
+.ts-usage-action::after {
+  content: "";
+  flex: none;
+  width: 6px;
+  height: 6px;
+  margin: 0 3px 3px;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(45deg);
+}
+.ts-usage-trigger[aria-expanded="true"] .ts-usage-action::after { transform: translateY(3px) rotate(225deg); }
+
+/* An inline disclosure by default, so the enclosing card never clips a row. */
+.ts-usage-popover {
+  grid-column: 1 / -1;
+  padding: 12px 14px;
+  border: 1px solid var(--line-strong);
+  border-radius: 11px;
+  background: linear-gradient(115deg, rgba(var(--accent-rgb), .07), transparent 55%), var(--card-solid);
+  font-size: var(--fs-body);
+}
+.ts-usage-popover header { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 12px; }
+.ts-usage-popover h3, .ts-usage-popover header strong { margin: 0; font-size: var(--fs-num-sm); }
+.ts-usage-coverage { margin: 6px 0 0; }
+.ts-provider-list { margin-top: 4px; border-top: 1px solid var(--line); }
+.ts-provider-row :is(th, td) {
+  padding: 2px 0;
+  border: 0;
+  font-size: var(--fs-caption);
+  line-height: 1.4;
+  letter-spacing: 0;
+  color: var(--muted);
+  font-weight: 500;
+}
+.ts-provider-row:first-child :is(th, td) { padding-top: 6px; }
+.ts-provider-row th { text-align: start; }
+.ts-provider-row td { padding-inline-start: 5px; text-align: end; }
+.ts-provider-row b { color: var(--text); font-weight: 650; }
+.ts-provider-row i.model-dot { width: 6px; height: 6px; border-radius: 50%; margin-right: 5px; }
+.ts-usage-popover .ts-provider-row :is(th, td) { padding-block: 6px; font-size: var(--fs-body); }
+.ts-usage-popover .ts-provider-row + .ts-provider-row { border-top: 1px solid var(--line); }
+.ts-usage-share { display: inline-block; min-width: 4.5em; margin-inline-start: 8px; color: var(--muted); }
+
+@container (width < 710px) {
+  .ts-usage-grid { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+  .ts-usage-grid > .ts-usage-card { grid-column: span 2; }
+  .ts-usage-grid > .ts-usage-card:is([data-period="today"], [data-period="yesterday"]) { grid-column: span 3; }
+}
+@container (width < 420px) {
+  .ts-usage-grid > .ts-usage-card { grid-column: span 3; }
+  .ts-usage-grid > .ts-usage-card[data-period="all"] { grid-column: 1 / -1; }
+}
+@container (width < 300px) {
+  .ts-usage-grid { grid-template-columns: minmax(0, 1fr); }
+  .ts-usage-grid > .ts-usage-card[data-period] { grid-column: 1 / -1; }
+}
+:root[data-theme="light"] .ts-hero-card { --ink: color-mix(in srgb, var(--series) 42%, var(--text)); }
+:root[data-theme="high-contrast"] :is(.ts-hero-card, .ts-usage-card, .ts-usage-popover, .ts-provider-pill) {
+  --ink: var(--text);
+  border-color: currentColor;
+  background: var(--card-solid);
+}
+:root[data-theme="high-contrast"] .ts-usage-trigger:is(:hover, :focus-visible, .active, [aria-expanded="true"]) {
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}

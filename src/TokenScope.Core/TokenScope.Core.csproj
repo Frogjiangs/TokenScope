@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <RuntimeIdentifiers>win-x64</RuntimeIdentifiers>
+    <!-- Count each response once by default. An explicit -p:CodexUsageLedgerGeneration=1
+         selects the original cumulative ledger and its separate calibration archive. -->
+    <CodexUsageLedgerGeneration Condition="'$(CodexUsageLedgerGeneration)' == ''">2</CodexUsageLedgerGeneration>
+    <DefineConstants Condition="'$(CodexUsageLedgerGeneration)' == '2'">$(DefineConstants);CODEX_RESPONSE_LEDGER_V2</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Data.Sqlite" Version="8.0.29" />
+    <PackageReference Include="SQLitePCLRaw.bundle_e_sqlite3" Version="2.1.12" />
+    <PackageReference Include="ZstdSharp.Port" Version="0.8.8" />
+  </ItemGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <Compile Remove="Storage/TelemetryRepository.ForecastSource.cs" Condition="!Exists('Storage/TelemetryRepository.QuotaForecastV2.cs')" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,886 @@
+/* The base owns the overview tracks. Provider pages own their complete grids.
+   Keep the shell's column widths, gutters, mobile flow and hidden state. */
+html[data-ui-variant="v2"] #overview-dashboard,
+html[data-slot-variant-anthropic="v2"] #anthropic-view,
+html[data-slot-variant-google="v2"] #google-view {
+  grid-template-rows: none;
+  grid-auto-rows: auto;
+  row-gap: var(--grid-gap);
+  align-items: stretch;
+  @media (901px <= width < 1360px) { margin-block-start: 18px; }
+
+  & > [data-slot] {
+    min-inline-size: 0;
+    min-block-size: 0;
+    block-size: auto;
+    align-self: start;
+    font-variant-numeric: tabular-nums;
+  }
+  & > [data-slot="r1a"] { grid-area: 1 / 1 / 2 / -1; }
+  & > [data-slot="r1b"] { grid-area: 2 / 1 / 3 / -1; }
+  & > [data-slot="r2a"] { grid-area: 3 / 1 / 4 / 7; align-self: stretch; }
+  & > [data-slot="r2b"] { grid-area: 3 / 7 / 4 / -1; align-self: stretch; }
+}
+
+/* On the overview each chart takes a full-width row of its own and expands
+   equally to fill the remaining viewport height (zero dead bottom void on
+   portrait monitors). Provider pages keep the side-by-side pair set above. */
+html[data-ui-variant="v2"] #overview-dashboard {
+  min-block-size: calc(100dvh - 88px);
+  grid-template-rows: auto auto minmax(310px, 1fr) minmax(310px, 1fr);
+  margin-block-end: 12px;
+  & > [data-slot="r2a"] { grid-area: 3 / 1 / 4 / -1; align-self: stretch; display: flex; flex-direction: column; }
+  & > [data-slot="r2b"] { grid-area: 4 / 1 / 5 / -1; align-self: stretch; display: flex; flex-direction: column; }
+}
+
+/* The overview has no in-page anchor bar; its slots link to the sections
+   below. The bar and its narrow-screen toggle take 0px and no pointer (and,
+   where supported, leave the tab order). Other suppliers keep both. */
+html[data-ui-variant="v2"] body[data-provider="overview"] :is(#dashboard-nav, #nav-toggle) {
+  block-size: 0;
+  min-block-size: 0;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  overflow: hidden;
+  box-shadow: none;
+  pointer-events: none;
+  interactivity: inert;
+}
+
+html[data-ui-variant="v2"] #overview-dashboard > .glance-below {
+  grid-area: 4 / 1 / 5 / -1;
+  align-self: end;
+  block-size: 0;
+  min-block-size: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  overflow: hidden;
+  pointer-events: none;
+  interactivity: inert;
+}
+
+/* Only an opted-in slot receives these metrics, even on a different base. */
+html[data-slot-variant-hero="v2"] #overview-dashboard > #ov-r1a,
+html[data-slot-variant-usage="v2"] #overview-dashboard > #ov-r1b,
+html[data-slot-variant-quota="v2"] #overview-dashboard > #ov-r2a,
+html[data-slot-variant-flow="v2"] #overview-dashboard > #ov-r2b,
+html[data-slot-variant-anthropic="v2"] #anthropic-view > #an-r1a,
+html[data-slot-variant-anthropic="v2"] #anthropic-view > #an-r1b,
+html[data-slot-variant-anthropic="v2"] #anthropic-view > #an-r2a,
+html[data-slot-variant-anthropic="v2"] #anthropic-view > #an-r2b,
+html[data-slot-variant-google="v2"] #google-view > #gg-r1a,
+html[data-slot-variant-google="v2"] #google-view > #gg-r1b,
+html[data-slot-variant-google="v2"] #google-view > #gg-r2a,
+html[data-slot-variant-google="v2"] #google-view > #gg-r2b {
+  --v2-pad: 18px;
+  --v2-inset: 14px;
+  --v2-zone-gap: 32px;
+  --v2-gap: 12px;
+  --v2-period-gap: 12px;
+  --v2-hero: 28px;
+  --v2-usage: 28px;
+  padding: var(--v2-pad);
+  font-size: var(--fs-body);
+  font-variant-numeric: tabular-nums;
+
+  @media (min-width: 1700px) {
+    --v2-pad: 24px;
+    --v2-inset: 16px;
+    --v2-zone-gap: 40px;
+    --v2-gap: 14px;
+    --v2-period-gap: 14px;
+    --v2-hero: 29px;
+  }
+  @media (min-width: 2100px) {
+    --v2-zone-gap: 48px;
+    --v2-gap: 16px;
+    --v2-period-gap: 16px;
+  }
+  @media (width < 1360px) {
+    --v2-pad: 16px;
+    --v2-inset: 12px;
+    --v2-zone-gap: 24px;
+    --v2-gap: 10px;
+    --v2-period-gap: 10px;
+    --v2-hero: 26px;
+    --v2-usage: 26px;
+  }
+  @media (max-width: 1100px) { --v2-gap: 12px; }
+  @media (max-width: 600px) {
+    --v2-pad: 12px;
+    --v2-zone-gap: 20px;
+  }
+
+  & > .card-head {
+    display: flex;
+    flex-flow: row wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin: 0 0 12px;
+  }
+  & h2 { margin: 0; font-size: 18px; font-weight: 680; line-height: 1.25; }
+  & .glance-body { min-inline-size: 0; font-size: var(--fs-body); line-height: 1.4; }
+  & :is(small, .supplier-glance-note, .glance-gap, .glance-caption, .plot-readout, .chart-legend) {
+    font-size: var(--fs-caption);
+  }
+  & .v2-context {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px 16px;
+    color: var(--muted);
+    font-size: var(--fs-caption);
+  }
+  & .v2-context a { color: var(--accent-2); text-underline-offset: 3px; }
+  @media (pointer: coarse) {
+    & .v2-context a { display: inline-flex; align-items: center; min-block-size: 40px; }
+  }
+  & :is(a, button, [tabindex]):focus-visible { outline: 2px solid var(--accent-2); outline-offset: 2px; }
+  & button { min-block-size: 40px; }
+  & :is(button, .ts-hero-card) { transition: border-color 120ms, background-color 120ms; }
+  & [data-live] { opacity: 1; transition: none; }
+  @media (prefers-reduced-motion: reduce) {
+    & :is(button, .ts-hero-card) { transition: none; }
+  }
+}
+
+/* The original glass, model series and low / gap / withdrawn dials come from
+   the shared cards. Only their hierarchy and available space change here. */
+html[data-slot-variant-hero="v2"] #overview-dashboard > #ov-r1a,
+html[data-slot-variant-anthropic="v2"] #anthropic-view > #an-r1a,
+html[data-slot-variant-google="v2"] #google-view > #gg-r1a {
+  container: v2-hero / inline-size;
+  & .balance-spotlight {
+    display: grid;
+    width: 100%;
+    min-inline-size: 0;
+    gap: var(--v2-gap);
+    align-items: start;
+  }
+  & .ts-balance-overview {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    align-content: start;
+    gap: 6px;
+  }
+  & .balance-meter {
+    grid-template-columns: 45px minmax(0, 1fr);
+    align-items: center;
+    gap: 9px;
+  }
+  & .balance-dial.ts-balance-ring { width: 45px; height: 45px; flex: none; }
+  & .balance-meter strong { font-size: 16px; font-weight: 680; line-height: 1.25; }
+  & .balance-meter span { color: var(--muted); line-height: 1.35; }
+  & .balance-reset {
+    display: flex;
+    align-items: baseline;
+    gap: 2px 6px;
+    flex-wrap: wrap;
+    text-align: start;
+    line-height: 1.35;
+  }
+  & :is(.balance-meter, .balance-reset, .balance-total, .balance-forecast) span { font-size: var(--fs-caption); }
+  & :is(.balance-reset b, .balance-total .balance-full) { font-size: var(--fs-num-sm); }
+  & .balance-feature.ts-hero-card { padding: var(--v2-inset); border-radius: 11px; }
+  & .ts-hero-card h3 {
+    display: flex;
+    align-items: center;
+    gap: 5px 9px;
+    font-size: 15px;
+    line-height: 1.25;
+    font-weight: 680;
+  }
+  & .ts-hero-card .ts-hero-reading { margin-block: 9px 4px; }
+  & .ts-hero-card .balance-forecast { margin: 0; }
+  & .ts-hero-card .balance-forecast > span { color: var(--subtle); }
+  & .ts-hero-card .balance-primary {
+    font-size: var(--v2-hero);
+    line-height: 1.17;
+    letter-spacing: -.028em;
+    font-weight: 680;
+    color: var(--text);
+    text-wrap: pretty;
+  }
+  & .v2-unmapped .ts-hero-card .balance-primary {
+    font-size: 18px;
+    font-weight: 600;
+    color: var(--muted);
+    letter-spacing: normal;
+  }
+  & .ts-hero-card .balance-total { align-items: baseline; gap: 3px 6px; }
+  & .ts-hero-card .balance-full { min-inline-size: 0; line-height: 1.4; }
+  & .ts-hero-status { margin: 6px 0 0; font-size: var(--fs-caption); line-height: 1.45; }
+
+  & .v2-native-pools .balance-meter strong,
+  & .v2-pool-links .balance-meter strong {
+    font-size: 26px;
+    line-height: 1.17;
+    letter-spacing: -.02em;
+  }
+  & .v2-native-pools {
+    display: grid;
+    container: v2-pools / inline-size;
+    gap: 12px;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
+    align-items: start;
+    margin-block-start: 12px;
+  }
+  & .v2-native-pools > .ts-balance-overview {
+    padding: var(--v2-inset);
+    border: 1px solid var(--line);
+    border-radius: 11px;
+    background: color-mix(in srgb, var(--text) 1.5%, transparent);
+  }
+  @container v2-pools (width >= 440px) {
+    & .v2-native-pools > .ts-balance-overview:only-child {
+      grid-template-columns: minmax(0, 1fr) auto;
+      align-items: center;
+      gap: 16px;
+      & .balance-reset { flex-direction: column; align-items: end; }
+    }
+  }
+  & :is(p.v2-native-note, p.v2-empty) {
+    margin: 12px 0 0;
+    font-size: var(--fs-body);
+    line-height: 1.45;
+    color: var(--muted);
+  }
+}
+
+html[data-slot-variant-hero="v2"] #overview-dashboard > #ov-r1a {
+  & .v2-showcase {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    align-items: start;
+    gap: var(--v2-zone-gap);
+  }
+  & .v2-zone { position: relative; min-inline-size: 0; --v2-count: 1; }
+  & .v2-zone + .v2-zone::before {
+    content: "";
+    position: absolute;
+    inset: calc(var(--v2-zone-gap) / -2) 4px auto;
+    block-size: 1px;
+    background: var(--line-strong);
+  }
+  & .v2-brand-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 3px 10px;
+    margin-block-end: 10px;
+    font-size: var(--fs-caption);
+    color: var(--subtle);
+  }
+  & .v2-brand-head h3 {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 680;
+    line-height: 1.25;
+    color: var(--text);
+  }
+  & .balance-spotlight {
+    grid-template-columns: repeat(var(--v2-count), minmax(0, 1fr));
+    align-items: stretch;
+  }
+  & .v2-model-group {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px var(--v2-gap);
+    min-inline-size: 0;
+  }
+  & .v2-model-group > .ts-balance-overview { grid-column: 1 / -1; align-self: center; }
+  & :is(.v2-unit, .v2-pool-links a) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    min-inline-size: 0;
+    border-radius: 11px;
+    color: var(--text);
+    text-decoration: none;
+  }
+  & .v2-unit:is(:hover, :focus-visible) .ts-hero-card { border-color: var(--series); }
+  & .v2-pool-links {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    align-self: center;
+    gap: 8px;
+  }
+  & .v2-pool-links a + a {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 2px 8px;
+    padding-block-start: 6px;
+    border-block-start: 1px solid var(--line);
+    border-radius: 0;
+    overflow-wrap: anywhere;
+    & small { grid-column: 1 / -1; color: var(--muted); }
+  }
+  & .v2-pool-links a:is(:hover, :focus-visible) span { color: var(--text); }
+
+  @container v2-hero (width >= 560px) {
+    & [data-brand="openai"] { --v2-count: 2; }
+    & [data-brand="anthropic"] { --v2-count: 3; }
+    & .v2-model-group {
+      grid-row: span 2;
+      grid-template-rows: subgrid;
+      grid-template-columns: subgrid;
+    }
+    & .v2-pair { grid-column: span 2; }
+    & .v2-pair > .ts-balance-overview {
+      grid-template-columns: minmax(0, 1fr) auto;
+      align-items: center;
+      gap: 10px;
+      & .balance-reset { flex-direction: column; align-items: end; }
+    }
+    & [data-brand="google"] .v2-model-group:not(.v2-no-pool) {
+      grid-row: auto;
+      grid-template-rows: auto;
+      grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+      align-items: center;
+    }
+    & .v2-no-pool .v2-unit { grid-row: 1 / -1; }
+  }
+  @media (width > 1100px) {
+    @container v2-hero (width >= 1000px) {
+      /* Shared brand, meter and model tracks keep all six cards aligned
+         even when a native pool label or a tied reset needs another line. */
+      & .v2-showcase {
+        grid-template-columns: minmax(0, 37fr) minmax(0, 45fr) minmax(0, 18fr);
+        align-items: stretch;
+        row-gap: 10px;
+      }
+      & .v2-zone {
+        display: grid;
+        grid-row: span 3;
+        grid-template-rows: subgrid;
+        grid-template-columns: minmax(0, 1fr);
+      }
+      & .v2-brand-head { margin: 0; }
+      & .balance-spotlight, & [data-brand="google"] .v2-model-group:not(.v2-no-pool) {
+        grid-row: span 2;
+        grid-template-rows: subgrid;
+        row-gap: 10px;
+        align-items: stretch;
+      }
+      & [data-brand="google"] .v2-model-group:not(.v2-no-pool) { grid-template-columns: subgrid; }
+      & .v2-zone + .v2-zone::before {
+        inset: 4px auto 4px calc(var(--v2-zone-gap) / -2);
+        block-size: auto;
+        inline-size: 1px;
+      }
+    }
+  }
+}
+
+/* Six exact periods, each with its verified total. Both strips share this
+   card frame; each slot below sets its own period grid. */
+html[data-slot-variant-usage="v2"] #overview-dashboard > #ov-r1b,
+html[data-slot-variant-google="v2"] #google-view > #gg-r1b {
+  container: v2-usage / inline-size;
+  width: auto;
+  margin: 0;
+  justify-self: stretch;
+  background: linear-gradient(115deg, rgba(var(--accent-rgb), .09), transparent 34%), var(--card);
+  @media (max-width: 900px) { margin-block-end: 12px; }
+
+  & .ts-usage-grid {
+    display: grid;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: var(--v2-period-gap);
+    align-items: stretch;
+    margin: 0;
+  }
+  & .ts-usage-card {
+    grid-column: auto;
+    min-inline-size: 0;
+    padding: 10px 12px;
+    gap: 4px;
+    border: 1px solid var(--line);
+    border-radius: 11px;
+    text-align: start;
+  }
+  & .ts-usage-card :is(.ts-usage-label, .ts-usage-value, small:not(.sr-only)) {
+    min-inline-size: 0;
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+    overflow-wrap: anywhere;
+  }
+  & .ts-usage-card .ts-usage-value {
+    margin: 0;
+    font-size: clamp(20px, 14cqi, 26px);
+    line-height: 1.2;
+    font-weight: 700;
+    text-align: start;
+    color: var(--text);
+  }
+  & .ts-usage-label { font-size: var(--fs-body); font-weight: 600; color: var(--muted); }
+  & .ts-usage-card :is(.ts-usage-exact, .ts-usage-coverage, .ts-usage-delta) {
+    margin: 0;
+    font-size: var(--fs-caption);
+    line-height: 1.4;
+  }
+  & .ts-usage-card .ts-usage-delta { color: var(--sem-warn-text); }
+}
+
+/* The Google page keeps its wider single-provider period cards. */
+html[data-slot-variant-google="v2"] #google-view > #gg-r1b {
+  @container v2-usage (720px <= width < 1260px) {
+    & .ts-usage-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  }
+  @container v2-usage (440px <= width < 720px) {
+    & .ts-usage-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @container v2-usage (width < 440px) {
+    & .ts-usage-grid { grid-template-columns: minmax(0, 1fr); }
+  }
+}
+
+/* The overview adds an OpenAI estimate only when it is positive, and
+   "+估 X (OpenAI)" stays on one line. */
+html[data-slot-variant-usage="v2"] #overview-dashboard > #ov-r1b .ts-usage-card small.ts-usage-delta {
+  white-space: nowrap;
+}
+html[data-theme="light"][data-slot-variant-usage="v2"] #overview-dashboard > #ov-r1b .ts-usage-delta {
+  color: #b45309;
+}
+
+/* The overview band stays ONE generous row of six period cards across desktop
+   and portrait monitors (>= 860px). Each card stacks its period title cleanly
+   above a prominent bold total, followed by a crisp proportion bar and spacious
+   4-row provider breakdown (dot + amount left, share % right). */
+html[data-slot-variant-usage="v2"] #overview-dashboard > #ov-r1b {
+  padding: 16px 18px;
+
+  & > .card-head { gap: 6px 14px; margin-block-end: 12px; }
+  & .v2-usage-legend {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 2px 14px;
+    margin-inline-end: auto;
+    color: var(--muted);
+    font-size: var(--fs-caption);
+    line-height: 1.4;
+  }
+  & .v2-usage-legend > span { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+  & [data-provider="openai"] { --series: var(--series-openai); }
+  & [data-provider="anthropic"] { --series: var(--series-anthropic); }
+  & [data-provider="google"] { --series: var(--series-google); }
+  & [data-provider="deepseek"] { --series: var(--series-deepseek, #5186f8); }
+  & :is(.v2-usage-legend, .v2-usage-part) .model-dot { margin: 0; border-radius: 50%; }
+  & .v2-usage-legend .model-dot { inline-size: 8px; block-size: 8px; }
+
+  & .ts-usage-grid { grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 10px; }
+  & .ts-usage-card { container: v2-period / inline-size; padding: 14px 13px; gap: 10px; }
+  & .v2-usage-top {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
+    line-height: 1.2;
+  }
+  & .v2-usage-top > .ts-usage-label {
+    margin-inline-end: 0;
+    font-size: var(--fs-body);
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  & .ts-usage-card .ts-usage-value {
+    font-size: clamp(20px, 14.5cqi, 26px);
+    line-height: 1.15;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    white-space: nowrap;
+  }
+  & .ts-usage-card .ts-usage-delta { line-height: 1.3; }
+  /* When only some cards carry a note, bars and providers still line up. */
+  & .v2-share-bar {
+    display: flex;
+    gap: 2px;
+    block-size: 6px;
+    margin-block-start: auto;
+    border-radius: 999px;
+    overflow: hidden;
+    background: var(--line);
+    & > i { display: block; min-inline-size: 3px; border-radius: 999px; background: var(--series); }
+  }
+  /* Generous 4-row breakdown inside each card: dot + amount left, share right. */
+  & .v2-usage-parts {
+    display: flex;
+    flex-flow: column nowrap;
+    gap: 6px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+  & .v2-usage-part {
+    display: grid;
+    grid-template-columns: 7px auto minmax(0, 1fr);
+    align-items: center;
+    column-gap: 6px;
+    min-inline-size: 0;
+    font-size: var(--fs-body);
+    line-height: 1.35;
+    white-space: nowrap;
+    & > .model-dot { grid-area: 1 / 1; inline-size: 7px; block-size: 7px; }
+    & > b { grid-area: 1 / 2; font-weight: 650; color: var(--text); }
+    & > .v2-usage-pct {
+      grid-area: 1 / 3;
+      justify-self: end;
+      overflow: visible;
+      color: var(--muted);
+      font-size: var(--fs-caption);
+      letter-spacing: 0;
+      white-space: nowrap;
+    }
+  }
+
+  /* Only drop below 6-across on very narrow tablet/phone widths. */
+  @container v2-usage (560px <= width < 860px) {
+    & .ts-usage-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+  }
+  @container v2-usage (width < 560px) {
+    & > .card-head { flex-wrap: wrap; }
+    & .v2-usage-legend { flex-basis: 100%; margin-inline-end: 0; }
+    & .ts-usage-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  }
+  @container v2-usage (width < 400px) {
+    & .ts-usage-grid { grid-template-columns: minmax(0, 1fr); }
+  }
+  @container v2-period (width < 138px) {
+    & .ts-usage-card small.ts-usage-delta { white-space: normal; }
+    & .v2-usage-part { column-gap: 4px; white-space: normal; }
+  }
+}
+
+/* The two accounts are peers. The pressed account owns the ledger and charts. */
+html[data-slot-variant-anthropic="v2"] #anthropic-view > #an-r1a {
+  & .v2-twins {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: stretch;
+    gap: 12px 20px;
+  }
+  & .v2-account { min-inline-size: 0; }
+  & button[data-slot-account] {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px 12px;
+    flex-wrap: wrap;
+    width: 100%;
+    padding: 8px var(--v2-inset);
+    margin-block-end: 12px;
+    border: 1px solid var(--line-strong);
+    border-radius: 11px;
+    background: var(--card-solid);
+    color: var(--text);
+    font-size: 16px;
+    font-weight: 680;
+    text-align: start;
+    cursor: pointer;
+  }
+  & button[data-slot-account][aria-pressed="true"] {
+    border-color: var(--series-anthropic);
+    box-shadow: inset 0 0 0 1px var(--series-anthropic);
+    background: color-mix(in srgb, var(--series-anthropic) 6%, var(--card-solid));
+  }
+  & .v2-account > .balance-spotlight {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 214px), 1fr));
+    align-items: stretch;
+  }
+  @container v2-hero (width < 900px) {
+    & .v2-twins { grid-template-columns: minmax(0, 1fr); }
+  }
+  @container v2-hero (width >= 900px) {
+    & .v2-account {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      grid-row: span 3;
+      grid-template-rows: subgrid;
+    }
+    & button[data-slot-account], & .v2-native-pools { margin-block: 0; }
+    & .v2-native-pools { align-items: stretch; }
+  }
+}
+
+html[data-slot-variant-anthropic="v2"] #anthropic-view > #an-r1b {
+  container: v2-ledger / inline-size;
+  & .v2-ledger {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: clamp(20px, 4cqi, 60px);
+    align-items: center;
+  }
+  & strong.v2-ledger-value {
+    display: block;
+    margin-block-start: 8px;
+    font-size: var(--v2-usage);
+    line-height: 1.2;
+    letter-spacing: -.015em;
+    font-weight: 700;
+    color: var(--text);
+  }
+  & .v2-model-list {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 440px), 1fr));
+    min-inline-size: 0;
+    gap: 12px;
+  }
+  & .v2-model-list > div {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    min-inline-size: 0;
+    gap: 4px 12px;
+    padding-inline-start: 12px;
+    border-inline-start: 1px solid var(--line-strong);
+    color: var(--muted);
+    font-size: var(--fs-body);
+    overflow-wrap: anywhere;
+  }
+  & .v2-model-list strong { color: var(--text); font-size: var(--fs-num-sm); }
+  @container v2-ledger (width < 650px) {
+    & .v2-ledger { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+  }
+}
+
+html[data-slot-variant-google="v2"] #google-view > #gg-r1a {
+  & .v2-google-band {
+    display: grid;
+    grid-template-columns: minmax(230px, 1fr) minmax(0, 3fr);
+    gap: 20px;
+    align-items: stretch;
+  }
+  & .v2-google-band .v2-unmapped { display: grid; min-inline-size: 0; }
+  & .v2-google-band[data-pool-count="1"] { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  & .v2-google-band > section { min-inline-size: 0; }
+  & .v2-google-band > section h3 { margin: 0; font-size: 16px; font-weight: 680; }
+  & .v2-native-pools + h3 { margin-block-start: 16px; }
+  @container v2-hero (width < 760px) {
+    & .v2-google-band, & .v2-google-band[data-pool-count] { grid-template-columns: minmax(0, 1fr); }
+  }
+}
+
+/* Keep named landmarks and all the neighboring controls in the older ledgers. */
+html[data-slot-variant-anthropic="v2"] #anthropic-view[data-v2-ready]:not([hidden])
+  ~ #claude-dashboard[data-variant-unified="true"],
+html[data-slot-variant-google="v2"] #google-view[data-v2-ready]:not([hidden])
+  ~ #t3-dashboard[data-variant-unified="true"][data-supplier="google"] {
+  margin-block-start: var(--grid-gap);
+  & > .claude-summary > .card-head, & > .t3-heading {
+    display: flex;
+    flex-flow: row wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px 16px;
+  }
+  & :is(#claude-coverage, #t3-subtitle) { margin: 0; font-size: var(--fs-body); }
+}
+html[data-slot-variant-anthropic="v2"] #anthropic-view[data-v2-ready]:not([hidden])
+  ~ #claude-dashboard[data-variant-unified="true"] > .claude-summary > .card-head #claude-summary-title,
+html[data-slot-variant-google="v2"] #google-view[data-v2-ready]:not([hidden])
+  ~ #t3-dashboard[data-variant-unified="true"][data-supplier="google"] > .t3-heading #t3-title {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+html[data-slot-variant-anthropic="v2"] #anthropic-view[data-v2-ready]:not([hidden])
+  ~ #claude-dashboard[data-variant-unified="true"] > .claude-summary #claude-exact > strong,
+html[data-slot-variant-google="v2"] #google-view[data-v2-ready]:not([hidden])
+  ~ #t3-dashboard[data-variant-unified="true"][data-supplier="google"] #t3-summary > .t3-volume #t3-total {
+  font-size: var(--fs-num-md);
+  line-height: 1.3;
+  letter-spacing: normal;
+  color: var(--text);
+  margin-block: 4px;
+}
+
+/* Chart content keeps its own scope on each page. The frame, not the whole
+   card, measures 280px; an empty result needs only its explanation. */
+html[data-slot-variant-quota="v2"] #overview-dashboard > #ov-r2a,
+html[data-slot-variant-anthropic="v2"] #anthropic-view > #an-r2a {
+  --series-anthropic: #f08a4b;
+  --v2-series-anthropic-personal: #f5a524;
+}
+html[data-theme="light"][data-slot-variant-quota="v2"] #overview-dashboard > #ov-r2a,
+html[data-theme="light"][data-slot-variant-anthropic="v2"] #anthropic-view > #an-r2a {
+  --series-anthropic: #c85a17;
+  --v2-series-anthropic-personal: #b7791f;
+}
+
+html[data-slot-variant-quota="v2"] #overview-dashboard > #ov-r2a,
+html[data-slot-variant-flow="v2"] #overview-dashboard > #ov-r2b,
+html[data-slot-variant-anthropic="v2"] #anthropic-view > #an-r2a,
+html[data-slot-variant-anthropic="v2"] #anthropic-view > #an-r2b,
+html[data-slot-variant-google="v2"] #google-view > #gg-r2a,
+html[data-slot-variant-google="v2"] #google-view > #gg-r2b {
+  --v2-axis: 62px;
+  display: flex;
+  flex-direction: column;
+  align-self: stretch;
+  & .v2-chart-host { min-inline-size: 0; flex: none; }
+  & .ts-chart-controls { flex-wrap: wrap; margin-block-end: 26px; }
+  & .ts-chart-pills button { min-block-size: 32px; font-size: var(--fs-caption); }
+  & .ts-chart-pills button:focus-visible { outline-offset: -2px; }
+  & .ts-chart-controls .v2-scope {
+    flex: 0 1 auto;
+    border-color: var(--line-strong);
+    background: color-mix(in srgb, var(--text) 3%, transparent);
+    & button { cursor: pointer; color: var(--muted); }
+    & button:is(:hover, :focus-visible) { color: var(--text); }
+    & button.active {
+      color: var(--text);
+      background: color-mix(in srgb, var(--accent) 13%, transparent);
+    }
+  }
+  & .v2-chart-status {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 12px;
+    margin-block-start: 8px;
+    font-size: var(--fs-caption);
+    line-height: 1.45;
+    color: var(--muted);
+    & p, & ul { margin: 0; }
+    & ul { padding-inline-start: 18px; }
+    & button {
+      min-block-size: 32px;
+      padding-inline: 10px;
+      border: 1px solid var(--line-strong);
+      border-radius: 8px;
+      background: transparent;
+      color: var(--accent-2);
+      font: inherit;
+      cursor: pointer;
+    }
+    & button:hover { border-color: currentColor; }
+  }
+  & .ts-chart-frame.history-chart:not(.empty) {
+    height: 280px;
+    min-height: 280px;
+    margin-inline: var(--v2-axis) 8px;
+    border-radius: 12px;
+  }
+  & .ts-chart-frame .chart-y-unit { left: calc(-1 * var(--v2-axis)); }
+  & .ts-chart:has(.ts-chart-frame.empty) .ts-chart-controls { margin-block-end: 8px; }
+  & .ts-chart-frame.history-chart.empty { height: auto; min-height: 0; margin: 0; }
+  & .ts-chart-frame.empty > .empty-state { position: static; padding: 16px; font-size: var(--fs-body); }
+
+  /* Loading and the committed range share the same reserved caption.
+     Extra gap diagnostics stay readable without shifting the legend. */
+  & .chart-context {
+    display: grid;
+    grid-template-areas: "ctx";
+    grid-template-columns: minmax(0, 1fr);
+    align-items: start;
+    flex: none;
+    block-size: auto;
+    min-block-size: 38px;
+    min-inline-size: 0;
+    margin: 8px 0 0;
+    padding: 0;
+    border-inline-start: 0;
+    border-block-start: 1px solid var(--line);
+    font-size: var(--fs-caption);
+    line-height: 1.45;
+    color: var(--muted);
+  }
+  & .chart-context > :is(.glance-caption, .plot-readout) {
+    grid-area: ctx;
+    margin: 0;
+    padding: 0;
+    min-inline-size: 0;
+    font-size: var(--fs-caption);
+    line-height: 1.45;
+    border: 0;
+  }
+  & .chart-context > .glance-caption {
+    box-sizing: border-box;
+    block-size: calc(2.9em + 8px);
+    overflow-y: auto;
+    scrollbar-width: thin;
+    padding-block: 5px 3px;
+  }
+  & .chart-context > .glance-caption.ts-reading-active { opacity: 0; pointer-events: none; }
+  & .ts-chart-readout {
+    block-size: 37px;
+    max-inline-size: 100%;
+    overflow-x: auto;
+    font-size: var(--fs-caption);
+    line-height: 1.45;
+  }
+  & :is(.ts-chart-readout, .ts-chart-reading, .ts-chart-reading *) { white-space: nowrap; text-wrap: nowrap; }
+  & .chart-legend {
+    display: block;
+    flex: none;
+    margin-top: auto;
+    min-inline-size: 0;
+    font-size: var(--fs-caption);
+    line-height: 1.4;
+  }
+  & .ts-chart-legend { flex-wrap: wrap; }
+  & .ts-chart-key > span { min-inline-size: 0; }
+  @media (max-width: 760px) { --v2-axis: 53px; }
+  @media (max-width: 760px), (pointer: coarse) {
+    & .ts-chart-pills button, & .v2-chart-status button { min-block-size: 40px; }
+    & .ts-chart-controls .v2-scope { flex: 1 1 100%; }
+  }
+  @media (max-width: 760px) {
+    & .chart-context > .glance-caption { block-size: calc(4.35em + 8px); }
+  }
+}
+
+/* DeepSeek joins only the usage and flow slots; quota keeps its three-provider palette. */
+html[data-theme="colorblind"] #overview-dashboard > #ov-r1b[data-slot-variant-usage="v2"],
+html[data-theme="colorblind"] #overview-dashboard > #ov-r2b[data-slot-variant-flow="v2"] { --series-deepseek: #009e73; }
+
+/* Graphite, midnight and light inherit the shell palette (including light
+   series corrections). Quota dash codes denote pools, not providers. */
+html:is([data-theme="colorblind"], [data-theme="high-contrast"])[data-slot-variant-quota="v2"] #overview-dashboard > #ov-r2a,
+html:is([data-theme="colorblind"], [data-theme="high-contrast"])[data-slot-variant-anthropic="v2"] #anthropic-view > #an-r2a,
+html:is([data-theme="colorblind"], [data-theme="high-contrast"])[data-slot-variant-google="v2"] #google-view > #gg-r2a {
+  & .ts-chart-frame .line-path:not([style*="stroke-dasharray"]) { stroke-dasharray: none; }
+  & .ts-chart-key .legend-line:not([style*="border-top-style"]) { border-top-style: solid; }
+}
+
+html[data-theme="high-contrast"][data-slot-variant-hero="v2"] #overview-dashboard > #ov-r1a,
+html[data-theme="high-contrast"][data-slot-variant-usage="v2"] #overview-dashboard > #ov-r1b,
+html[data-theme="high-contrast"][data-slot-variant-quota="v2"] #overview-dashboard > #ov-r2a,
+html[data-theme="high-contrast"][data-slot-variant-flow="v2"] #overview-dashboard > #ov-r2b,
+html[data-theme="high-contrast"][data-slot-variant-anthropic="v2"] #anthropic-view > :is(#an-r1a, #an-r1b, #an-r2a, #an-r2b),
+html[data-theme="high-contrast"][data-slot-variant-google="v2"] #google-view > :is(#gg-r1a, #gg-r1b, #gg-r2a, #gg-r2b) {
+  --series-openai: var(--accent);
+  --series-anthropic: var(--accent-2);
+  --series-google: var(--text);
+  --series-deepseek: #ff94f6;
+  background: var(--card-solid);
+  border-color: currentColor;
+  box-shadow: none;
+
+  &::after { background: transparent; }
+  & :is(.ts-hero-card, .ts-usage-card, .ts-usage-popover, .v2-native-pools > .ts-balance-overview, .ts-chart-frame) {
+    background: var(--card-solid);
+    border-color: currentColor;
+    box-shadow: none;
+  }
+  & :is(.ts-hero-card .model-dot, .ts-chart-frame .line-path) { box-shadow: none; filter: none; }
+  & :is(button[aria-pressed="true"], .ts-usage-trigger[aria-expanded="true"]) {
+    background: var(--card-solid);
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+    box-shadow: none;
+  }
+  & button:focus-visible { outline: 2px solid var(--accent-2); outline-offset: 2px; }
+  & .ts-chart-pills button:focus-visible { outline-offset: -2px; }
+}

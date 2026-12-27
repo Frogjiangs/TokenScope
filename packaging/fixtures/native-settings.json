@@ -1,0 +1,8 @@
+{
+  "captureMessageContent": false,
+  "minimizeToTray": true,
+  "startMinimized": false,
+  "historyBackfillEnabled": false,
+  "warmSessionLimit": 8,
+  "activeRefreshMilliseconds": 1500
+}

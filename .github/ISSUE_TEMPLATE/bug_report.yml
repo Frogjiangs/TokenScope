@@ -1,0 +1,56 @@
+name: Bug report
+description: Report a problem with the Windows app or a usage reading.
+title: "[Bug] "
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Public reports are visible to everyone. Use synthetic examples. For security issues, follow SECURITY.md and keep technical details private.
+  - type: input
+    id: version
+    attributes:
+      label: TokenScope version and Windows build
+      description: You can check the installed version with `.\TokenScope.Cli.exe status`.
+      placeholder: "6.7.0-beta.62 portable, Windows 11 x64"
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Where did this happen?
+      options:
+        - Dashboard
+        - Tray, compact window or overlay
+        - Usage, account attribution or quota history
+        - OpenTelemetry
+        - Startup or CLI
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: source
+    attributes:
+      label: Client and provider, if relevant
+      description: Include the client version and selected source. Omit account details.
+      placeholder: "T3 Code with Claude Code"
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: For a discrepancy, include the time range, time zone and units.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: What did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Privacy
+      options:
+        - label: I removed personal paths, account names, prompts, responses, credentials and dashboard URLs. I did not attach raw sessions, logs or databases.
+          required: true

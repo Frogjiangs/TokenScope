@@ -1,0 +1,653 @@
+/* V3 · 三厂独立纵柱矩阵版 · variant.css: the single stylesheet of this variant.
+   Plan of record: panel/integration/providers/a55/designs/v3-design-spec.md §2 together with
+   the Stage 2 binding notes BN-1 and BN-2 (v3-binding-notes.md).
+   Scope: every selector begins with a §2.1 prefix, optionally behind :root[data-theme=…] or
+   body[data-view="full"], so a mixed slot only restyles the slot that V3 renders.
+   Nothing here takes content out of view: an idle box collapses to its (empty) content, and two
+   duplicated legacy headings are clipped while they stay in the accessibility tree and anchors. */
+
+/* §T · tokens (ROOT declares --v3-* only) ------------------------------------------------ */
+:root:is([data-ui-variant="v3"],[data-slot-variant-hero="v3"],[data-slot-variant-usage="v3"],[data-slot-variant-quota="v3"],[data-slot-variant-flow="v3"],[data-slot-variant-anthropic="v3"],[data-slot-variant-google="v3"]) {
+  --v3-openai: var(--series-openai, var(--model-1));
+  --v3-anthropic: var(--series-anthropic, var(--model-2));
+  --v3-google: var(--series-google, var(--model-3));
+  --v3-deepseek: var(--series-deepseek, #5186f8);
+  --v3-acct-school: var(--v3-anthropic);
+  --v3-acct-personal: var(--model-9);
+  /* Overview draws every pool line solid: a model-scoped weekly pool (7 天 Fable 池) takes this amber-gold
+     beside the two account colours, so it never reads as its account's all-model pool. */
+  --v3-pool-scoped: var(--model-4);
+  --v3-ink-mix: 74%;
+  --v3-wash: 7%;
+  --v3-panel: color-mix(in srgb, var(--card-solid) 46%, transparent);
+  --v3-cap: 2px;
+  --v3-pad: 14px;
+  --v3-gap: var(--space-4);
+  --v3-row: var(--space-3);
+  --v3-card-gap: calc(var(--space-2) + 2px);
+  --v3-h2: calc(18px * var(--ui-scale));
+  --v3-mast: calc(15px * var(--ui-scale));
+  --v3-plot-h: clamp(220px, 23vh, 255px);
+  --v3-focus: var(--accent-2);
+  --v3-pop-shadow: 0 16px 40px rgba(0, 0, 0, .34);
+  --v3-ease: 120ms ease-out;
+}
+:root[data-theme="midnight"]:is([data-ui-variant="v3"],[data-slot-variant-hero="v3"],[data-slot-variant-usage="v3"],[data-slot-variant-quota="v3"],[data-slot-variant-flow="v3"],[data-slot-variant-anthropic="v3"],[data-slot-variant-google="v3"]) { --v3-wash: 8%; }
+:root[data-theme="light"]:is([data-ui-variant="v3"],[data-slot-variant-hero="v3"],[data-slot-variant-usage="v3"],[data-slot-variant-quota="v3"],[data-slot-variant-flow="v3"],[data-slot-variant-anthropic="v3"],[data-slot-variant-google="v3"]) {
+  --v3-ink-mix: 60%;
+  --v3-wash: 5%;
+  --v3-panel: color-mix(in srgb, var(--bg-elevated) 72%, transparent);
+  --v3-acct-personal: color-mix(in srgb, var(--model-9) 68%, black);
+  --v3-pool-scoped: color-mix(in srgb, var(--model-4) 72%, black);
+  --v3-pop-shadow: 0 14px 32px rgba(24, 57, 45, .16);
+}
+/* Okabe–Ito: the three providers and the two accounts stay apart under colour-vision deficiency. */
+:root[data-theme="colorblind"]:is([data-ui-variant="v3"],[data-slot-variant-hero="v3"],[data-slot-variant-usage="v3"],[data-slot-variant-quota="v3"],[data-slot-variant-flow="v3"],[data-slot-variant-anthropic="v3"],[data-slot-variant-google="v3"]) {
+  --v3-openai: #56b4e9;
+  --v3-anthropic: #e69f00;
+  --v3-google: #cc79a7;
+  --v3-deepseek: #009e73;
+  --v3-acct-school: #d55e00;
+  --v3-acct-personal: #56b4e9;
+  --v3-pool-scoped: #f0e442;
+}
+:root[data-theme="high-contrast"]:is([data-ui-variant="v3"],[data-slot-variant-hero="v3"],[data-slot-variant-usage="v3"],[data-slot-variant-quota="v3"],[data-slot-variant-flow="v3"],[data-slot-variant-anthropic="v3"],[data-slot-variant-google="v3"]) {
+  --v3-ink-mix: 0%;
+  --v3-wash: 0%;
+  --v3-panel: transparent;
+  --v3-cap: 3px;
+  --v3-pop-shadow: none;
+  --v3-deepseek: #ff94f6;
+}
+
+/* §L · overview bands (base variant only; natural heights, the retained tables fall into auto rows).
+   Quota history and token flow each take a full-width row of their own. */
+html[data-ui-variant="v3"] body[data-view="full"] #overview-dashboard { grid-template-rows: auto auto auto auto; row-gap: var(--glance-row-gap); }
+html[data-ui-variant="v3"] body[data-view="full"] #overview-dashboard > #ov-r1a { grid-area: 1 / 1 / 2 / -1; }
+html[data-ui-variant="v3"] body[data-view="full"] #overview-dashboard > #ov-r1b { grid-area: 2 / 1 / 3 / -1; }
+html[data-ui-variant="v3"] body[data-view="full"] #overview-dashboard > #ov-r2a { grid-area: 3 / 1 / 4 / -1; }
+html[data-ui-variant="v3"] body[data-view="full"] #overview-dashboard > #ov-r2b { grid-area: 4 / 1 / 5 / -1; }
+/* BN-1: the shell's calibrated minima (incl. the 522px / 595px narrow chart minima) never apply here. */
+html[data-ui-variant="v3"] body[data-view="full"] #overview-dashboard > :is(#ov-r1a, #ov-r1b, #ov-r2a, #ov-r2b) { align-self: stretch; min-block-size: 0; padding-block: 18px; }
+html[data-ui-variant="v3"] body[data-view="full"] #overview-dashboard > .glance-below { grid-column: 1 / -1; }
+
+/* §1 · Band 1 matrix: three equal pillars sharing four row tracks (R0 mast · R1 rings · R2 cards · R3 foot) */
+#overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"] { display: flex; flex-direction: column; }
+#overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"] > .card-head { margin-block-end: 14px; }
+:is(#overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"], #overview-dashboard > #ov-r1b[data-slot-variant-usage="v3"], #overview-dashboard > #ov-r2a[data-slot-variant-quota="v3"], #overview-dashboard > #ov-r2b[data-slot-variant-flow="v3"]) > .card-head h2,
+:is(#anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"]) > [data-slot] > .card-head h2 { font-size: var(--v3-h2); font-weight: 680; letter-spacing: .01em; }
+#overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"] > .glance-body { display: block; flex: 1 1 auto; }
+#overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"] .v3-matrix {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-rows: repeat(4, auto);
+  gap: var(--v3-row) var(--v3-gap);
+}
+/* No container-type on a pillar: it would turn the subgrid back into a plain grid. */
+#overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"] .v3-pillar {
+  grid-row: span 4;
+  display: grid;
+  grid-template-rows: subgrid;
+  row-gap: var(--v3-row);
+  position: relative;
+  min-inline-size: 0;
+  padding: var(--v3-pad);
+  border-radius: 14px;
+  background:
+    linear-gradient(180deg, color-mix(in srgb, var(--v3-vendor) var(--v3-wash), transparent), transparent 168px),
+    var(--v3-panel);
+}
+#overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"] .v3-pillar > * { min-inline-size: 0; }
+#overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"] .v3-pillar::before {
+  content: "";
+  position: absolute;
+  inset: 0 var(--v3-pad) auto;
+  block-size: var(--v3-cap);
+  border-radius: 0 0 2px 2px;
+  background: linear-gradient(90deg, var(--v3-vendor), color-mix(in srgb, var(--v3-vendor) 0%, transparent));
+  pointer-events: none;
+}
+#overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"] .v3-pillar[data-v3-pillar="openai"] { --v3-vendor: var(--v3-openai); }
+#overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"] .v3-pillar[data-v3-pillar="anthropic"] { --v3-vendor: var(--v3-anthropic); }
+#overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"] .v3-pillar[data-v3-pillar="google"] { --v3-vendor: var(--v3-google); }
+:root[data-theme="high-contrast"] #overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"] .v3-pillar { border: 1px solid var(--line); }
+
+/* R0 mast: provider identity in its colour; health never uses provider colour (rings stay accent/warning). */
+:is(#overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"], #anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"]) .v3-mast { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-1) var(--space-3); min-inline-size: 0; }
+:is(#overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"], #anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"]) .v3-mast > h3 {
+  margin: 0;
+  font-size: var(--v3-mast);
+  font-weight: 700;
+  letter-spacing: .02em;
+  color: color-mix(in srgb, var(--v3-vendor, var(--accent)) var(--v3-ink-mix), var(--text));
+}
+:is(#overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"], #anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"]) .v3-mast > .source-badge { margin-inline-start: auto; }
+
+/* R1 pool rings */
+:is(#overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"], #anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"]) .v3-meters {
+  display: grid;
+  grid-template-columns: repeat(var(--v3-n, 1), minmax(0, 1fr));
+  gap: var(--space-3) 14px;
+  align-content: start;
+  padding-block-end: var(--space-3);
+  border-block-end: 1px solid var(--line);
+}
+:is(#overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"], #anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"]) .v3-meters[data-v3-meters="2"] { --v3-n: 2; }
+:is(#overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"], #anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"]) .v3-meters[data-v3-meters="2"] .balance-overview { flex-direction: column; align-items: stretch; gap: 6px; }
+:is(#overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"], #anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"]) .v3-meters[data-v3-meters="2"] .balance-reset { display: flex; align-items: baseline; gap: 6px; text-align: start; }
+
+/* R2 cards. BN-2: groups keep the original .balance-spotlight class; V3 owns its layout here. */
+:is(#overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"], #anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"]) .v3-cards { inline-size: auto; max-inline-size: none; align-items: stretch; min-inline-size: 0; }
+#overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"] .v3-cards { display: grid; gap: var(--v3-card-gap); grid-auto-rows: 1fr; align-content: stretch; }
+#overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"] .v3-cards[data-v3-cards="openai"] { grid-template-columns: minmax(0, 1fr); }
+#overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"] .v3-cards:is([data-v3-cards="anthropic"], [data-v3-cards="google"]) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+#overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"] .v3-cards:is([data-v3-cards="anthropic"], [data-v3-cards="google"]) > .v3-cell:last-child:nth-child(odd) { grid-column: 1 / -1; }
+/* Natural heights: a spanning Fable card is never stretched to the Opus row (no dead band inside it);
+   spare track height, if any, is shared by the rows instead of being poured into one card. */
+#overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"] .v3-cards[data-v3-cards="anthropic"] { grid-auto-rows: auto; }
+/* Google with one or two cards stacks them full width (wide card layout) like OpenAI; a lone card keeps
+   its content height at the top of the track instead of growing an empty interior. */
+#overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"] .v3-cards[data-v3-cards="google"]:is([data-count="1"], [data-count="2"]) { grid-template-columns: minmax(0, 1fr); }
+#overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"] .v3-cards[data-v3-cards="google"][data-count="1"] { grid-auto-rows: auto; align-content: start; }
+
+/* §2.5 · one card cell, shared by Band 1 and both provider pages */
+:is(#overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"], #anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"]) .v3-cell { position: relative; display: flex; min-inline-size: 0; container: v3cell / inline-size; }
+:is(#overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"], #anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"]) .v3-cell > .balance-feature { flex: 1 1 auto; display: flex; flex-direction: column; min-block-size: 0; min-inline-size: 0; }
+:is(#overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"], #anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"]) .v3-cell > .balance-feature > .ts-hero-reading { margin-block: 9px 6px; }
+:is(#overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"], #anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"]) .v3-cell > .balance-feature > .balance-total { margin-block-start: auto; }
+/* Value and its ⌄ form one group: the text may wrap inside it, the chevron never drops to a line of its own. */
+:is(#overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"], #anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"]) .v3-cell .balance-primary { display: inline-flex; flex-wrap: nowrap; align-items: center; max-inline-size: 100%; }
+:is(#overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"], #anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"]) .v3-cell .balance-primary::after {
+  content: "";
+  flex: none;
+  display: inline-block;
+  inline-size: 5px;
+  block-size: 5px;
+  margin: 0 2px 4px 8px;
+  border: solid var(--subtle);
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(45deg);
+  vertical-align: middle;
+}/* The whole card is the "查看依据" link; its accessible name carries the exact integers. */
+:is(#overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"], #anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"]) .v3-cell > .v3-basis { position: absolute; inset: 0; z-index: 1; border-radius: 12px; }
+:is(#overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"], #anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"]) .v3-cell > .v3-basis:focus-visible { outline: 2px solid var(--v3-focus); outline-offset: 2px; }
+:is(#overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"], #anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"]) .v3-cell:has(> .v3-basis:is(:hover, :focus-visible)) > .balance-feature {
+  border-color: color-mix(in srgb, var(--series) 58%, var(--line));
+}
+/* Google pool cards fall to the provider colour, which the colour-blind theme replaces as one. */
+:is(#overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"], #anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"]) .balance-feature.series-ag-pool { --series: var(--v3-google); }
+
+/* R3 foot: exact usage only; the estimate sits beside it and never joins the total. */
+:is(#overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"], #anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"]) .v3-foot {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: var(--space-1) var(--space-3);
+  padding-block-start: 9px;
+  border-block-start: 1px solid var(--line);
+  min-inline-size: 0;
+}
+:is(#overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"], #anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"]) .v3-foot-label { color: var(--subtle); font-size: var(--fs-caption); letter-spacing: .02em; }
+:is(#overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"], #anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"]) .v3-foot-note { grid-column: 1 / -1; }
+:is(#overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"], #anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"]) .v3-foot-figure { display: inline-flex; flex-wrap: wrap; align-items: baseline; justify-content: flex-end; gap: var(--space-1) var(--space-2); }
+:is(#overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"], #anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"]) .v3-foot-value { font-size: var(--fs-num-md); font-weight: 650; font-variant-numeric: tabular-nums; color: var(--text); }
+:is(#overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"], #anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"], #overview-dashboard > #ov-r1b[data-slot-variant-usage="v3"]) .v3-est {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border: 1px dashed color-mix(in srgb, var(--warning) 50%, var(--line));
+  border-radius: 999px;
+  color: var(--sem-warn-text);
+  font-size: var(--fs-caption);
+  line-height: 1.5;
+  white-space: nowrap;
+}
+:is(#overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"], #anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"]) .v3-share {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: var(--space-2);
+  color: var(--muted);
+  font-size: var(--fs-caption);
+}
+:is(#overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"], #anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"]) .v3-share-bar { block-size: 4px; border-radius: 999px; background: var(--line); overflow: hidden; }
+:is(#overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"], #anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"]) .v3-share-bar > i {
+  display: block;
+  block-size: 100%;
+  inline-size: var(--v3-share, 0%);
+  border-radius: inherit;
+  background: var(--v3-vendor, var(--accent));
+}
+:is(#overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"], #anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"]) .v3-share-text { min-inline-size: 0; overflow-wrap: anywhere; }
+:is(#overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"], #anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"], #overview-dashboard > #ov-r1b[data-slot-variant-usage="v3"]) a.v3-link { color: var(--accent-2); font-size: var(--fs-caption); text-underline-offset: .2em; }
+:is(#overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"], #anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"], #overview-dashboard > #ov-r1b[data-slot-variant-usage="v3"]) a.v3-link:focus-visible { outline: 2px solid var(--v3-focus); outline-offset: 2px; border-radius: 3px; }
+
+/* §2 · Band 2 period strip. The breakdown is an overlay (no layout shift) on wide screens. It opens
+   ABOVE its card (--v3-pop-y is its bottom edge), so it never covers Band 3's pills and curves; when the
+   viewport has no room above, the script moves it beside the card (data-v3-dir="left" / "right"). */
+#overview-dashboard > #ov-r1b[data-slot-variant-usage="v3"] { position: relative; z-index: 5; overflow: visible; display: flex; flex-direction: column; }
+#overview-dashboard > #ov-r1b[data-slot-variant-usage="v3"] > .card-head { flex-wrap: wrap; row-gap: 6px; margin-block-end: var(--space-3); }
+#overview-dashboard > #ov-r1b[data-slot-variant-usage="v3"] .v3-strip-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  margin-inline-start: auto;
+  color: var(--muted);
+  font-size: var(--fs-caption);
+}
+#overview-dashboard > #ov-r1b[data-slot-variant-usage="v3"] > .glance-periods { display: block; }
+#overview-dashboard > #ov-r1b[data-slot-variant-usage="v3"] .ts-usage-grid { gap: var(--v3-card-gap); }
+#overview-dashboard > #ov-r1b[data-slot-variant-usage="v3"] .ts-usage-card { padding: 12px 14px; }
+@container (width < 460px) {
+  #overview-dashboard > #ov-r1b[data-slot-variant-usage="v3"] .ts-usage-grid > .ts-usage-card:is([data-period="today"], [data-period="yesterday"]) { grid-column: 1 / -1; }
+}
+#overview-dashboard > #ov-r1b[data-slot-variant-usage="v3"] > #ov-r1b-band {
+  position: absolute;
+  z-index: 5;
+  inset-block-start: var(--v3-pop-y, 0px);
+  inset-inline-start: var(--v3-pop-x, 0px);
+  inline-size: var(--v3-pop-w, 360px);
+  max-inline-size: calc(100% - 2 * var(--card-pad));
+  block-size: auto;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  color: var(--text);
+  font-size: var(--fs-body);
+  line-height: 1.45;
+  transform: translateY(-100%);
+}
+#overview-dashboard > #ov-r1b[data-slot-variant-usage="v3"] > #ov-r1b-band:is([data-v3-dir="left"], [data-v3-dir="right"]) { transform: none; }
+/* Idle band: no children, so it is 0 × 0. No dead frame, and no data is withheld (H07: table below). */
+#overview-dashboard > #ov-r1b[data-slot-variant-usage="v3"] > #ov-r1b-band:empty { inline-size: 0; block-size: 0; margin: 0; overflow: hidden; pointer-events: none; }
+#overview-dashboard > #ov-r1b[data-slot-variant-usage="v3"] > #ov-r1b-band > .ts-usage-popover { position: relative; box-shadow: var(--v3-pop-shadow); border-color: var(--line-strong); }
+/* The notch points at the card: down from an upward band, sideways from a band beside the card. */
+#overview-dashboard > #ov-r1b[data-slot-variant-usage="v3"] > #ov-r1b-band > .ts-usage-popover::before {
+  content: "";
+  position: absolute;
+  inset-block-end: -5px;
+  inset-inline-start: var(--v3-notch-x, 24px);
+  inline-size: 8px;
+  block-size: 8px;
+  background: var(--card-solid);
+  border: solid var(--line-strong);
+  border-width: 0 1px 1px 0;
+  transform: rotate(45deg);
+}
+#overview-dashboard > #ov-r1b[data-slot-variant-usage="v3"] > #ov-r1b-band[data-v3-dir="left"] > .ts-usage-popover::before { inset-block: var(--v3-notch-y, 24px) auto; inset-inline: auto -5px; border-width: 1px 1px 0 0; }
+#overview-dashboard > #ov-r1b[data-slot-variant-usage="v3"] > #ov-r1b-band[data-v3-dir="right"] > .ts-usage-popover::before { inset-block: var(--v3-notch-y, 24px) auto; inset-inline: -5px auto; border-width: 0 0 1px 1px; }
+
+/* §3 · charts (overview Band 3 and the r2a/r2b slots of both provider pages) */
+:is(#overview-dashboard > #ov-r2a[data-slot-variant-quota="v3"], #overview-dashboard > #ov-r2b[data-slot-variant-flow="v3"], #anthropic-view[data-slot-variant-anthropic="v3"] > #an-r2a, #anthropic-view[data-slot-variant-anthropic="v3"] > #an-r2b, #google-view[data-slot-variant-google="v3"] > #gg-r2a, #google-view[data-slot-variant-google="v3"] > #gg-r2b) { display: flex; flex-direction: column; padding-inline: 12px; }
+:is(#overview-dashboard > #ov-r2a[data-slot-variant-quota="v3"], #overview-dashboard > #ov-r2b[data-slot-variant-flow="v3"], #anthropic-view[data-slot-variant-anthropic="v3"] > #an-r2a, #anthropic-view[data-slot-variant-anthropic="v3"] > #an-r2b, #google-view[data-slot-variant-google="v3"] > #gg-r2a, #google-view[data-slot-variant-google="v3"] > #gg-r2b) > .card-head { margin-block-end: var(--space-2); }
+/* A status badge without text collapses instead of drawing an empty frame. */
+:is(#overview-dashboard > #ov-r2a[data-slot-variant-quota="v3"], #overview-dashboard > #ov-r2b[data-slot-variant-flow="v3"], #anthropic-view[data-slot-variant-anthropic="v3"] > #an-r2a, #anthropic-view[data-slot-variant-anthropic="v3"] > #an-r2b, #google-view[data-slot-variant-google="v3"] > #gg-r2a, #google-view[data-slot-variant-google="v3"] > #gg-r2b) > .card-head .source-badge[data-v3-chart-status]:empty { padding: 0; border-width: 0; }
+:is(#overview-dashboard > #ov-r2a[data-slot-variant-quota="v3"], #overview-dashboard > #ov-r2b[data-slot-variant-flow="v3"], #anthropic-view[data-slot-variant-anthropic="v3"] > #an-r2a, #anthropic-view[data-slot-variant-anthropic="v3"] > #an-r2b, #google-view[data-slot-variant-google="v3"] > #gg-r2a, #google-view[data-slot-variant-google="v3"] > #gg-r2b) .glance-plot { flex: 1 1 auto; min-block-size: 0; display: flex; flex-direction: column; color: inherit; background: none; border-radius: 0; }
+:is(#overview-dashboard > #ov-r2a[data-slot-variant-quota="v3"], #overview-dashboard > #ov-r2b[data-slot-variant-flow="v3"], #anthropic-view[data-slot-variant-anthropic="v3"] > #an-r2a, #anthropic-view[data-slot-variant-anthropic="v3"] > #an-r2b, #google-view[data-slot-variant-google="v3"] > #gg-r2a, #google-view[data-slot-variant-google="v3"] > #gg-r2b) .ts-chart { flex: 1 1 auto; display: flex; flex-direction: column; }
+:is(#overview-dashboard > #ov-r2a[data-slot-variant-quota="v3"], #overview-dashboard > #ov-r2b[data-slot-variant-flow="v3"], #anthropic-view[data-slot-variant-anthropic="v3"] > #an-r2a, #anthropic-view[data-slot-variant-anthropic="v3"] > #an-r2b, #google-view[data-slot-variant-google="v3"] > #gg-r2a, #google-view[data-slot-variant-google="v3"] > #gg-r2b) .ts-chart-frame.history-chart { flex: 1 1 auto; block-size: auto; height: auto; min-block-size: var(--v3-plot-h); }
+:is(#overview-dashboard > #ov-r2a[data-slot-variant-quota="v3"], #overview-dashboard > #ov-r2b[data-slot-variant-flow="v3"], #anthropic-view[data-slot-variant-anthropic="v3"] > #an-r2a, #anthropic-view[data-slot-variant-anthropic="v3"] > #an-r2b, #google-view[data-slot-variant-google="v3"] > #gg-r2a, #google-view[data-slot-variant-google="v3"] > #gg-r2b) .ts-chart-controls { justify-content: space-between; }
+:is(#overview-dashboard > #ov-r2a[data-slot-variant-quota="v3"], #overview-dashboard > #ov-r2b[data-slot-variant-flow="v3"], #anthropic-view[data-slot-variant-anthropic="v3"] > #an-r2a, #anthropic-view[data-slot-variant-anthropic="v3"] > #an-r2b, #google-view[data-slot-variant-google="v3"] > #gg-r2a, #google-view[data-slot-variant-google="v3"] > #gg-r2b) .ts-chart-controls .ts-chart-pills { flex: 0 1 auto; }
+:is(#overview-dashboard > #ov-r2a[data-slot-variant-quota="v3"], #overview-dashboard > #ov-r2b[data-slot-variant-flow="v3"], #anthropic-view[data-slot-variant-anthropic="v3"] > #an-r2a, #anthropic-view[data-slot-variant-anthropic="v3"] > #an-r2b, #google-view[data-slot-variant-google="v3"] > #gg-r2a, #google-view[data-slot-variant-google="v3"] > #gg-r2b) .ts-chart-pills button[data-filter="openai"] { --v3-pill: var(--v3-openai); }
+:is(#overview-dashboard > #ov-r2a[data-slot-variant-quota="v3"], #overview-dashboard > #ov-r2b[data-slot-variant-flow="v3"], #anthropic-view[data-slot-variant-anthropic="v3"] > #an-r2a, #anthropic-view[data-slot-variant-anthropic="v3"] > #an-r2b, #google-view[data-slot-variant-google="v3"] > #gg-r2a, #google-view[data-slot-variant-google="v3"] > #gg-r2b) .ts-chart-pills button[data-filter="anthropic"] { --v3-pill: var(--v3-anthropic); }
+:is(#overview-dashboard > #ov-r2a[data-slot-variant-quota="v3"], #overview-dashboard > #ov-r2b[data-slot-variant-flow="v3"], #anthropic-view[data-slot-variant-anthropic="v3"] > #an-r2a, #anthropic-view[data-slot-variant-anthropic="v3"] > #an-r2b, #google-view[data-slot-variant-google="v3"] > #gg-r2a, #google-view[data-slot-variant-google="v3"] > #gg-r2b) .ts-chart-pills button[data-filter="google"] { --v3-pill: var(--v3-google); }
+#overview-dashboard > #ov-r2b[data-slot-variant-flow="v3"] .ts-chart-pills button[data-filter="deepseek"] { --v3-pill: var(--v3-deepseek); }
+:is(#overview-dashboard > #ov-r2a[data-slot-variant-quota="v3"], #overview-dashboard > #ov-r2b[data-slot-variant-flow="v3"], #anthropic-view[data-slot-variant-anthropic="v3"] > #an-r2a, #anthropic-view[data-slot-variant-anthropic="v3"] > #an-r2b, #google-view[data-slot-variant-google="v3"] > #gg-r2a, #google-view[data-slot-variant-google="v3"] > #gg-r2b) .ts-chart-pills button[data-filter="school"] { --v3-pill: var(--v3-acct-school); }
+:is(#overview-dashboard > #ov-r2a[data-slot-variant-quota="v3"], #overview-dashboard > #ov-r2b[data-slot-variant-flow="v3"], #anthropic-view[data-slot-variant-anthropic="v3"] > #an-r2a, #anthropic-view[data-slot-variant-anthropic="v3"] > #an-r2b, #google-view[data-slot-variant-google="v3"] > #gg-r2a, #google-view[data-slot-variant-google="v3"] > #gg-r2b) .ts-chart-pills button[data-filter="personal"] { --v3-pill: var(--v3-acct-personal); }
+:is(#overview-dashboard > #ov-r2a[data-slot-variant-quota="v3"], #overview-dashboard > #ov-r2b[data-slot-variant-flow="v3"], #anthropic-view[data-slot-variant-anthropic="v3"] > #an-r2a, #anthropic-view[data-slot-variant-anthropic="v3"] > #an-r2b, #google-view[data-slot-variant-google="v3"] > #gg-r2a, #google-view[data-slot-variant-google="v3"] > #gg-r2b) .ts-chart-pills button[data-filter]:not([data-filter="all"])::before {
+  content: "";
+  display: inline-block;
+  inline-size: 7px;
+  block-size: 7px;
+  margin-inline-end: 6px;
+  border-radius: 50%;
+  background: var(--v3-pill, var(--accent));
+  vertical-align: 1px;
+}
+:is(#overview-dashboard > #ov-r2a[data-slot-variant-quota="v3"], #overview-dashboard > #ov-r2b[data-slot-variant-flow="v3"], #anthropic-view[data-slot-variant-anthropic="v3"] > #an-r2a, #anthropic-view[data-slot-variant-anthropic="v3"] > #an-r2b, #google-view[data-slot-variant-google="v3"] > #gg-r2a, #google-view[data-slot-variant-google="v3"] > #gg-r2b) .ts-chart-pills button[data-filter].active {
+  color: var(--text);
+  background: color-mix(in srgb, var(--v3-pill, var(--accent)) 16%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--v3-pill, var(--accent)) 45%, transparent);
+}
+/* BN-2: caption and reading share ONE grid cell; the caption steps out, without a fade, while a reading
+   is shown (0px jump, no ghosted overlap when the pointer sweeps in and out). */
+:is(#overview-dashboard > #ov-r2a[data-slot-variant-quota="v3"], #overview-dashboard > #ov-r2b[data-slot-variant-flow="v3"], #anthropic-view[data-slot-variant-anthropic="v3"] > #an-r2a, #anthropic-view[data-slot-variant-anthropic="v3"] > #an-r2b, #google-view[data-slot-variant-google="v3"] > #gg-r2a, #google-view[data-slot-variant-google="v3"] > #gg-r2b) .chart-context {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto;
+  align-items: center;
+  block-size: auto;
+  min-block-size: calc(1.35em + 6px);
+  margin: 4px 0 0;
+  padding: 0;
+  border: 0;
+  font-size: var(--fs-caption);
+  line-height: 1.45;
+  color: var(--muted);
+}
+:is(#overview-dashboard > #ov-r2a[data-slot-variant-quota="v3"], #overview-dashboard > #ov-r2b[data-slot-variant-flow="v3"], #anthropic-view[data-slot-variant-anthropic="v3"] > #an-r2a, #anthropic-view[data-slot-variant-anthropic="v3"] > #an-r2b, #google-view[data-slot-variant-google="v3"] > #gg-r2a, #google-view[data-slot-variant-google="v3"] > #gg-r2b) .chart-context > * { grid-area: 1 / 1; min-inline-size: 0; }
+:is(#overview-dashboard > #ov-r2a[data-slot-variant-quota="v3"], #overview-dashboard > #ov-r2b[data-slot-variant-flow="v3"], #anthropic-view[data-slot-variant-anthropic="v3"] > #an-r2a, #anthropic-view[data-slot-variant-anthropic="v3"] > #an-r2b, #google-view[data-slot-variant-google="v3"] > #gg-r2a, #google-view[data-slot-variant-google="v3"] > #gg-r2b) .chart-context > :is(.glance-caption, .plot-readout) { margin: 0; padding: 0; font-size: var(--fs-caption); line-height: 1.45; }
+:is(#overview-dashboard > #ov-r2a[data-slot-variant-quota="v3"], #overview-dashboard > #ov-r2b[data-slot-variant-flow="v3"], #anthropic-view[data-slot-variant-anthropic="v3"] > #an-r2a, #anthropic-view[data-slot-variant-anthropic="v3"] > #an-r2b, #google-view[data-slot-variant-google="v3"] > #gg-r2a, #google-view[data-slot-variant-google="v3"] > #gg-r2b) .chart-context > .glance-caption { transition: none; }
+:is(#overview-dashboard > #ov-r2a[data-slot-variant-quota="v3"], #overview-dashboard > #ov-r2b[data-slot-variant-flow="v3"], #anthropic-view[data-slot-variant-anthropic="v3"] > #an-r2a, #anthropic-view[data-slot-variant-anthropic="v3"] > #an-r2b, #google-view[data-slot-variant-google="v3"] > #gg-r2a, #google-view[data-slot-variant-google="v3"] > #gg-r2b) .chart-context > .glance-caption.ts-reading-active { opacity: 0; }
+:is(#overview-dashboard > #ov-r2a[data-slot-variant-quota="v3"], #overview-dashboard > #ov-r2b[data-slot-variant-flow="v3"], #anthropic-view[data-slot-variant-anthropic="v3"] > #an-r2a, #anthropic-view[data-slot-variant-anthropic="v3"] > #an-r2b, #google-view[data-slot-variant-google="v3"] > #gg-r2a, #google-view[data-slot-variant-google="v3"] > #gg-r2b) .chart-legend { display: block; flex: 0 0 auto; margin-block-start: 4px; font-size: var(--fs-caption); line-height: 1.4; }
+/* Desktop: the shared readout is one fixed 24px row, so with this floor the cell measures max(caption, 24px)
+   whether the caption or a reading shows; sweeping in, across and out of a plot moves nothing below it.
+   The height stays content-sized, so a caption that wraps (the half-width Anthropic flow note) is never clipped. */
+@media (min-width: 761px) {
+  :is(#overview-dashboard > #ov-r2a[data-slot-variant-quota="v3"], #overview-dashboard > #ov-r2b[data-slot-variant-flow="v3"], #anthropic-view[data-slot-variant-anthropic="v3"] > #an-r2a, #anthropic-view[data-slot-variant-anthropic="v3"] > #an-r2b, #google-view[data-slot-variant-google="v3"] > #gg-r2a, #google-view[data-slot-variant-google="v3"] > #gg-r2b) .chart-context { min-block-size: 24px; }
+}
+
+/* §4 · Anthropic page: two account pillars on one subgrid, charts below, then the ledger divider */
+body[data-view="full"] #anthropic-view[data-slot-variant-anthropic="v3"] { grid-template-rows: repeat(5, auto) auto auto; }
+body[data-view="full"] #anthropic-view[data-slot-variant-anthropic="v3"] > #an-r1a { grid-area: 1 / 1 / 6 / span 6; }
+body[data-view="full"] #anthropic-view[data-slot-variant-anthropic="v3"] > #an-r1b { grid-area: 1 / 7 / 6 / span 6; }
+/* container-type: normal drops the .card container so the subgrid really applies (spec §7-R3). */
+body[data-view="full"] #anthropic-view[data-slot-variant-anthropic="v3"] > :is(#an-r1a, #an-r1b) {
+  display: grid;
+  grid-template-rows: subgrid;
+  row-gap: var(--v3-row);
+  container-type: normal;
+  padding: 18px var(--card-pad);
+}
+body[data-view="full"] #anthropic-view[data-slot-variant-anthropic="v3"] > :is(#an-r1a, #an-r1b) > .card-head { grid-row: 1; margin: 0; }
+body[data-view="full"] #anthropic-view[data-slot-variant-anthropic="v3"] > :is(#an-r1a, #an-r1b) > .glance-body { grid-row: 2 / span 4; display: grid; grid-template-rows: subgrid; row-gap: var(--v3-row); }
+body[data-view="full"] #anthropic-view[data-slot-variant-anthropic="v3"] > #an-r2a { grid-area: 6 / 1 / 7 / span 6; }
+body[data-view="full"] #anthropic-view[data-slot-variant-anthropic="v3"] > #an-r2b { grid-area: 6 / 7 / 7 / span 6; }
+body[data-view="full"] #anthropic-view[data-slot-variant-anthropic="v3"] > .v3-ledger { grid-area: 7 / 1 / 8 / -1; }
+/* BN-1: provider slots never inherit the shell's calibrated minimum heights. */
+body[data-view="full"] #anthropic-view[data-slot-variant-anthropic="v3"] > [data-slot], body[data-view="full"] #google-view[data-slot-variant-google="v3"] > [data-slot] { min-block-size: 0; }
+#anthropic-view[data-slot-variant-anthropic="v3"] > #an-r1a { --v3-acct: var(--v3-acct-school); --v3-vendor: var(--v3-acct-school); }
+#anthropic-view[data-slot-variant-anthropic="v3"] > #an-r1b { --v3-acct: var(--v3-acct-personal); --v3-vendor: var(--v3-acct-personal); }
+/* The cap line is a background layer: .card::before stays free for the stale-data marker. */
+#anthropic-view[data-slot-variant-anthropic="v3"] > :is(#an-r1a, #an-r1b) {
+  background:
+    linear-gradient(90deg, var(--v3-acct), color-mix(in srgb, var(--v3-acct) 0%, transparent)) top / 100% var(--v3-cap) no-repeat,
+    linear-gradient(145deg, var(--card), color-mix(in srgb, var(--card-solid) 80%, transparent));
+}
+#anthropic-view[data-slot-variant-anthropic="v3"] .v3-cards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--v3-card-gap); grid-auto-rows: 1fr; }
+#anthropic-view[data-slot-variant-anthropic="v3"] .v3-cards > .v3-cell:last-child:nth-child(odd) { grid-column: 1 / -1; }
+#anthropic-view[data-slot-variant-anthropic="v3"] .v3-pools { display: grid; gap: 4px; align-content: start; min-inline-size: 0; container: v3pools / inline-size; }
+#anthropic-view[data-slot-variant-anthropic="v3"] .v3-pool-row {
+  display: grid;
+  grid-template-columns: 14px minmax(7.5em, 1fr) minmax(64px, 1.2fr) auto;
+  grid-template-areas: "sw name bar val" ". meta meta meta";
+  align-items: center;
+  gap: 2px var(--space-2);
+  inline-size: 100%;
+  min-inline-size: 0;
+  padding: 7px 8px;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+  transition: background-color var(--v3-ease), border-color var(--v3-ease);
+}
+#anthropic-view[data-slot-variant-anthropic="v3"] .v3-pool-row:is(:hover, :focus-visible, [aria-pressed="true"]) {
+  border-color: color-mix(in srgb, var(--v3-acct) 45%, var(--line));
+  background: color-mix(in srgb, var(--v3-acct) 7%, transparent);
+}
+#anthropic-view[data-slot-variant-anthropic="v3"] .v3-pool-row:focus-visible { outline: 2px solid var(--v3-focus); outline-offset: 1px; }
+#anthropic-view[data-slot-variant-anthropic="v3"] .v3-pool-swatch { grid-area: sw; inline-size: 14px; border-block-start: 2.5px solid var(--v3-acct); }
+#anthropic-view[data-slot-variant-anthropic="v3"] .v3-pool-swatch[data-dash="weekly"] { border-block-start-style: dashed; }
+#anthropic-view[data-slot-variant-anthropic="v3"] .v3-pool-swatch[data-dash="dedicated"] { border-block-start-style: dotted; }
+#anthropic-view[data-slot-variant-anthropic="v3"] .v3-pool-name { grid-area: name; min-inline-size: 0; font-size: var(--fs-body); font-weight: 600; }
+#anthropic-view[data-slot-variant-anthropic="v3"] .v3-pool-bar { grid-area: bar; position: relative; block-size: 7px; border-radius: 6px; background: var(--line); overflow: hidden; }
+#anthropic-view[data-slot-variant-anthropic="v3"] .v3-pool-bar > i {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: 0;
+  inline-size: var(--v3-fill, 0%);
+  border-radius: inherit;
+  background: var(--accent);
+}
+#anthropic-view[data-slot-variant-anthropic="v3"] .v3-pool-row[data-low] .v3-pool-bar > i { background: var(--warning); }
+#anthropic-view[data-slot-variant-anthropic="v3"] .v3-pool-row[data-state="aged"] .v3-pool-bar > i { background: var(--subtle); }
+#anthropic-view[data-slot-variant-anthropic="v3"] .v3-pool-row:is([data-state="withdrawn"], [data-state="gap"]) .v3-pool-bar { background: var(--sem-unknown-pattern), var(--line); }
+#anthropic-view[data-slot-variant-anthropic="v3"] .v3-pool-val { grid-area: val; font-size: var(--fs-num-sm); font-weight: 650; font-variant-numeric: tabular-nums; text-align: end; }
+#anthropic-view[data-slot-variant-anthropic="v3"] .v3-pool-meta { grid-area: meta; min-inline-size: 0; color: var(--muted); font-size: var(--fs-caption); }
+#anthropic-view[data-slot-variant-anthropic="v3"] .v3-pool-note { margin: 0; padding: 7px 8px; color: var(--muted); font-size: var(--fs-caption); line-height: 1.45; }
+/* Narrow pool lists put the bar under the name instead of overflowing the column. */
+@container v3pools (inline-size < 400px) {
+  #anthropic-view[data-slot-variant-anthropic="v3"] .v3-pool-row {
+    grid-template-columns: 14px minmax(0, 1fr) auto;
+    grid-template-areas: "sw name val" ". bar bar" ". meta meta";
+  }
+}
+
+/* A complete, measured zero can otherwise look like a failed chart. */
+#google-view[data-slot-variant-google="v3"] .glance-plot[data-quiet],
+#anthropic-view[data-slot-variant-anthropic="v3"] .glance-plot[data-quiet] { position: relative; }
+#google-view[data-slot-variant-google="v3"] .glance-plot[data-quiet]::after,
+#anthropic-view[data-slot-variant-anthropic="v3"] .glance-plot[data-quiet]::after {
+  content: attr(data-quiet);
+  position: absolute; inset: 55% auto auto 50%; transform: translate(-50%, -50%);
+  pointer-events: none;
+  padding: 5px 10px; color: var(--muted); background: var(--card-solid);
+  border: 1px solid var(--line); border-radius: 9px; font-size: var(--fs-body);
+  white-space: nowrap;
+}
+
+/* §4 · Google page */
+body[data-view="full"] #google-view[data-slot-variant-google="v3"] { grid-template-rows: auto auto auto; }
+body[data-view="full"] #google-view[data-slot-variant-google="v3"] > #gg-r1a { grid-area: 1 / 1 / 2 / span 5; }
+body[data-view="full"] #google-view[data-slot-variant-google="v3"] > #gg-r1b { grid-area: 1 / 6 / 2 / span 7; }
+body[data-view="full"] #google-view[data-slot-variant-google="v3"] > #gg-r2a { grid-area: 2 / 1 / 3 / span 6; }
+body[data-view="full"] #google-view[data-slot-variant-google="v3"] > #gg-r2b { grid-area: 2 / 7 / 3 / span 6; }
+body[data-view="full"] #google-view[data-slot-variant-google="v3"] > .v3-ledger { grid-area: 3 / 1 / 4 / -1; }
+#google-view[data-slot-variant-google="v3"] > :is(#gg-r1a, #gg-r1b) {
+  align-self: stretch;
+  display: flex;
+  flex-direction: column;
+  gap: var(--v3-row);
+  padding-block: 18px;
+  --v3-vendor: var(--v3-google);
+}
+#google-view[data-slot-variant-google="v3"] > :is(#gg-r1a, #gg-r1b) > .card-head { margin: 0; }
+#google-view[data-slot-variant-google="v3"] > :is(#gg-r1a, #gg-r1b) > .glance-body { display: flex; flex-direction: column; gap: var(--v3-row); flex: 1 1 auto; min-inline-size: 0; }
+#google-view[data-slot-variant-google="v3"] > :is(#gg-r1a, #gg-r1b) .v3-foot { margin-block-start: auto; }
+#google-view[data-slot-variant-google="v3"] .v3-gg-grid {
+  display: grid;
+  gap: var(--v3-card-gap);
+  grid-template-columns: repeat(var(--v3-cols, 2), minmax(0, 1fr));
+  grid-auto-rows: 1fr;
+}
+#google-view[data-slot-variant-google="v3"] .v3-gg-grid { grid-auto-rows: auto; }
+#google-view[data-slot-variant-google="v3"] .v3-estimate { display: grid; min-inline-size: 0; }
+#google-view[data-slot-variant-google="v3"] .v3-estimate > article { min-inline-size: 0; }
+#google-view[data-slot-variant-google="v3"] .v3-estimate:only-child { grid-column: 1 / -1; }
+#google-view[data-slot-variant-google="v3"] .v3-pool-link {
+  flex: 1; min-inline-size: 0; display: grid; align-content: space-between;
+  gap: 6px; padding: 11px 12px; border-radius: 12px; color: var(--text);
+  background: color-mix(in srgb, var(--v3-google) var(--v3-wash), var(--v3-panel));
+  border: 1px solid color-mix(in srgb, var(--v3-google) 27%, var(--line)); text-decoration: none;
+}
+#google-view[data-slot-variant-google="v3"] .v3-pool-link:is(:hover,:focus-visible) {
+  border-color: var(--v3-google);
+  background: color-mix(in srgb, var(--v3-google) 12%, var(--card-solid));
+}
+#google-view[data-slot-variant-google="v3"] .v3-pool-link:focus-visible { outline: 2px solid var(--v3-focus); outline-offset: 2px; }
+#google-view[data-slot-variant-google="v3"] .v3-window-label { display: flex; align-items: baseline; gap: 3px 8px; flex-wrap: wrap; }
+#google-view[data-slot-variant-google="v3"] .v3-window-label b { font-size: var(--fs-body); font-weight: 650; overflow-wrap: anywhere; }
+#google-view[data-slot-variant-google="v3"] .v3-window-label small { margin-inline-start: auto; font-size: var(--fs-caption); color: var(--muted); }
+#google-view[data-slot-variant-google="v3"] .v3-window-value { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+#google-view[data-slot-variant-google="v3"] .v3-window-value strong { font-size: var(--fs-num-lg); font-weight: 690; line-height: 1.15; }
+#google-view[data-slot-variant-google="v3"] .v3-window-time, #google-view[data-slot-variant-google="v3"] .v3-window-value > span:last-child {
+  font-size: var(--fs-caption); line-height: 1.45; color: var(--muted); font-variant-numeric: tabular-nums;
+}
+#google-view[data-slot-variant-google="v3"] .v3-window-time:not([data-state]) {
+  word-break: keep-all;
+  text-wrap: balance;
+}
+#google-view[data-slot-variant-google="v3"] #gg-r1b .source-badge {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+#google-view[data-slot-variant-google="v3"] .v3-past-pools {
+  display: grid; grid-column: 1 / -1; grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 12px; margin-block-start: 3px; padding-block-start: 8px; border-block-start: 1px solid var(--line);
+}
+#google-view[data-slot-variant-google="v3"] .v3-past-pools h3 { grid-column: 1 / -1; margin: 0; color: var(--muted); font-size: var(--fs-caption); }
+#google-view[data-slot-variant-google="v3"] .v3-past-pools .v3-pool-link {
+  border-color: transparent; background: transparent; padding: 3px 5px; gap: 1px; border-radius: 7px;
+}
+#google-view[data-slot-variant-google="v3"] .v3-past-pools .v3-pool-link:hover { background: var(--bg-elevated); border-color: var(--line); }
+#google-view[data-slot-variant-google="v3"] .v3-past-pools .v3-window-label b { font-size: var(--fs-caption); font-weight: 600; }
+#google-view[data-slot-variant-google="v3"] .v3-past-pools .v3-window-time { color: var(--subtle); overflow-wrap: anywhere; }
+#google-view[data-slot-variant-google="v3"] #gg-r1a > .glance-body { justify-content: space-between; }
+#google-view[data-slot-variant-google="v3"] #gg-r1a .v3-cards { flex-grow: 1; }
+#google-view[data-slot-variant-google="v3"] #gg-r1a .v3-foot { margin-block-start: 0; }
+#google-view[data-slot-variant-google="v3"] #gg-r1a .v3-cards .balance-feature { block-size: auto; min-height: 0; }
+#google-view[data-slot-variant-google="v3"] #gg-r1a .v3-window-cards :is(.v3-estimate,.balance-feature) {
+  display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: subgrid;
+  grid-row: span 3; row-gap: 8px; min-width: 0; align-items: start;
+}
+#google-view[data-slot-variant-google="v3"] #gg-r1a .v3-window-cards .balance-feature { container-type: normal; }
+#google-view[data-slot-variant-google="v3"] #gg-r1a .v3-window-cards .v3-estimate:only-child { grid-column: 1/-1; }
+#google-view[data-slot-variant-google="v3"] #gg-r1a .v3-window-cards .balance-total { margin-block-start: auto; }
+#google-view[data-slot-variant-google="v3"] #gg-r1a .balance-primary { font-size: clamp(21px, 1.95vw, 31px); }
+#google-view[data-slot-variant-google="v3"] :is(#gg-r1a, #gg-r1b) .card-head { flex-wrap: wrap; gap: 6px; }
+
+@container v3cell (inline-size < 205px) {
+  #google-view[data-slot-variant-google="v3"] .v3-time-split { display: block; font-size: 0; line-height: 0; }
+  #google-view[data-slot-variant-google="v3"] .v3-pool-link { padding: 9px 8px; }
+  #google-view[data-slot-variant-google="v3"] .v3-window-label small { margin-inline-start: 0; }
+  #google-view[data-slot-variant-google="v3"] .v3-window-value { gap: 5px; }
+  #google-view[data-slot-variant-google="v3"] .v3-window-value strong { font-size: var(--fs-num-md); }
+}
+@media (max-width: 550px) {
+  #google-view[data-slot-variant-google="v3"] .v3-past-pools { grid-template-columns: minmax(0, 1fr); gap: 3px; }
+  #google-view[data-slot-variant-google="v3"] .v3-past-pools .v3-pool-link { display: flex; align-items: baseline; justify-content: space-between; gap: 5px; }
+  #google-view[data-slot-variant-google="v3"] .v3-past-pools .v3-window-time { text-align: end; }
+  #google-view[data-slot-variant-google="v3"] .v3-window-label b { font-size: var(--fs-caption); }
+  #google-view[data-slot-variant-google="v3"] .v3-window-value { align-items: center; }
+  #google-view[data-slot-variant-google="v3"] #gg-r1a .v3-window-cards .balance-feature { padding-inline: 9px; }
+}
+
+/* Instance headings get their own height; equal 1fr rows would leave a void under each heading. */
+#google-view[data-slot-variant-google="v3"] .v3-gg-grid:has(> .v3-gg-inst) { grid-auto-rows: auto; }
+#google-view[data-slot-variant-google="v3"] .v3-gg-inst { grid-column: 1 / -1; margin: 4px 0 0; color: var(--subtle); font-size: var(--fs-caption); letter-spacing: .02em; }
+#google-view[data-slot-variant-google="v3"] .v3-cards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--v3-card-gap); }
+#google-view[data-slot-variant-google="v3"] .v3-cards > .v3-cell:last-child:nth-child(odd) { grid-column: 1 / -1; }
+/* Today · yesterday · 7 days as three equal cells (caption label over an 18px figure), one element per period.
+   Long figures wrap inside their own column instead of widening it or pushing a neighbour. */
+#google-view[data-slot-variant-google="v3"] #gg-r1a .v3-foot[data-v3-foot="google-periods"] { grid-template-columns: repeat(3, minmax(0, 1fr)); align-items: start; column-gap: var(--space-3); }
+#google-view[data-slot-variant-google="v3"] #gg-r1a .v3-foot[data-v3-foot="google-periods"] > .v3-foot-period { display: grid; gap: 2px; align-content: start; min-inline-size: 0; }
+#google-view[data-slot-variant-google="v3"] #gg-r1a .v3-foot[data-v3-foot="google-periods"] .v3-foot-period > :is(.v3-foot-label, .v3-foot-value) { min-inline-size: 0; overflow-wrap: anywhere; }
+#google-view[data-slot-variant-google="v3"] #gg-r1a .v3-foot[data-v3-foot="google-periods"] .v3-foot-label { line-height: 1.35; }
+@media (max-width: 550px) {
+  #google-view[data-slot-variant-google="v3"] #gg-r1a .v3-foot[data-v3-foot="google-periods"] { column-gap: var(--space-2); }
+}
+#google-view[data-slot-variant-google="v3"] .v3-refresh {
+  margin-inline-start: auto;
+  min-block-size: 28px;
+  padding: 3px var(--space-3);
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--accent-2);
+  font: inherit;
+  font-size: var(--fs-caption);
+  font-weight: 600;
+  cursor: pointer;
+}
+#google-view[data-slot-variant-google="v3"] .v3-refresh:hover { border-color: var(--accent-2); background: color-mix(in srgb, var(--accent-2) 9%, transparent); }
+#google-view[data-slot-variant-google="v3"] .v3-refresh:focus-visible { outline: 2px solid var(--v3-focus); outline-offset: 2px; }
+
+/* §4.4 · the divider that re-labels the legacy area below as ledger and source checks */
+:is(#anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"]) > .v3-ledger {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: baseline;
+  gap: 4px 14px;
+  margin-block-start: 6px;
+  padding: 14px 4px 0;
+  border-block-start: 1px solid var(--line);
+}
+:is(#anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"]) > .v3-ledger > h2 { margin: 0; font-size: var(--fs-num-sm); font-weight: 680; }
+:is(#anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"]) > .v3-ledger > p { margin: 0; color: var(--muted); font-size: var(--fs-caption); line-height: 1.5; }
+/* Re-scoped, not removed: only the two duplicated big headings are clipped (still read and linked). */
+html[data-slot-variant-anthropic="v3"] #anthropic-view[data-v3-ready]:not([hidden]) ~ #claude-dashboard[data-variant-unified="true"] .claude-summary > .card-head h2,
+html[data-slot-variant-google="v3"] #google-view[data-v3-ready]:not([hidden]) ~ #t3-dashboard[data-variant-unified="true"][data-supplier="google"] > .t3-heading h1 {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* BN-2 · type floor: every V3 surface stays at or above the caption size (12px × ui-scale). */
+:is(#anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"]) > [data-slot] > .glance-body { font-size: var(--fs-body); line-height: 1.45; }
+:is(#anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"]) :is(small, .glance-gap, .supplier-glance-note) { font-size: var(--fs-caption); line-height: 1.4; }
+
+/* Slot narrower than 860px (viewport ≤ 900px or a narrow mixed column): pillars stack, OpenAI cards pair up
+   as in the original 390px view. The query resolves to #ov-r1a, already an inline-size container. */
+@container (inline-size < 860px) {
+  #overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"] .v3-matrix { grid-template-columns: minmax(0, 1fr); grid-template-rows: none; row-gap: 12px; }
+  #overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"] .v3-pillar { grid-row: auto; display: flex; flex-direction: column; gap: var(--v3-row); }
+  #overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"] .v3-cards[data-v3-cards="openai"] { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  /* Stacked pillars share no row track: every card row takes its natural height (no dead band under Fable). */
+  #overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"] .v3-cards[data-v3-cards] { grid-auto-rows: auto; align-content: start; }
+  #overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"] .v3-cards[data-v3-cards="google"][data-count="2"] { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+/* Wide card (OpenAI cards at 1280/1440/1920 and any spanning card): reading left, full round right. */
+@container v3cell (inline-size >= 340px) {
+  :is(#overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"], #anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"]) .v3-cell > .balance-feature {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas: "head head" "read total" "note note";
+    align-items: end;
+    column-gap: 20px;
+  }
+  :is(#overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"], #anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"]) .v3-cell > .balance-feature > h3 { grid-area: head; }
+  :is(#overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"], #anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"]) .v3-cell > .balance-feature > .ts-hero-reading { grid-area: read; margin-block-end: 2px; }
+  :is(#overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"], #anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"]) .v3-cell > .balance-feature > .balance-total { grid-area: total; display: grid; justify-items: end; gap: 2px; margin: 0 0 6px; }
+  :is(#overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"], #anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"]) .v3-cell > .balance-feature > .ts-hero-status { grid-area: note; }
+}
+
+/* ≤ 900px · single column. BN-1: the ID placements are repeated with a higher specificity than the
+   desktop ID rules, so no slot keeps a "span 6" that would create implicit columns at 390px. */
+@media (max-width: 900px) {
+  html[data-ui-variant="v3"] body[data-view="full"] #overview-dashboard { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: none; row-gap: 12px; }
+  html[data-ui-variant="v3"] body[data-view="full"] #overview-dashboard > #ov-r1a[data-slot],
+  html[data-ui-variant="v3"] body[data-view="full"] #overview-dashboard > #ov-r1b[data-slot],
+  html[data-ui-variant="v3"] body[data-view="full"] #overview-dashboard > #ov-r2a[data-slot],
+  html[data-ui-variant="v3"] body[data-view="full"] #overview-dashboard > #ov-r2b[data-slot] { grid-area: auto; grid-column: 1 / -1; min-block-size: 0; margin-block-end: 0; padding: 14px 12px; }
+  html[data-ui-variant="v3"] body[data-view="full"] #overview-dashboard > .glance-below { grid-area: auto; grid-column: 1 / -1; margin-block-end: 0; padding: 14px 12px; }
+
+  #overview-dashboard > #ov-r1b[data-slot-variant-usage="v3"] > #ov-r1b-band,
+  #overview-dashboard > #ov-r1b[data-slot-variant-usage="v3"] > #ov-r1b-band[data-v3-dir] { position: static; inline-size: auto; max-inline-size: none; margin-block-start: var(--space-3); transform: none; }
+  #overview-dashboard > #ov-r1b[data-slot-variant-usage="v3"] > #ov-r1b-band > .ts-usage-popover::before { content: none; }
+
+  :is(#overview-dashboard > #ov-r2a[data-slot-variant-quota="v3"], #overview-dashboard > #ov-r2b[data-slot-variant-flow="v3"], #anthropic-view[data-slot-variant-anthropic="v3"] > #an-r2a, #anthropic-view[data-slot-variant-anthropic="v3"] > #an-r2b, #google-view[data-slot-variant-google="v3"] > #gg-r2a, #google-view[data-slot-variant-google="v3"] > #gg-r2b) .ts-chart-frame.history-chart { block-size: 240px; }
+
+  body[data-view="full"] :is(#anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"]) { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: none; row-gap: 12px; }
+  body[data-view="full"] :is(#anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"]) > * { grid-area: auto; grid-column: 1 / -1; margin-block-end: 0; min-block-size: 0; }
+  body[data-view="full"] #anthropic-view[data-slot-variant-anthropic="v3"] > #an-r1a[data-slot],
+  body[data-view="full"] #anthropic-view[data-slot-variant-anthropic="v3"] > #an-r1b[data-slot],
+  body[data-view="full"] #anthropic-view[data-slot-variant-anthropic="v3"] > #an-r2a[data-slot],
+  body[data-view="full"] #anthropic-view[data-slot-variant-anthropic="v3"] > #an-r2b[data-slot],
+  body[data-view="full"] #google-view[data-slot-variant-google="v3"] > #gg-r1a[data-slot],
+  body[data-view="full"] #google-view[data-slot-variant-google="v3"] > #gg-r1b[data-slot],
+  body[data-view="full"] #google-view[data-slot-variant-google="v3"] > #gg-r2a[data-slot],
+  body[data-view="full"] #google-view[data-slot-variant-google="v3"] > #gg-r2b[data-slot] { grid-area: auto; grid-column: 1 / -1; min-block-size: 0; margin-block-end: 0; padding: 14px 12px; }
+  body[data-view="full"] #anthropic-view[data-slot-variant-anthropic="v3"] > .v3-ledger,
+  body[data-view="full"] #google-view[data-slot-variant-google="v3"] > .v3-ledger { grid-area: auto; grid-column: 1 / -1; }
+  body[data-view="full"] #anthropic-view[data-slot-variant-anthropic="v3"] > :is(#an-r1a, #an-r1b),
+  body[data-view="full"] #anthropic-view[data-slot-variant-anthropic="v3"] > :is(#an-r1a, #an-r1b) > .glance-body { display: flex; flex-direction: column; gap: 12px; }
+  /* BN-1: beats the desktop [data-v3-cols="3"] rule (2,3,0 > 1,3,0). */
+  #google-view[data-slot-variant-google="v3"] > :is(#gg-r1a, #gg-r1b) .v3-gg-grid[data-v3-cols] { --v3-cols: 2; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :is(#overview-dashboard > #ov-r1b[data-slot-variant-usage="v3"], #anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"], #overview-dashboard > #ov-r2a[data-slot-variant-quota="v3"], #overview-dashboard > #ov-r2b[data-slot-variant-flow="v3"]) :is(.v3-pool-row, .glance-caption) { transition: none; }
+}

@@ -1,0 +1,1312 @@
+<!doctype html>
+<html lang="zh-CN" data-ui-variant="v2" data-slot-variant-hero="v4" data-slot-variant-usage="v2" data-slot-variant-quota="v3" data-slot-variant-flow="v3" data-slot-variant-anthropic="v3" data-slot-variant-google="v3">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>TokenScope · 本机模型用量</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <script src="/first-reads.js" async fetchpriority="high"></script>
+  <link rel="stylesheet" href="/styles.css?v=glance4">
+  <link rel="stylesheet" href="/providers.css?v=glance5">
+  <link rel="stylesheet" href="/deepseek.css?v=2">
+  <link rel="stylesheet" href="/t3-dashboard.css?v=capacity1">
+  <link rel="stylesheet" href="/glance-shell.css?v=shell1">
+  <link rel="stylesheet" href="/overview-dashboard.css?v=shell1">
+  <link rel="stylesheet" href="/shared-charts-ui.css?v=a55">
+  <link rel="stylesheet" href="/shared-cards-ui.css?v=a55">
+  <link rel="stylesheet" href="/variants/v2/variant.css?v=a55">
+  <link rel="stylesheet" href="/variants/v3/variant.css?v=a55">
+  <link rel="stylesheet" href="/variants/v4/variant.css?v=a55">
+  <link rel="stylesheet" href="/quick-look.css?v=1">
+  <link rel="stylesheet" href="/i18n.css">
+  <script src="/i18n-dict-core.js"></script>
+  <script src="/i18n-dict-providers.js"></script>
+  <script src="/i18n-dict-dev.js"></script>
+  <script src="/i18n.js"></script>
+  <!-- Every module that the opening overview imports. Named here they are asked for together; found one import
+       after another, each round waits for a free connection behind the first data requests. -->
+  <link rel="modulepreload" href="/app.js?v=shell1">
+  <link rel="modulepreload" href="/providers.js?v=ds1">
+  <link rel="modulepreload" href="/variant-loader.js">
+  <link rel="modulepreload" href="/deepseek.js">
+  <link rel="modulepreload" href="/shared-charts-ui.js">
+  <link rel="modulepreload" href="/shared-cards-ui.js">
+  <link rel="modulepreload" href="/overview-dashboard.js">
+  <link rel="modulepreload" href="/variants/v4/index.js">
+  <link rel="modulepreload" href="/variants/v2/index.js">
+  <link rel="modulepreload" href="/variants/v3/index.js">
+  <link rel="modulepreload" href="/t3-dashboard.js">
+  <link rel="modulepreload" href="/today-subagents.js">
+  <link rel="modulepreload" href="/openai-capacity.js?v=point4">
+  <link rel="modulepreload" href="/openai-usage.js">
+  <link rel="modulepreload" href="/quota-history-coverage.js">
+  <link rel="modulepreload" href="/supplier-store.js">
+  <link rel="modulepreload" href="/last-replies.js">
+  <link rel="modulepreload" href="/page-build.js">
+  <link rel="modulepreload" href="/quick-look.js">
+  <link rel="modulepreload" href="/glance-shell.js">
+  <link rel="modulepreload" href="/preview-bar.js">
+  <link rel="modulepreload" href="/quota-figures.js">
+  <link rel="modulepreload" href="/quote-hold.js">
+  <link rel="modulepreload" href="/last-parts.js">
+  <link rel="modulepreload" href="/usage-hold.js">
+  <link rel="modulepreload" href="/variants/v4/overview-panels.js">
+  <link rel="modulepreload" href="/variants/v4/provider-views.js">
+  <link rel="modulepreload" href="/variants/v4/charts-wiring.js">
+  <link rel="modulepreload" href="/variants/v2/overview-panels.js">
+  <link rel="modulepreload" href="/variants/v2/provider-views.js">
+  <link rel="modulepreload" href="/variants/v2/charts-wiring.js">
+  <link rel="modulepreload" href="/variants/v3/overview-panels.js">
+  <link rel="modulepreload" href="/variants/v3/charts-wiring.js">
+  <link rel="modulepreload" href="/variants/v3/provider-views.js">
+  <link rel="modulepreload" href="/paint-slot.js">
+</head>
+<body>
+  <section id="stale-dashboard-blocker" class="stale-dashboard-blocker" hidden
+    role="alertdialog" aria-modal="true" aria-labelledby="stale-dashboard-title"
+    aria-describedby="stale-dashboard-description">
+    <div class="stale-dashboard-panel">
+      <span class="stale-dashboard-kicker">旧实例页面已停止</span>
+      <h1 id="stale-dashboard-title">请打开当前 TokenScope 仪表盘</h1>
+      <p id="stale-dashboard-description">此标签页的本地访问令牌属于已经结束的实例。为避免把旧曲线误当成当前数据，本页已停止展示仪表盘内容。</p>
+      <ol>
+        <li>点击 Windows 系统托盘中的 TokenScope 图标。</li>
+        <li>选择“打开仪表盘”，然后关闭这个旧标签页。</li>
+      </ol>
+      <p class="microcopy">TokenScope 不会通过无认证网页泄露新实例令牌，因此这里不会自动跳转。</p>
+    </div>
+  </section>
+    <section id="quick-look" class="card" aria-labelledby="quick-look-heading" hidden>
+      <div class="ql-heading">
+        <h2 id="quick-look-heading">额度速览</h2>
+        <span>本地时间</span>
+        <div class="ql-mode" role="group" aria-label="额度显示方式">
+          <button type="button" data-ql-mode="left" aria-pressed="true">剩余</button>
+          <button type="button" data-ql-mode="used" aria-pressed="false">已用</button>
+        </div>
+      </div>
+      <div class="ql-deck"></div>
+    </section>
+  <div id="startup" role="status"><img src="/favicon.svg" alt="" width="42" height="42">TokenScope · 正在读取主题和布局</div>
+  <div id="app-shell" hidden>
+    <header class="topbar">
+      <div class="brand" title="TokenScope · 本机模型用量监测">
+        <div class="brand-mark" aria-hidden="true"><span></span></div>
+        <div>
+          <strong>TokenScope</strong>
+          <small>本机模型用量监测</small>
+        </div>
+      </div>
+      <div id="provider-switch" class="provider-switch" role="tablist" aria-label="供应商" aria-describedby="current-scope" hidden>
+        <button type="button" role="tab" data-provider="overview" aria-controls="overview-dashboard" aria-selected="true">总览</button>
+        <button type="button" role="tab" data-provider="openai" aria-controls="dashboard-grid" aria-selected="false" tabindex="-1">OpenAI</button>
+        <button type="button" role="tab" data-provider="anthropic" aria-controls="anthropic-view claude-dashboard" aria-selected="false" tabindex="-1">Anthropic</button>
+        <button type="button" role="tab" data-provider="google" aria-controls="google-view t3-dashboard" aria-selected="false" tabindex="-1">Google</button>
+        <button type="button" role="tab" data-provider="deepseek" aria-controls="deepseek-view" aria-selected="false" tabindex="-1">DeepSeek</button>
+      </div>
+      <div class="topbar-scope">
+        <label id="source-picker" class="source-picker" hidden>
+          <span>来源</span>
+          <select id="usage-source" aria-label="按来源查看或跨供应商核对" aria-describedby="current-scope"></select>
+        </label>
+        <span id="current-scope" class="sr-only" role="status" aria-atomic="true"></span>
+        <nav id="compact-providers" aria-label="在完整视图中查看供应商" hidden>
+          <a href="?view=full&amp;supplier=openai" aria-current="page">OpenAI</a>
+          <a href="?view=full&amp;supplier=anthropic">Anthropic</a>
+          <a href="?view=full&amp;supplier=google">Google</a>
+          <a href="?view=full&amp;supplier=deepseek">DeepSeek</a>
+        </nav>
+        <div class="topbar-center">
+          <a class="collector-link" href="#health" title="查看本机采集诊断">
+            <span id="source-health" class="status-pill stale" role="status" aria-live="polite" aria-atomic="true"><i></i><span>采集连接中</span></span>
+            <span id="freshness" class="freshness">等待总览</span>
+          </a>
+          <a id="provider-reading" class="collector-link" aria-describedby="current-scope" hidden>
+            <span id="provider-health" class="status-pill stale"><i></i><span>来源待确认</span></span>
+            <span class="freshness"><span id="provider-reading-label"></span> <span id="provider-freshness">读取中</span></span>
+          </a>
+          <a id="reading-issues" href="#forecast-models" hidden>容量读取失败</a>
+          <button id="quick-look-toggle" type="button" aria-expanded="false" aria-controls="quick-look" hidden>额度速览</button>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <button id="theme-toggle" class="icon-button" type="button" title="切换主题" aria-label="切换主题">◐</button>
+        <button id="settings-open" class="icon-button" type="button" title="显示设置" aria-label="显示设置">⚙</button>
+      </div>
+      <button id="nav-toggle" type="button" aria-label="页内导航与视图" aria-expanded="false" aria-controls="dashboard-nav" hidden>导航</button>
+      <nav class="dashboard-nav" id="dashboard-nav" aria-label="仪表盘区域">
+        <div class="dashboard-nav-links" data-nav="overview" hidden>
+          <a href="#ov-r1a">主力模型</a><a href="#ov-r1b">用量</a><a href="#ov-r2a">额度历史</a>
+          <a href="#ov-r2b">Token 流</a><a href="#ov-breakdown">四家拆解</a><a href="#ov-compare">模型对照</a>
+        </div>
+        <div class="dashboard-nav-links" data-nav="deepseek" hidden>
+          <a href="#ds-usage">用量</a><a href="#ds-channels">线路</a><a href="#ds-flow">Token 流</a><a href="#ds-models">模型明细</a>
+        </div>
+        <div class="dashboard-nav-links" data-nav="codex">
+          <a href="#forecast-models">余额预测</a>
+          <a href="#usage-summary-strip">总览</a>
+          <a href="#quota-trend">额度历史</a>
+          <a href="#realtime">实时</a>
+          <a href="#overview">全部模型</a>
+          <a href="#speed">速度</a>
+          <a href="#sessions">任务</a>
+          <a class="advanced-nav-link" href="#analytics">分析</a>
+          <a class="advanced-nav-link" href="#usage-reports">报表</a>
+          <a href="#health">诊断</a>
+        </div>
+        <div class="dashboard-nav-links" data-nav="claude" hidden>
+          <a href="#an-r1a">总览</a>
+          <a href="#an-r2a">额度历史</a>
+          <a href="#an-r2b">Token 流</a>
+          <a href="#claude-account-scope">账户</a>
+          <a href="#claude-pools">额度池</a>
+          <a href="#claude-recent-title">模型</a>
+          <a href="#claude-comparison">来源核对</a>
+          <a href="#claude-block">本机预算</a>
+          <a href="#claude-models">近 30 天模型</a>
+          <a href="#claude-timeline">走势</a>
+          <a href="#claude-sessions-body">会话</a>
+        </div>
+        <div class="dashboard-nav-links" data-nav="t3" hidden>
+          <a href="#t3-title" id="t3-home-link">总览</a>
+          <a href="#gg-r2a" data-google-nav hidden>额度历史</a>
+          <a href="#gg-r2b" data-google-nav hidden>Token 流</a>
+          <a href="#t3-token-title">用量</a>
+          <a href="#t3-limits" id="t3-quota-link" hidden>额度池</a>
+          <a href="#t3-activity-title">走势</a>
+          <a href="#t3-model-title">模型与实例</a>
+          <a href="#t3-sources">数据来源</a>
+        </div>
+        <div class="dashboard-nav-actions" data-nav="codex">
+          <button id="layout-edit-toggle" class="layout-edit-toggle" type="button"
+            title="拖动、缩放、隐藏并保存每块屏幕的卡片布局"
+            aria-pressed="false" aria-controls="dashboard-grid">布局 DIY</button>
+          <button id="layout-auto-pack" class="layout-auto-pack" type="button"
+            title="立即填补空缺，并在需要时缩小相邻卡片">自动填空</button>
+          <div class="dashboard-mode-switch" role="group" aria-label="仪表盘信息层级">
+            <button type="button" data-dashboard-mode="basic" aria-pressed="true">基础视图</button>
+            <button type="button" data-dashboard-mode="advanced" aria-pressed="false">高级视图</button>
+          </div>
+          <span id="layout-edit-status" class="layout-edit-status" role="status"
+            aria-live="polite">布局浏览模式</span>
+        </div>
+      </nav>
+    </header>
+
+    <main id="overview-dashboard" class="glance-shell" data-glance-view="overview" data-provider-view="overview" aria-labelledby="ov-heading" hidden>
+      <h1 id="ov-heading" class="sr-only">总览 · OpenAI、Anthropic、Google、DeepSeek</h1>
+      <section id="ov-r1a" class="card glance-slot" data-slot="r1a" aria-labelledby="ov-r1a-h" aria-busy="true">
+        <div class="card-head"><h2 id="ov-r1a-h">主力模型</h2><span class="source-badge partial" data-live>读取中</span></div>
+        <div class="glance-body" data-live>正在读取四家主力模型</div>
+      </section>
+      <section id="ov-r1b" class="card glance-slot" data-slot="r1b" aria-labelledby="ov-r1b-h" aria-busy="true">
+        <div class="card-head"><h2 id="ov-r1b-h">Token 用量总览</h2><span class="source-badge partial" data-live>读取中</span></div>
+        <div class="glance-periods" data-live>正在读取四家已核用量</div>
+        <div id="ov-r1b-band" class="glance-band" role="status" aria-live="polite" aria-atomic="true">
+          <div>指向、聚焦或点按周期查看四家拆解</div><div>完整表见下方“四家用量拆解”</div><div></div><div></div>
+        </div>
+      </section>
+      <section id="ov-r2a" class="card glance-slot" data-slot="r2a" aria-labelledby="ov-r2a-h" aria-busy="true">
+        <div class="card-head"><h2 id="ov-r2a-h">额度消耗与重置历史</h2></div>
+        <div class="glance-plot" tabindex="0" data-live aria-label="三家额度剩余比例，左右键逐点，上下键换线，PageUp/PageDown 跳 10 个，Home/End 到首尾，Esc 恢复摘要"></div>
+        <div id="ov-quota-reading-dock" class="chart-context"><p class="glance-caption" data-live>正在读取近 1 天额度历史</p><div id="ov-r2a-readout" class="plot-readout quota-reading-dock" role="status" aria-atomic="true" hidden></div></div>
+        <div class="chart-legend" data-live></div>
+      </section>
+      <section id="ov-r2b" class="card glance-slot" data-slot="r2b" aria-labelledby="ov-r2b-h" aria-busy="true">
+        <div class="card-head"><h2 id="ov-r2b-h">近 1 小时 Token 流</h2></div>
+        <div class="glance-plot" tabindex="0" data-live aria-label="四家 Token 流，左右键逐桶，上下键换供应商，Esc 恢复摘要"></div>
+        <div id="ov-token-reading-dock" class="chart-context"><p class="glance-caption" data-live>正在读取近 1 小时 Token 流</p><div id="ov-r2b-readout" class="plot-readout" role="status" aria-atomic="true" hidden></div></div>
+        <div class="chart-legend" data-live></div>
+      </section>
+      <section id="ov-breakdown" class="card glance-below" aria-labelledby="ov-breakdown-h"><h2 id="ov-breakdown-h">四家用量拆解</h2><div class="ov-table" data-live>正在读取各周期</div></section>
+      <section id="ov-compare" class="card glance-below" aria-labelledby="ov-compare-h"><h2 id="ov-compare-h">模型容量对照</h2><div class="ov-table" data-live>正在读取各池与模型口径</div></section>
+      <section id="ov-models48h" class="card glance-below" aria-labelledby="ov-models48h-h"><h2 id="ov-models48h-h">近 48 小时模型实数</h2><div class="ov-table" data-live>正在读取已核模型用量</div></section>
+    </main>
+    <main id="deepseek-view" data-provider-view="deepseek" aria-labelledby="ds-title" hidden>
+      <section class="card" id="ds-usage">
+        <div class="ds-head"><h1 id="ds-title">DeepSeek</h1><span id="ds-status" role="status">正在读取用量…</span></div>
+        <div id="ds-periods" role="group" aria-label="选择用量统计周期"></div>
+      </section>
+      <section class="card" id="ds-channels">
+        <div class="ds-head"><h2>线路用量</h2><span id="ds-period"></span></div>
+        <div id="ds-routes" role="group" aria-label="按线路查看构成与模型明细"></div>
+        <div class="ds-filter"><span id="ds-selection" aria-live="polite"></span>
+          <button type="button" id="ds-all" hidden>全部线路</button></div>
+        <div id="ds-distribution" aria-labelledby="ds-selection"></div>
+      </section>
+      <section class="card" id="ds-flow" data-slot="r2b">
+        <div class="ds-head"><h2>Token 流 <span>全部线路</span></h2>
+          <div class="ds-chart-state"><span id="ds-range" role="status"></span>
+            <button type="button" id="ds-retry" hidden>重试</button></div></div>
+        <div id="ds-chart"></div>
+      </section>
+      <section class="card" id="ds-models">
+        <div class="ds-head"><h2>模型明细 <span id="ds-detail-label"></span></h2><span>输入含缓存写入，命中单列</span></div>
+        <div id="ds-detail"></div>
+        <details class="ds-source"><summary>查看计数来源</summary><p id="ds-note"></p></details>
+      </section>
+    </main>
+    <section id="anthropic-view" class="glance-shell" data-glance-view="anthropic" data-provider-view="anthropic" aria-label="Anthropic · 学校与个人账户速览" hidden>
+      <section id="an-r1a" class="card glance-slot" data-slot="r1a" aria-labelledby="an-r1a-h" aria-busy="true">
+        <div class="card-head"><h2 id="an-r1a-h">学校与个人额度</h2></div>
+        <div class="glance-body" data-live><button type="button" aria-pressed="false" data-slot-account="school" disabled>学校 · 读取中</button><button type="button" aria-pressed="false" data-slot-account="personal" disabled>个人 · 读取中</button></div>
+      </section>
+      <section id="an-r1b" class="card glance-slot" data-slot="r1b" aria-labelledby="an-r1b-h" aria-busy="true">
+        <div class="card-head"><h2 id="an-r1b-h">近 48 小时用量</h2></div>
+        <div class="glance-body" data-live>正在读取近 48 小时用量</div>
+      </section>
+      <section id="an-r2a" class="card glance-slot" data-slot="r2a" aria-labelledby="an-r2a-h" aria-busy="true">
+        <div class="card-head"><h2 id="an-r2a-h">近 24 小时额度历史</h2></div>
+        <div class="glance-plot" tabindex="0" data-live aria-label="近 24 小时额度历史，左右键逐点，Esc 恢复摘要"></div>
+        <div class="chart-context"><p class="glance-caption" data-live>正在读取近 24 小时额度历史</p><div id="an-r2a-readout" class="plot-readout" role="status" aria-atomic="true" hidden></div></div>
+        <div class="chart-legend" data-live></div>
+      </section>
+      <section id="an-r2b" class="card glance-slot" data-slot="r2b" aria-labelledby="an-r2b-h" aria-busy="true">
+        <div class="card-head"><h2 id="an-r2b-h">近 1 小时 Token 流</h2></div>
+        <div class="glance-plot" tabindex="0" data-live aria-label="近 1 小时 Token 流，左右键逐点，Esc 恢复摘要"></div>
+        <div class="chart-context"><p class="glance-caption" data-live>正在读取近 1 小时 Token 流</p><div id="an-r2b-readout" class="plot-readout" role="status" aria-atomic="true" hidden></div></div>
+        <div class="chart-legend" data-live></div>
+      </section>
+    </section>
+    <section id="google-view" class="glance-shell" data-glance-view="google" data-provider-view="google" aria-label="Google · Antigravity 速览" hidden>
+      <section id="gg-r1a" class="card glance-slot" data-slot="r1a" aria-labelledby="gg-r1a-h" aria-busy="true">
+        <div class="card-head"><h2 id="gg-r1a-h">Neon 与 Antigravity 额度</h2></div>
+        <div class="glance-body" data-live>正在读取 Neon 与 Antigravity 额度</div>
+      </section>
+      <section id="gg-r1b" class="card glance-slot" data-slot="r1b" aria-labelledby="gg-r1b-h" aria-busy="true">
+        <div class="card-head"><h2 id="gg-r1b-h">Token 用量</h2></div>
+        <div class="glance-body" data-live>正在读取 Token 用量</div>
+      </section>
+      <section id="gg-r2a" class="card glance-slot" data-slot="r2a" aria-labelledby="gg-r2a-h" aria-busy="true">
+        <div class="card-head"><h2 id="gg-r2a-h">额度消耗与重置历史</h2></div>
+        <div class="glance-plot" tabindex="0" data-live aria-label="额度消耗与重置历史，左右键逐点，Esc 恢复摘要"></div>
+        <div class="chart-context"><p class="glance-caption" data-live>正在读取额度消耗与重置历史</p><div id="gg-r2a-readout" class="plot-readout" role="status" aria-atomic="true" hidden></div></div>
+        <div class="chart-legend" data-live></div>
+      </section>
+      <section id="gg-r2b" class="card glance-slot" data-slot="r2b" aria-labelledby="gg-r2b-h" aria-busy="true">
+        <div class="card-head"><h2 id="gg-r2b-h">近 1 小时 Token 流</h2></div>
+        <div class="glance-plot" tabindex="0" data-live aria-label="近 1 小时 Token 流，左右键逐点，Esc 恢复摘要"></div>
+        <div class="chart-context"><p class="glance-caption" data-live>正在读取近 1 小时 Token 流</p><div id="gg-r2b-readout" class="plot-readout" role="status" aria-atomic="true" hidden></div></div>
+        <div class="chart-legend" data-live></div>
+      </section>
+    </section>
+
+    <main id="dashboard-grid" class="dashboard-grid glance-layout" data-provider-view="openai" aria-label="OpenAI · Codex 账本">
+      <section id="forecast-models" tabindex="-1" class="card runway-card span-5" data-card-id="runway-analytics">
+        <div class="card-head">
+          <div><h2 id="forecast-title">模型余额预测</h2></div>
+          <span id="model-forecast-badge" class="source-badge partial">读取中</span>
+        </div>
+        <span id="forecast-announcement" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></span>
+        <div id="model-forecast-panel" class="model-forecast" role="region" tabindex="-1" aria-labelledby="forecast-title">
+          <div class="empty-state compact">正在读取本轮额度与适用费率…</div>
+        </div>
+      </section>
+
+      <section id="usage-summary-strip" class="card usage-summary-strip span-7" data-card-id="usage-summary"
+        aria-labelledby="usage-summary-title">
+        <div class="card-head usage-summary-head">
+          <div>
+            <h2 id="usage-summary-title">Token 用量总览</h2>
+          </div>
+          <div class="card-tools usage-summary-actions">
+            <div class="accounting-mode-switch" role="group" aria-label="Token 用量口径">
+              <button type="button" data-accounting-mode="inclusive" class="active" aria-pressed="true"
+                title="精确 = 逐条核实的 Token；估算 = 无法逐条核实、按保守规则补出的用量">完整（精确 + 估算）</button>
+              <button type="button" data-accounting-mode="exact" aria-pressed="false"
+                title="只显示逐条核实过的 Token">仅精确</button>
+            </div>
+            <span id="usage-summary-status" class="source-badge partial" role="status" aria-live="polite">等待读取</span>
+          </div>
+        </div>
+        <div id="usage-summary-periods" class="usage-summary-periods">
+          <div data-usage-period="today"><span>今日</span><strong>读取中</strong><small>等待读取</small></div>
+          <div data-usage-period="yesterday"><span>昨日</span><strong>读取中</strong><small>等待读取</small></div>
+          <div data-usage-period="7d"><span>近 7 天</span><strong>读取中</strong><small>等待读取</small></div>
+          <div data-usage-period="30d"><span>近 30 天</span><strong>读取中</strong><small>等待读取</small></div>
+          <div data-usage-period="all"><span>全部历史</span><strong>读取中</strong><small>等待读取</small></div>
+        </div>
+        <div id="usage-capacity-estimate" class="usage-capacity-estimate" aria-label="已发生用量与额度周期">
+          <div data-capacity-metric="rolling48"><span>近 48 小时精确用量</span><strong>读取中</strong><small>等待读取</small></div>
+          <div data-capacity-metric="quota-delta" title="日历“今日”与额度周期是不同时间窗，不能直接相除"><span>本周期已用</span><strong>读取中</strong><small>官方窗口</small></div>
+          <div data-capacity-metric="capacity"><span>近期满额用量</span><strong>读取中</strong><small>已触顶周期</small></div>
+        </div>
+        <p id="usage-capacity-note" class="usage-capacity-note"></p>
+        <details id="codex-sources" class="oa-disclosure" hidden>
+          <summary id="codex-sources-status">查看来源</summary>
+          <p id="codex-gaps" class="coverage-note"></p>
+        </details>
+      </section>
+
+      <section id="quota-trend" class="card quota-history-card span-6" data-card-id="quota-history">
+        <div class="card-head">
+          <div><h2>额度消耗与重置历史</h2></div>
+          <div class="card-tools">
+            <label class="inline-select">额度窗口
+              <select id="quota-history-window"><option value="primary">主窗口</option><option value="secondary">次窗口</option></select>
+            </label>
+            <label class="inline-select">范围
+              <select id="quota-history-range">
+                <option value="1">最近 1 天</option>
+                <option value="7">最近 7 天</option>
+                <option value="30">最近 30 天</option>
+                <option value="90">最近 90 天</option>
+                <option value="180">最近 180 天</option>
+                <option value="366">全部可用历史</option>
+                <option value="custom">自定义日期</option>
+              </select>
+            </label>
+            <span id="quota-history-badge" class="source-badge partial">等待读取</span>
+          </div>
+        </div>
+        <form id="quota-history-custom-range" class="history-custom-range" hidden>
+          <label>开始日期<input id="quota-history-custom-from" type="date" required></label>
+          <label>结束日期（含）<input id="quota-history-custom-to" type="date" required></label>
+          <button type="submit">应用日期</button>
+        </form>
+        <div id="quota-history-chart" tabindex="0" aria-label="额度历史，左右键逐个读数查看，PageUp/PageDown 跳 10 个，Home/End 到首尾" aria-describedby="quota-history-tooltip" class="quota-history-chart empty">
+          <span id="quota-history-y-unit" class="chart-y-unit" aria-hidden="true">剩余 %</span>
+          <svg viewBox="0 0 900 260" preserveAspectRatio="none" role="img" aria-label="额度剩余比例与重置事件曲线">
+            <g class="quota-history-grid"></g>
+            <path class="quota-history-line"></path>
+            <g class="quota-history-single-sample"></g>
+            <g class="quota-local-readings"></g>
+            <g class="quota-reset-markers"></g>
+            <g class="quota-local-markers"></g>
+            <line class="quota-history-crosshair" x1="0" y1="14" x2="0" y2="220" hidden></line>
+          </svg>
+          <div id="quota-history-axis" class="history-axis" aria-hidden="true"></div>
+          <div id="quota-history-values" class="value-axis" aria-hidden="true"></div>
+          <div class="quota-reset-points" aria-hidden="true"></div>
+          <div class="quota-local-points" aria-hidden="true"></div>
+          <span class="quota-history-point" hidden aria-hidden="true"></span>
+          <div class="empty-state">尚无可展示的额度历史；未知区间不会填成 100%。</div>
+        </div>
+        <div class="chart-context">
+          <details class="oa-disclosure">
+            <summary id="quota-history-summary">额度观测明细</summary>
+            <p id="quota-history-meta" class="advanced-analytics-meta">纵轴显示剩余额度，重置时刻在曲线上标记。</p>
+            <p class="oa-chart-help">本地时间 · 停采、重置或间隔超 1 小时断线，不补零。本机换窗表示重置时间推后、已用比例回落，账户未核实。此标记不会断开官方曲线，也不计入账户重置。</p>
+          </details>
+          <div id="quota-history-tooltip" class="plot-readout" aria-atomic="true" role="status" hidden></div>
+        </div>
+        <div class="chart-legend">
+          <span><i class="legend-line total"></i>剩余额度</span>
+          <span id="quota-local-readings-legend" hidden><i class="legend-line"></i>本机缺口观测 · 账户未核实</span>
+          <span><i class="quota-reset-legend"></i>观测到的额度重置</span>
+          <span class="quota-local-legend-item"><i class="quota-local-legend"></i>本机换窗 · 账户未核实</span>
+          <span>本地时间 · 间断处不补零</span>
+        </div>
+      </section>
+
+      <section id="realtime" class="card chart-card span-6" data-card-id="history">
+        <div class="card-head history-card-head">
+          <div><h2 id="history-title">1 小时完整 Token 流</h2></div>
+          <div class="card-tools history-card-tools">
+            <div class="history-range-switcher" role="group" aria-label="Token 流时间范围">
+              <button type="button" data-history-range="1" class="active" aria-pressed="true">1h</button>
+              <button type="button" data-history-range="6" aria-pressed="false">6h</button>
+              <button type="button" data-history-range="24" aria-pressed="false">24h</button>
+              <button type="button" data-history-range="168" aria-pressed="false">7d</button>
+              <button type="button" data-history-range="720" aria-pressed="false">30d</button>
+              <button type="button" data-history-range="2160" aria-pressed="false">90d</button>
+              <button type="button" data-history-range="all" aria-pressed="false">全部</button>
+              <button type="button" data-history-range="custom" aria-pressed="false">自定义</button>
+            </div>
+          <button id="history-backfill-now" type="button" class="secondary-action" title="运行一次有界快速回填；不会改写源会话文件">立即回填一批</button>
+          <span id="history-badge" class="source-badge partial">等待读取</span>
+          </div>
+        </div>
+        <form id="history-custom-range" class="history-custom-range" hidden>
+          <label>开始日期<input id="history-custom-from" type="date" required></label>
+          <label>结束日期（含）<input id="history-custom-to" type="date" required></label>
+          <button type="submit">应用日期</button>
+        </form>
+        <div id="history-chart" tabindex="0" aria-label="用量历史，左右键逐桶查看，PageUp/PageDown 跳 10 桶，Home/End 到首尾" aria-describedby="history-tooltip" class="history-chart empty">
+          <span id="history-y-unit" class="chart-y-unit" aria-hidden="true">Token/1 分钟</span>
+          <svg viewBox="0 0 900 260" preserveAspectRatio="none" role="img" aria-label="过去 1 小时已观测 Token 增量图" aria-describedby="history-tail-status">
+            <defs>
+              <linearGradient id="area-fill" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stop-color="var(--accent)" stop-opacity=".36"/>
+                <stop offset="100%" stop-color="var(--accent)" stop-opacity="0"/>
+              </linearGradient>
+            </defs>
+            <g class="chart-grid"></g>
+            <g id="history-unknown-tail" class="token-flow-unknown-tail" hidden aria-hidden="true">
+              <rect x="0" y="10" width="0" height="210"></rect>
+              <line x1="0" y1="10" x2="0" y2="220"></line>
+            </g>
+            <path class="area-path" fill="url(#area-fill)"></path>
+            <path class="line-path"></path>
+            <path class="gap-path"></path>
+            <g class="gap-markers"></g>
+            <g class="history-singletons"></g>
+            <line class="hover-crosshair" x1="0" y1="10" x2="0" y2="220"></line>
+          </svg>
+          <span id="history-unknown-tail-label" class="token-flow-unknown-tail-label" hidden aria-hidden="true">精确观测截至</span>
+          <span class="point-marker" hidden aria-hidden="true"></span>
+          <div id="history-values" class="value-axis" aria-hidden="true"></div>
+          <div id="history-axis" class="history-axis" aria-hidden="true"></div>
+          <div class="empty-state">等待首笔用量</div>
+        </div>
+        <p id="history-tail-status" class="sr-only" aria-live="polite">当前视图末尾没有未观测区间。</p>
+        <div class="chart-context">
+          <details class="oa-disclosure">
+            <summary id="history-summary">记录与覆盖范围</summary>
+            <div class="history-facts">
+              <div id="history-meta" class="history-meta" role="status" aria-live="polite">1 分钟/点 · 等待序列</div>
+              <div id="history-coverage" class="history-coverage" role="status" aria-live="polite">正在读取记录</div>
+            </div>
+            <p class="oa-chart-help">已确认无事件记 0。未观测断线 · 虚线边界表示已确认的来源缺口。</p>
+          </details>
+          <div id="history-tooltip" class="plot-readout" aria-atomic="true" role="status" hidden></div>
+        </div>
+        <div class="chart-legend">
+          <span><i class="legend-line total"></i>Token 增量</span>
+          <span><i class="legend-gap"></i>来源缺口</span>
+          <span>本地时间 · 悬停或按左右键看明细</span>
+        </div>
+      </section>
+
+      <section id="overview" class="card quota-card span-12" data-card-id="quota">
+        <div class="card-head">
+          <div><h2 id="comparison-title">模型容量对照</h2></div>
+          <a class="ledger-link" href="#forecast-models">调整估算方式 ↑</a>
+        </div>
+        <div id="model-comparison" class="model-forecast" role="region" tabindex="-1" aria-labelledby="comparison-title"></div>
+        <div class="quota-source-row">
+          <a id="quota-collection" href="#health">官方额度采集 · 查看诊断</a>
+          <span id="quota-source-badge" class="source-badge partial">读取中</span>
+        </div>
+        <div id="quota-windows" class="quota-window-list" aria-label="全部额度窗口">
+          <div class="quota-window-empty">额度未知（不会按 0 或“无限”处理）</div>
+        </div>
+      </section>
+
+      <section id="usage-reports" class="card usage-report-card span-12" data-card-id="usage-reports" data-display-tier="advanced">
+        <div class="card-head">
+          <div><h2>使用报表与导出</h2></div>
+          <span id="usage-report-badge" class="source-badge exact">精确增量</span>
+        </div>
+        <form id="usage-report-form" class="report-control-grid">
+          <label>周期
+            <select id="usage-report-period">
+              <option value="day" selected>日</option>
+              <option value="week">周</option>
+              <option value="month">月</option>
+              <option value="total">范围合计</option>
+            </select>
+          </label>
+          <label>开始日期
+            <input id="usage-report-from" type="date" required>
+          </label>
+          <label>结束日期（含）
+            <input id="usage-report-to" type="date" required>
+          </label>
+          <label>分组
+            <select id="usage-report-group">
+              <option value="none">全部</option>
+              <option value="session" selected>主任务</option>
+              <option value="project">项目</option>
+              <option value="model">模型</option>
+              <option value="tool">工具</option>
+              <option value="agent">代理</option>
+            </select>
+          </label>
+          <label>过滤字段
+            <select id="usage-report-filter-kind">
+              <option value="none">不过滤</option>
+              <option value="sessionId">会话 ID</option>
+              <option value="projectId">项目/仓库 ID</option>
+              <option value="model">模型</option>
+              <option value="tool">工具</option>
+              <option value="agent">代理</option>
+            </select>
+          </label>
+          <label>过滤值
+            <input id="usage-report-filter-value" type="search" maxlength="256" autocomplete="off" placeholder="可选">
+          </label>
+          <button type="submit">生成报表</button>
+        </form>
+        <div class="report-toolbar">
+          <div id="usage-report-meta" class="advanced-analytics-meta" role="status" aria-live="polite">首次打开会自动生成近 30 天报表；调整条件后可手动重新生成。</div>
+          <div>
+            <button id="usage-report-json" type="button" class="secondary-action" disabled>下载 JSON</button>
+            <button id="usage-report-csv" type="button" class="secondary-action" disabled>下载 CSV</button>
+          </div>
+        </div>
+        <div id="usage-report-summary" class="report-summary">
+          <div><span>总 Token</span><strong>读取中</strong></div>
+          <div><span>主任务</span><strong>读取中</strong></div>
+          <div><span>时区</span><strong>读取中</strong></div>
+        </div>
+        <p class="usage-summary-note">总 Token 使用来源报告总量的精确增量；旧来源未提供的缓存写入或推理分量可能以兼容 0 显示，不代表明确观测到 0。</p>
+        <div class="advanced-report-table-wrap" tabindex="0" role="region" aria-label="使用报表明细">
+          <table class="advanced-report-table">
+            <thead><tr>
+              <th>周期</th><th>维度</th><th>输入</th><th>缓存输入</th><th>输出</th>
+              <th>推理输出</th><th>总量</th><th>数据覆盖</th>
+            </tr></thead>
+            <tbody id="usage-report-rows"><tr><td colspan="8" class="empty-state compact">准备生成近 30 天报表…</td></tr></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="card metric-card span-4" data-card-id="live">
+        <div class="card-head">
+          <div><h2>进行中的任务</h2></div>
+          <span class="pulse-dot" aria-label="活动状态"></span>
+        </div>
+        <strong id="active-session-count" class="hero-number">读取中</strong>
+        <div class="metric-split">
+          <div><span>累计记录的任务</span><strong id="indexed-session-count">读取中</strong></div>
+          <div>
+            <span title="任务派生的子代理、分叉与自动化等后台会话">子代理与后台会话</span>
+            <span class="child-counts"><strong id="child-session-count">读取中</strong><small id="active-child-session-count">读取中</small></span>
+          </div>
+        </div>
+      </section>
+
+      <section class="card metric-card span-4" data-card-id="runtime">
+        <div class="card-head">
+          <div><h2>Codex 程序资源占用</h2></div>
+          <span id="process-source-badge" class="source-badge partial">等待读取</span>
+        </div>
+        <strong id="process-memory" class="hero-number compact-number">读取中</strong>
+        <div class="metric-note">Codex 及其子进程占用的内存 · 与 Token 额度无关</div>
+        <div class="metric-split">
+          <div><span>CPU</span><strong id="process-cpu">读取中</strong></div>
+          <div><span>独占内存</span><strong id="process-private-memory">读取中</strong></div>
+          <div><span>主进程 / 子进程</span><strong id="process-count">读取中</strong></div>
+        </div>
+      </section>
+
+      <section class="card span-12" data-card-id="processes" data-display-tier="advanced">
+        <div class="card-head">
+          <div><h2>Codex 进程与内存明细</h2></div>
+          <span class="source-badge exact">系统实时取样</span>
+        </div>
+        <p class="usage-attribution-note">汇总所有可信 Codex 主进程及其子进程；缩进表示父子归属，程序名与 PID 收进“技术详情”。</p>
+        <div class="process-legend"><span>上 · 当前占用</span><span>下 · 独占内存</span><span>同一刻度</span></div>
+        <div id="process-list" class="rank-list process-tree" aria-label="Codex 进程父子树" tabindex="0">
+          <div class="empty-state compact">尚未发现 Codex 进程</div>
+        </div>
+      </section>
+
+      <section id="sessions" class="card span-12" data-card-id="sessions">
+        <div class="card-head">
+          <div><h2>任务与后台活动</h2></div>
+          <div class="card-tools">
+            <span id="session-lineage-summary" class="source-badge exact" role="status" aria-live="polite">可见任务独立计量</span>
+            <button class="size-button" type="button" title="切换卡片宽度">↔</button>
+          </div>
+        </div>
+        <p class="session-lineage-note">每行是一项当前可见任务，只统计本任务新产生的真实 Token；继承上下文不重复计量。已归档与不可见活动单独汇总。</p>
+        <div class="session-catalog-controls">
+          <form id="session-filter-form" class="session-filter-form" role="search">
+            <label for="session-filter-input">筛选任务</label>
+            <input id="session-filter-input" type="search" maxlength="200" autocomplete="off" placeholder="任务名称、项目或模型">
+            <button type="submit">筛选</button>
+            <button id="session-filter-clear" type="button" class="secondary-action" disabled>清除</button>
+          </form>
+          <span id="session-sort-summary" class="session-sort-summary" role="status" aria-live="polite">最近活动 · 降序</span>
+          <div class="session-pager" role="group" aria-label="会话目录分页">
+            <span id="session-page-summary" role="status" aria-live="polite" tabindex="-1">正在读取完整会话目录…</span>
+            <label for="session-page-size">每页</label>
+            <select id="session-page-size">
+              <option value="25">25</option>
+              <option value="50" selected>50</option>
+              <option value="100">100</option>
+            </select>
+            <button id="session-page-prev" type="button" aria-label="上一页" disabled>上一页</button>
+            <button id="session-page-next" type="button" aria-label="下一页" disabled>下一页</button>
+          </div>
+        </div>
+        <div class="table-wrap" tabindex="0" role="region" aria-label="任务与后台活动列表">
+          <table>
+            <thead><tr>
+              <th scope="col" aria-sort="none"><button type="button" class="session-sort-button" data-session-sort="status">状态</button></th>
+              <th scope="col" aria-sort="none"><button type="button" class="session-sort-button" data-session-sort="title">任务名称</button></th>
+              <th scope="col" aria-sort="none"><button type="button" class="session-sort-button" data-session-sort="project">项目</button></th>
+              <th scope="col" aria-sort="none"><button type="button" class="session-sort-button" data-session-sort="model">模型</button></th>
+              <th scope="col" aria-sort="none"><button type="button" class="session-sort-button" data-session-sort="tokens">真实监测增量</button></th>
+              <th scope="col" aria-sort="none"><button type="button" class="session-sort-button" data-session-sort="context">上下文占用</button></th>
+              <th scope="col" aria-sort="descending"><button type="button" class="session-sort-button active" data-session-sort="lastEventAt">最近活动</button></th>
+              <th scope="col" aria-sort="none"><button type="button" class="session-sort-button" data-session-sort="coverage">数据完整性</button></th>
+            </tr></thead>
+            <tbody id="session-table" data-pending><tr><td colspan="8" class="empty-state">正在索引会话…</td></tr></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="speed" class="card speed-card span-12" data-card-id="speed" aria-labelledby="speed-title">
+        <div class="card-head">
+          <div><h2 id="speed-title">生成速度</h2></div>
+          <div class="card-tools">
+            <label class="inline-select">历史范围
+              <select id="speed-range"><option value="1">近 1 小时</option><option value="24" selected>近 24 小时</option><option value="168">近 7 天</option></select>
+            </label>
+            <span id="speed-badge" class="source-badge partial" role="status">等待读取</span>
+          </div>
+        </div>
+        <div class="speed-content">
+          <div class="speed-current">
+            <span class="speed-caption">最近单次响应平均</span>
+            <div class="speed-reading is-unknown"><strong id="speed-value">读取中</strong><span>tok/s</span></div>
+            <strong id="speed-model" class="speed-model">暂无计时样本</strong>
+            <small id="speed-observed">等待含计时证据的响应记录</small>
+            <div class="metric-split">
+              <div><span>输出 Token</span><strong id="speed-output">读取中</strong></div>
+              <div><span>日志计时</span><strong id="speed-duration">读取中</strong></div>
+            </div>
+          </div>
+          <div class="speed-history">
+            <div id="speed-meta" class="advanced-analytics-meta" role="status">等待读取速度历史。</div>
+            <div id="speed-chart" class="speed-chart empty" tabindex="0" role="group" aria-label="输出 Token 速度历史；左右方向键逐个计时样本查看，PageUp/PageDown 跳 10 个，Home/End 到首尾" aria-describedby="speed-detail">
+              <span id="speed-y-unit" class="chart-y-unit" aria-hidden="true">tok/s</span>
+              <svg viewBox="0 0 900 220" preserveAspectRatio="none" role="img" aria-label="单次响应平均输出速度，单位 tok/s">
+                <g class="advanced-flow-grid speed-grid" aria-hidden="true"><line x1="0" y1="20" x2="900" y2="20"></line><line x1="0" y1="60" x2="900" y2="60"></line><line x1="0" y1="100" x2="900" y2="100"></line><line x1="0" y1="140" x2="900" y2="140"></line><line class="baseline" x1="0" y1="180" x2="900" y2="180"></line></g>
+                <path class="speed-line-path"></path><g class="speed-single-points"></g>
+                <line class="speed-crosshair" x1="0" y1="20" x2="0" y2="180" hidden></line>
+              </svg>
+              <span class="speed-point" hidden aria-hidden="true"></span>
+              <div id="speed-y-axis" class="speed-y-axis" aria-hidden="true"></div>
+              <div class="empty-state">所选范围暂无可验证计时样本。</div>
+            </div>
+            <div id="speed-x-axis" class="speed-axis" aria-hidden="true"></div>
+            <p id="speed-detail" class="microcopy" role="status">指向曲线、轻点或用左右方向键查看计时样本；没有计时证据的区间留空。</p>
+          </div>
+        </div>
+        <p class="microcopy speed-method">输出 Token ÷ 日志记录的响应耗时（含首 Token 等待）。</p>
+      </section>
+
+      <section id="realtime-analysis" class="card advanced-flow-card span-12" data-card-id="advanced-token-flow">
+        <div class="card-head">
+          <div><h2>实时 Token 流分析</h2></div>
+          <span id="advanced-flow-badge" class="source-badge partial">等待读取</span>
+        </div>
+        <form id="advanced-flow-form" class="advanced-control-grid">
+          <label>时间窗
+            <select id="advanced-flow-range">
+              <option value="60">1 分钟</option>
+              <option value="300" selected>5 分钟</option>
+              <option value="900">15 分钟</option>
+              <option value="3600">60 分钟</option>
+              <option value="86400">1 天</option>
+              <option value="604800">7 天</option>
+              <option value="custom">自定义时间</option>
+            </select>
+          </label>
+          <div id="advanced-flow-custom-range" class="advanced-flow-custom-range" hidden>
+            <label>开始<input id="advanced-flow-custom-from" type="datetime-local" required></label>
+            <label>结束<input id="advanced-flow-custom-to" type="datetime-local" required></label>
+          </div>
+          <label>请求粒度
+            <select id="advanced-flow-bucket">
+              <option value="1">1 秒</option>
+              <option value="5" selected>5 秒</option>
+              <option value="15">15 秒</option>
+              <option value="60">60 秒</option>
+            </select>
+          </label>
+          <label>分组
+            <select id="advanced-flow-group">
+              <option value="none">全部</option>
+              <option value="session">会话</option>
+              <option value="project">项目</option>
+              <option value="model">模型</option>
+              <option value="tool">工具</option>
+              <option value="agent">代理</option>
+            </select>
+          </label>
+          <label>过滤字段
+            <select id="advanced-flow-filter-kind">
+              <option value="none">不过滤</option>
+              <option value="sessionId">会话 ID</option>
+              <option value="projectId">项目/仓库 ID</option>
+              <option value="model">模型</option>
+              <option value="tool">工具</option>
+              <option value="agent">代理</option>
+            </select>
+          </label>
+          <label class="advanced-filter-value">过滤值
+            <input id="advanced-flow-filter-value" type="search" maxlength="256" autocomplete="off" placeholder="精确 ID 或标签">
+          </label>
+          <button type="submit">应用</button>
+        </form>
+        <div id="advanced-flow-meta" class="advanced-analytics-meta" role="status" aria-live="polite">等待精确样本；空档不会被补成 0。</div>
+        <div id="advanced-flow-chart" class="advanced-flow-chart empty" tabindex="0"
+          role="group" aria-label="实时 Token 增量流图；左右方向键逐桶读取全部系列，PageUp/PageDown 跳 10 桶，Home/End 到首尾"
+          aria-describedby="advanced-flow-accessible-summary">
+          <span id="advanced-flow-y-unit" class="chart-y-unit" aria-hidden="true">Token/桶</span>
+          <svg viewBox="0 0 900 260" preserveAspectRatio="none" role="img" aria-label="实时 Token 增量流图">
+            <g class="advanced-flow-grid" aria-hidden="true">
+              <line x1="0" y1="20" x2="900" y2="20"></line>
+              <line x1="0" y1="71.25" x2="900" y2="71.25"></line>
+              <line x1="0" y1="122.5" x2="900" y2="122.5"></line>
+              <line x1="0" y1="173.75" x2="900" y2="173.75"></line>
+              <line class="baseline" x1="0" y1="225" x2="900" y2="225"></line>
+            </g>
+            <g id="advanced-flow-unknown-tail" class="token-flow-unknown-tail" hidden aria-hidden="true">
+              <rect x="0" y="20" width="0" height="205"></rect>
+              <line x1="0" y1="20" x2="0" y2="225"></line>
+            </g>
+            <g id="advanced-flow-paths"></g>
+            <line id="advanced-flow-crosshair" class="advanced-flow-crosshair"
+              x1="0" y1="20" x2="0" y2="225" hidden></line>
+          </svg>
+          <span id="advanced-flow-unknown-tail-label" class="token-flow-unknown-tail-label" hidden aria-hidden="true">精确观测截至</span>
+          <span id="advanced-flow-point" class="advanced-flow-point" hidden aria-hidden="true"></span>
+          <div id="advanced-flow-peaks" class="advanced-flow-peaks" aria-hidden="true"></div>
+          <div id="advanced-flow-y-axis" class="advanced-flow-y-axis" aria-hidden="true"></div>
+          <div id="advanced-flow-x-axis" class="advanced-flow-x-axis" aria-hidden="true"></div>
+          <div id="advanced-flow-tooltip" class="advanced-flow-tooltip" role="status" hidden></div>
+          <div class="empty-state">尚无符合过滤条件的精确 Token 增量。</div>
+        </div>
+        <p id="advanced-flow-accessible-summary" class="sr-only">尚无精确 Token 增量样本。</p>
+        <div id="advanced-flow-legend" class="advanced-flow-legend" aria-label="Token 流图例"></div>
+      </section>
+
+      <section id="analytics" class="card span-4" data-card-id="tools" data-display-tier="advanced">
+        <div class="card-head">
+          <div><h2>使用归属：项目、模型、工具与子代理</h2></div>
+          <div class="card-tools usage-window-tools">
+            <div class="usage-range-switcher" role="group" aria-label="项目榜统计范围">
+              <button type="button" data-usage-range="24" class="active" aria-pressed="true">24h</button>
+              <button type="button" data-usage-range="168" aria-pressed="false">7d</button>
+              <button type="button" data-usage-range="720" aria-pressed="false">30d</button>
+              <button type="button" data-usage-range="0" aria-pressed="false">全部</button>
+            </div>
+            <button id="usage-analytics-refresh" type="button" class="secondary-action">刷新归属</button>
+            <span id="usage-analytics-badge" class="source-badge partial">等待读取</span>
+          </div>
+        </div>
+        <div class="usage-tabs" role="tablist" aria-label="分析维度">
+          <button id="usage-tab-projects" type="button" class="usage-tab active" data-usage-tab="projects" role="tab" aria-selected="true" aria-controls="usage-list" tabindex="0">项目</button>
+          <button id="usage-tab-models" type="button" class="usage-tab" data-usage-tab="models" role="tab" aria-selected="false" aria-controls="usage-list" tabindex="-1">模型</button>
+          <button id="usage-tab-tools" type="button" class="usage-tab" data-usage-tab="tools" role="tab" aria-selected="false" aria-controls="usage-list" tabindex="-1">工具</button>
+          <button id="usage-tab-subAgents" type="button" class="usage-tab" data-usage-tab="subAgents" role="tab" aria-selected="false" aria-controls="usage-list" tabindex="-1">子代理活动</button>
+        </div>
+        <p id="usage-attribution-note" class="usage-attribution-note">“项目”指任务实际工作的文件夹或 Git 仓库，不是任务名称。子代理和分支的 Token 归并到所属任务；无法确认归属的后台活动会单列提示。</p>
+        <div id="usage-list" class="rank-list usage-rank-list" role="tabpanel" aria-labelledby="usage-tab-projects"><div class="empty-state compact">正在聚合使用维度…</div></div>
+      </section>
+
+      <section class="card content-card span-12" data-card-id="content" data-display-tier="advanced">
+        <div class="card-head">
+          <div><h2>内容分析</h2></div>
+          <div class="card-tools">
+            <button id="content-analytics-refresh" type="button" class="secondary-action">刷新内容</button>
+            <span id="content-analytics-badge" class="source-badge partial">检查设置中</span>
+          </div>
+        </div>
+        <p id="content-analytics-notice" class="privacy-notice">只展示计数与分组，不在此卡片返回消息正文。</p>
+        <div id="content-analytics-disabled" class="content-disabled" hidden>
+          <strong>内容分析已停用</strong>
+          <span>内容保存开关已关闭；本次查询不会读取或返回已存储消息。</span>
+        </div>
+        <div id="content-analytics-body">
+          <div class="content-stat-grid">
+            <div><span>消息</span><strong id="content-message-count">读取中</strong></div>
+            <div><span>会话</span><strong id="content-session-count">读取中</strong></div>
+            <div><span>字符</span><strong id="content-character-count">读取中</strong></div>
+            <div><span>窗口</span><strong id="content-window">读取中</strong></div>
+          </div>
+          <div class="content-dimensions">
+            <div><h3>项目分布</h3><div id="content-projects" class="rank-list dense"><div class="empty-state compact">等待聚合</div></div></div>
+            <div><h3>模型分布</h3><div id="content-models" class="rank-list dense"><div class="empty-state compact">等待聚合</div></div></div>
+            <div><h3>角色分布</h3><div id="content-roles" class="rank-list dense"><div class="empty-state compact">等待聚合</div></div></div>
+          </div>
+          <div class="content-bottom content-bottom-single">
+            <div>
+              <div class="subsection-head"><h3>会话聚合</h3><span>无正文</span></div>
+              <div id="content-sessions" class="session-summary-list"><div class="empty-state compact">等待会话聚合</div></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="health" class="card span-12" data-card-id="diagnostics" data-display-tier="advanced">
+        <div class="card-head">
+          <div><h2>数据诊断</h2></div>
+          <span id="diagnostic-badge" class="source-badge partial">正在初始化</span>
+        </div>
+        <p class="diagnostic-boundary">只显示本地采集后端上报；界面不会探测或执行 Codex CLI。路径、权限错误与 OTel 状态仅在 API 实际提供时显示。</p>
+        <p id="live-read-status" class="read-status" hidden></p>
+        <div class="doctor-toolbar">
+          <button id="support-summary-download" type="button" class="doctor-button">导出脱敏诊断摘要</button>
+          <span id="support-summary-status" role="status" aria-live="polite">只包含版本、布尔设置、来源状态与语义契约；不包含标题、路径、正文或访问令牌。</span>
+        </div>
+        <div id="diagnostic-list" class="diagnostic-list" aria-label="采集诊断">
+          <div class="empty-state compact">采集器正在启动</div>
+        </div>
+        <details open id="source-doctor-panel" class="source-doctor">
+          <summary>
+            <span><strong>数据来源深度检查</strong><small>按需运行完整数据库完整性检查；展开前不会读取该接口。</small></span>
+            <span id="source-doctor-badge" class="source-badge partial">尚未运行</span>
+          </summary>
+          <div class="source-doctor-body">
+            <div class="doctor-toolbar">
+              <button id="doctor-run" type="button" class="doctor-button">运行 / 刷新检查</button>
+              <span id="doctor-status" role="status" aria-live="polite">尚未运行；不会自动修复或改变文件。</span>
+            </div>
+            <div id="doctor-results" class="doctor-results">
+              <div class="empty-state compact">展开后按需读取数据库、来源路径与设置恢复状态。</div>
+            </div>
+            <fieldset id="doctor-repair-controls" class="doctor-repair-controls" disabled>
+              <legend>数据库修复（始终先演练）</legend>
+              <label>动作
+                <select id="doctor-repair-action">
+                  <option value="backup">仅创建验证备份</option>
+                  <option value="rebuild">准备重建候选（重启时应用）</option>
+                </select>
+              </label>
+              <button id="doctor-repair-dry-run" type="button" class="doctor-button">先执行安全演练</button>
+              <div id="doctor-repair-preview" class="doctor-repair-preview">尚无演练结果。</div>
+              <label class="doctor-confirm-row">精确输入 <code>REPAIR DATABASE</code>
+                <input id="doctor-repair-confirmation" type="text" autocomplete="off" spellcheck="false" placeholder="REPAIR DATABASE">
+              </label>
+              <label id="doctor-data-loss-row" class="doctor-risk-confirm" hidden>
+                <input id="doctor-allow-data-loss" type="checkbox">
+                <span>数据库已确认损坏；我理解重建会创建空数据库，随后只能从本地 JSONL 重新索引。</span>
+              </label>
+              <button id="doctor-repair-apply" type="button" class="doctor-button danger" disabled>执行已确认操作</button>
+              <div id="doctor-repair-result" class="doctor-repair-result" hidden>
+                <strong id="doctor-repair-result-title"></strong>
+                <dl id="doctor-repair-paths"></dl>
+              </div>
+            </fieldset>
+          </div>
+        </details>
+      </section>
+
+      <section class="card otel-card span-12" data-card-id="otel" data-display-tier="advanced">
+        <div class="card-head">
+          <div><h2>官方实时遥测</h2></div>
+          <span id="otel-badge" class="source-badge partial">等待读取</span>
+        </div>
+        <div class="otel-layout">
+          <div class="otel-status-panel">
+            <strong id="otel-state">等待接收器状态</strong>
+            <span id="otel-endpoint">127.0.0.1 · 本机回环</span>
+            <p id="otel-boundary-note">最近 24 小时 OTel 指标独立展示，不并入 JSONL Token 总览；明细默认保留 14 天且最多 25 万行。</p>
+            <div class="otel-config-actions">
+              <button id="otel-preview-config" type="button" class="otel-config-button">预览配置差异</button>
+              <button id="otel-copy-config" type="button" class="otel-config-button secondary">复制片段（手工）</button>
+            </div>
+            <small id="otel-config-status" role="status" aria-live="polite">推荐先预览并确认自动应用；手工配置片段包含本机接收 secret，复制后请谨慎处理。</small>
+          </div>
+          <div class="otel-stat-grid">
+            <div><span>24H 官方事件</span><strong id="otel-events">读取中</strong><small id="otel-last-event">等待接收器状态</small></div>
+            <div><span>24H 对话</span><strong id="otel-conversations">读取中</strong><small id="otel-transport">API / SSE / WS 读取中</small></div>
+            <div><span>24 小时官方 Token 旁路</span><strong id="otel-tokens">读取中</strong><small id="otel-token-breakdown">输入、缓存与输出读取中</small></div>
+            <div><span>最近批次</span><strong id="otel-batch">读取中</strong><small id="otel-batch-detail">尚未收到 OTLP JSON</small></div>
+          </div>
+        </div>
+        <div id="otel-config-wizard" class="otel-config-wizard" hidden>
+          <div class="otel-wizard-head">
+            <div><strong>Codex 配置变更预览</strong><small>仅替换根级 [otel] 配置；差异中的 Bearer 值已脱敏。</small></div>
+            <span id="otel-wizard-state" class="source-badge partial">预览</span>
+          </div>
+          <pre id="otel-config-diff" class="otel-config-diff" tabindex="0" aria-label="已脱敏的 Codex 配置差异"></pre>
+          <label class="otel-confirm-row">
+            <input id="otel-apply-confirm" type="checkbox">
+            <span>我已检查上述差异，并确认创建备份后写入 Codex config.toml。</span>
+          </label>
+          <div class="otel-wizard-actions">
+            <button id="otel-apply-config" type="button" class="otel-config-button" disabled>明确确认并应用</button>
+            <button id="otel-refresh-preview" type="button" class="otel-config-button secondary">重新预览</button>
+          </div>
+          <div id="otel-config-result" class="otel-config-result" hidden>
+            <strong id="otel-config-result-title">配置已应用，需重启 Codex</strong>
+            <span>安全备份</span>
+            <code id="otel-backup-path"></code>
+            <label class="otel-confirm-row">
+              <input id="otel-rollback-confirm" type="checkbox">
+              <span>我确认使用上述备份回滚当前 config.toml。</span>
+            </label>
+            <button id="otel-rollback-config" type="button" class="otel-config-button warning" disabled>确认回滚</button>
+          </div>
+        </div>
+      </section>
+
+      <section id="capacity-details" class="card span-12" aria-labelledby="capacity-details-title">
+        <div class="card-head"><h2 id="capacity-details-title">用量与计费明细</h2></div>
+        <p id="usage-summary-note" class="usage-summary-note">精确账本与保守估算分层保存；待回填来源不会冒充已完成统计。</p>
+        <div id="capacity-support" class="model-forecast"></div>
+        <section class="runway-context" aria-labelledby="runway-context-title">
+          <div class="context-heading">
+            <h3 id="runway-context-title">会话上下文</h3>
+            <select id="runway-session" aria-label="选择上下文会话"><option value="">跟随最近主任务</option></select>
+          </div>
+          <div id="runway-context-reading" role="region" aria-labelledby="runway-context-title">正在读取当前会话</div>
+        </section>
+        <details open class="runway-legacy">
+          <summary>实测速度与额度变化 <span id="runway-badge" class="source-badge partial">读取中</span></summary>
+          <div id="advanced-burn-windows" class="burn-window-grid" aria-label="滚动 Token 消耗窗口">
+            <div class="empty-state compact">等待 1 / 5 / 15 / 30 / 60 分钟窗口</div>
+          </div>
+          <div id="quota-rate-observations" class="quota-rate-observations" aria-label="已发生吞吐">正在读取近 60 分钟和 24 小时速度</div>
+          <div id="quota-rate-evidence" class="quota-rate-observations" aria-label="额度观测覆盖">正在读取额度观测</div>
+        </details>
+      </section>
+
+      <section id="ledger-change" class="card ledger-change span-12" aria-labelledby="ledger-change-title">
+        <details id="ledger-details">
+          <summary id="ledger-change-title">历史账本对账</summary>
+          <div class="card-tools">
+            <span id="ledger-change-status" class="source-badge partial" role="status"></span>
+            <button type="button" id="ledger-change-refresh" class="secondary-action">刷新对账</button>
+          </div>
+          <div id="ledger-change-body"></div>
+        </details>
+      </section>
+    </main>
+
+    <main id="claude-dashboard" class="claude-dashboard" hidden aria-labelledby="claude-summary-title">
+      <section class="card claude-card claude-summary">
+        <div class="card-head">
+          <div>
+            <h2 id="claude-summary-title">Anthropic 用量总览</h2>
+            <p class="claude-subtitle" id="claude-coverage">正在核对采集目录与账户范围</p>
+          </div>
+          <div class="card-tools">
+            <select id="claude-account-scope" class="claude-account-scope" aria-label="Claude 仪表盘账户">
+              <option value="current">跟随桌面账户</option>
+              <option value="all">全部本机记录</option>
+            </select>
+            <span id="claude-collector-badge" class="source-badge partial">连接中</span>
+            <button id="claude-rescan" class="secondary-action" type="button">立即重新扫描</button>
+          </div>
+        </div>
+        <div class="read-status claude-status">
+          <span id="claude-read-status" role="status" tabindex="-1"></span>
+          <button type="button" data-retry-claude hidden>重试账本</button>
+        </div>
+        <div class="claude-first">
+          <div id="claude-exact" tabindex="-1">正在读取近 48 小时原生用量</div>
+          <div class="claude-quota-panel">
+            <div id="claude-pools" role="region" tabindex="-1" aria-label="按账户查看额度池">正在读取额度池</div>
+            <div class="claude-quota-tools">
+              <p id="claude-quota-coverage" class="claude-subtitle"></p>
+              <button type="button" id="claude-jump" class="secondary-action">选择账户查看重置或校准</button>
+            </div>
+          </div>
+        </div>
+        <div class="read-status claude-status">
+          <span id="claude-quota-status" role="status" tabindex="-1"></span>
+          <button type="button" data-retry-claude hidden>重试额度</button>
+        </div>
+        <div class="claude-section-head">
+          <h3 id="claude-recent-title" tabindex="-1">原生模型分项</h3>
+          <a class="cf-link" href="#claude-forecast-title">整轮与剩余容量 ↓</a>
+          <button type="button" id="claude-precision" class="secondary-action" aria-pressed="false">精确数</button>
+        </div>
+        <div id="claude-exact-models"></div>
+        <p id="claude-periods-account" class="claude-subtitle">各周期用量</p>
+        <div id="claude-periods" class="usage-summary-periods claude-periods">
+          <div><span>今日</span><span class="claude-placeholder">读取中</span></div>
+          <div><span>昨日</span><span class="claude-placeholder">读取中</span></div>
+          <div><span>近 7 天</span><span class="claude-placeholder">读取中</span></div>
+          <div><span>近 30 天</span><span class="claude-placeholder">读取中</span></div>
+          <div><span>全部历史</span><span class="claude-placeholder">读取中</span></div>
+        </div>
+        <p id="claude-rescan-status" class="claude-note claude-rescan-status" role="status" aria-live="polite" hidden></p>
+        <p class="claude-note">金额为 API 等价美元，按模型价目换算，不是订阅账单。</p>
+        <p id="claude-gaps" class="coverage-note"></p>
+        <h3 id="claude-comparison" class="claude-comparison" tabindex="-1">T3 来源核对 · 全机</h3>
+        <p class="claude-subtitle">T3 未提供逐回合的计费账户，重叠量不随账户切换，也不另加到原生账本。</p>
+        <div id="claude-overlap" class="overlap-note">正在核对与 T3 的重叠用量</div>
+      </section>
+
+      <section class="card claude-card cf-panel" id="claude-forecast" aria-labelledby="claude-forecast-title">
+        <div class="card-head">
+          <h2 id="claude-forecast-title" tabindex="-1">整轮与剩余容量</h2>
+          <div class="card-tools">
+            <button type="button" class="secondary-action" id="claude-forecast-calibrate">录入 5 小时读数</button>
+            <button type="button" class="secondary-action" id="claude-forecast-refresh" aria-controls="claude-forecast-body">刷新额度</button>
+          </div>
+        </div>
+        <p id="claude-forecast-status" role="status" aria-atomic="true">等待原生账户</p>
+        <div id="claude-forecast-body"></div>
+      </section>
+
+      <section class="card claude-card claude-window-card">
+        <div class="card-head">
+          <div>
+            <h2>5 小时窗口 · 本机用量与预算</h2>
+            <p class="claude-subtitle">金额为 API 等价美元；手动预算仅用于本机记账。</p>
+          </div>
+          <span id="claude-block-badge" class="source-badge derived">本机记录</span>
+        </div>
+        <div id="claude-block" class="claude-block">
+          <div class="empty-state compact">等待数据</div>
+        </div>
+        <p id="claude-calibration-scope" class="claude-note"></p>
+        <form id="claude-calibration-form" class="claude-budget-form">
+          <label>Claude 桌面版显示的 5 小时已用<span class="claude-input"><input id="claude-calibration-percent" type="number" min="0" max="100" step="0.1" inputmode="decimal" placeholder="例如 33" aria-describedby="claude-calibration-scope claude-calibration-status"><i class="suffix">%</i></span></label>
+          <button type="submit" class="secondary-action">记录官方百分比</button>
+          <button id="claude-calibration-clear" type="button" class="secondary-action">清除此账户全部手录</button>
+          <small id="claude-calibration-status" role="status" aria-live="polite">记录此账户本轮的 5 小时已用百分比，供核对桌面读数。</small>
+        </form>
+        <details open class="claude-budget-details">
+          <summary>手动设置上限（API 等价美元，可选）</summary>
+          <form id="claude-budget-form" class="claude-budget-form">
+            <label>5 小时窗口上限<span class="claude-input"><i>$</i><input id="claude-budget-five" type="number" min="0" step="0.5" inputmode="decimal" placeholder="未设置"></span></label>
+            <label>每周上限<span class="claude-input"><i>$</i><input id="claude-budget-week" type="number" min="0" step="1" inputmode="decimal" placeholder="未设置"></span></label>
+            <button type="submit" class="secondary-action">保存上限</button>
+            <small id="claude-budget-status" role="status" aria-live="polite">清空输入框可取消本机预算。</small>
+          </form>
+        </details>
+      </section>
+
+      <section class="card claude-card claude-models-card">
+        <div class="card-head">
+          <div><h2>模型用量（近 30 天）</h2></div>
+          <span class="source-badge exact">本地记录</span>
+        </div>
+        <p id="claude-account-summary" class="forecast-note" hidden></p>
+        <div id="claude-models" class="claude-models"><div class="empty-state compact">等待数据</div></div>
+      </section>
+
+      <section class="card claude-card claude-timeline-card">
+        <div class="card-head">
+          <div><h2>Token 用量走势</h2></div>
+          <div class="card-tools">
+            <div id="claude-timeline-range" class="claude-range" role="group" aria-label="时间范围">
+              <button type="button" data-window="current" data-hours="5" data-bucket="5" title="当前 5 小时窗口：从窗口开始到重置">本窗口</button>
+              <button type="button" data-hours="24" data-bucket="15" aria-pressed="true">24 小时</button>
+              <button type="button" data-hours="168" data-bucket="60">7 天</button>
+              <button type="button" data-hours="720" data-bucket="360">30 天</button>
+            </div>
+          </div>
+        </div>
+        <div class="read-status claude-status">
+          <span id="claude-timeline-status" role="status" tabindex="-1"></span>
+          <button type="button" data-claude-retry="timeline" hidden>重试走势</button>
+        </div>
+        <p id="claude-timeline-caption" class="claude-subtitle"></p>
+        <div id="claude-timeline" class="claude-timeline"><div class="empty-state compact">等待数据</div></div>
+        <div id="claude-buckets">
+          <div class="claude-bucket-tools">
+            <button type="button" class="secondary-action" data-step="-1" aria-disabled="true">上一段</button>
+            <input id="claude-bucket-index" type="range" min="0" max="0" step="1" aria-label="按时间查看分段 Token 用量" aria-controls="claude-bucket-reading" disabled>
+            <button type="button" class="secondary-action" data-step="1" aria-disabled="true">下一段</button>
+          </div>
+          <div id="claude-bucket-reading" role="group" aria-label="所选时段的用量明细"></div>
+          <span class="sr-only" id="claude-bucket-announcement" role="status"></span>
+        </div>
+        <div id="claude-timeline-legend" class="claude-legend"></div>
+      </section>
+
+      <section class="card claude-card claude-sessions-card">
+        <div class="card-head">
+          <div><h2>会话</h2></div>
+          <span id="claude-sessions-badge" class="source-badge exact">本地记录</span>
+        </div>
+        <div class="read-status claude-status">
+          <span id="claude-sessions-status" role="status" tabindex="-1"></span>
+          <button type="button" data-claude-retry="sessions" hidden>重试会话</button>
+        </div>
+        <div id="claude-pages" class="claude-section-head">
+          <span id="claude-page-range" role="status" aria-atomic="true"></span>
+          <button class="secondary-action" type="button" data-page="-1" aria-controls="claude-sessions-body" aria-disabled="true">上一页</button>
+          <button class="secondary-action" type="button" data-page="1" aria-controls="claude-sessions-body" aria-disabled="true">下一页</button>
+        </div>
+        <div class="claude-table-scroll">
+          <table class="claude-sessions">
+            <thead>
+              <tr><th>会话</th><th>项目</th><th>模型</th><th>提问 / 调用</th><th>Token</th><th>API 等价成本</th><th>最近活动</th></tr>
+            </thead>
+            <tbody id="claude-sessions-body"><tr><td colspan="7"><div class="empty-state compact">等待数据</div></td></tr></tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+
+    <main id="t3-dashboard" class="t3-dashboard" aria-labelledby="t3-title" hidden>
+      <header class="t3-heading">
+        <div>
+          <h1 id="t3-title">来源核对</h1>
+          <p id="t3-subtitle">按 T3 Code 记录的主代理轮次统计。</p>
+        </div>
+        <div class="t3-controls">
+          <div class="t3-ranges" role="group" aria-label="T3 Code 统计范围">
+            <button type="button" data-t3-range="24h" aria-pressed="false">24 小时</button>
+            <button type="button" data-t3-range="48h" aria-pressed="false">48 小时</button>
+            <button type="button" data-t3-range="7d" aria-pressed="true">7 天</button>
+            <button type="button" data-t3-range="30d" aria-pressed="false">30 天</button>
+            <button type="button" data-t3-range="all" aria-pressed="false">全部</button>
+          </div>
+          <button type="button" id="t3-refresh" class="t3-refresh" title="重新读取 T3 Code 记录" aria-label="刷新 T3 Code 记录">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 10a8 8 0 1 0-1.7 7.5M20 4v6h-6"/></svg>
+          </button>
+        </div>
+      </header>
+      <p id="t3-usage-status" class="sr-only" role="status"></p>
+      <p id="t3-notice" class="t3-notice" hidden></p>
+      <div id="t3-summary" class="t3-summary" hidden>
+        <section class="card t3-volume" aria-labelledby="t3-token-title">
+          <div class="t3-section-heading"><h2 id="t3-token-title">已记录 Token</h2>
+            <div class="t3-links"><a href="#t3-model-title">模型明细</a><a href="#t3-overlap" id="t3-check-link">来源核对</a></div>
+          </div>
+          <div id="t3-total" class="t3-total">读取中</div>
+          <p id="t3-volume-status" class="t3-partial-label" hidden></p>
+          <p id="t3-interval" class="t3-meta"></p>
+          <dl id="t3-breakdown" class="t3-breakdown"></dl>
+          <div class="t3-coverage-heading"><h3>已观测轮次的计量情况</h3><span id="t3-turns"></span></div>
+          <div id="t3-coverage-bar" class="t3-coverage-bar" aria-hidden="true"></div>
+          <div id="t3-coverage" class="t3-coverage"></div>
+          <p id="t3-native-evidence" class="t3-native-evidence" hidden></p>
+        </section>
+        <section id="t3-limits" class="card t3-limits" aria-labelledby="t3-limit-title" hidden>
+          <div class="t3-section-heading">
+            <div><h2 id="t3-limit-title">Antigravity 额度</h2><span class="t3-meta">T3 缓存 · 组内共享</span></div>
+            <button id="t3-limit-refresh" class="t3-reload" type="button" aria-label="重新读取 Antigravity 额度缓存">刷新额度</button>
+          </div>
+          <p id="t3-limit-status" class="sr-only" role="status"></p>
+          <div id="t3-limit-readings"></div>
+          <p class="t3-limit-note">按额度池列示官方读数；共享同一池的模型不可相加。</p>
+        </section>
+        <section class="card t3-activity" aria-labelledby="t3-activity-title">
+          <div class="t3-section-heading"><h2 id="t3-activity-title">用量走势</h2>
+            <div class="t3-grouping t3-metric" role="group" aria-label="走势指标"><button type="button" data-t3-metric="tokens" aria-pressed="true">Token</button><button type="button" data-t3-metric="turns" aria-pressed="false">轮次</button></div>
+          </div>
+          <div class="t3-trend-tools">
+            <label class="t3-filter">模型 <select id="t3-trend-model" aria-label="走势模型"><option value="all">全部模型</option></select></label>
+            <span id="t3-grain" class="t3-meta" title="按整轮完成时间归入时段；未完成的轮次按开始时间归入。"></span>
+          </div>
+          <div id="t3-plot" class="t3-plot" tabindex="0" role="group" aria-label="已记录 Token 走势。左右方向键查看各时间段。" aria-describedby="t3-plot-detail"></div>
+          <div id="t3-plot-axis" class="t3-plot-axis" aria-hidden="true"></div>
+          <p id="t3-grain-note" class="t3-grain-note">正在核对本地日界</p>
+          <div class="t3-inspect">
+            <button id="t3-previous" class="t3-reload" type="button" aria-label="上一时段" aria-controls="t3-plot-detail">‹</button>
+            <p id="t3-plot-detail" class="t3-plot-detail"></p>
+            <button id="t3-next" class="t3-reload" type="button" aria-label="下一时段" aria-controls="t3-plot-detail">›</button>
+          </div>
+          <p id="t3-plot-status" class="sr-only" role="status"></p>
+          <div id="t3-plot-key" class="t3-plot-key" aria-label="计量标记" hidden></div>
+          <p id="t3-trend-scope" class="t3-trend-scope" hidden></p>
+        </section>
+      </div>
+      <div id="t3-accounting" class="t3-accounting">
+        <div id="t3-overlap" class="overlap-note" role="region" aria-label="原生账本与 T3 来源核对" tabindex="-1">正在核对原生账本重叠</div>
+        <p id="t3-gaps" class="coverage-note"></p>
+      </div>
+      <section id="t3-model-section" class="card t3-ledger" aria-labelledby="t3-model-title" hidden>
+        <header class="t3-section-heading">
+          <div><h2 id="t3-model-title" tabindex="-1">模型明细</h2><span id="t3-model-count" class="t3-meta"></span></div>
+          <div class="t3-ledger-controls">
+            <div class="t3-grouping" role="group" aria-label="模型明细分组">
+              <button type="button" data-t3-group="model" aria-pressed="true">按模型</button>
+              <button type="button" data-t3-group="instance" aria-pressed="false">按实例</button>
+            </div>
+            <label class="t3-filter">渠道 <select id="t3-provider-filter" aria-label="模型明细渠道"><option value="all">全部渠道</option></select></label>
+          </div>
+        </header>
+        <p id="t3-model-scope" class="t3-meta"></p>
+        <div class="t3-column-head" aria-hidden="true"><span>执行模型 / 供给渠道</span><span>轮次</span><span>已记录 Token ↓</span><span>最近活动（本地）</span></div>
+        <div id="t3-model-list"></div>
+      </section>
+      <details id="t3-sources" class="t3-sources" hidden>
+        <summary><span>数据来源</span><span id="t3-source-summary"></span></summary>
+        <div id="t3-source-list"></div>
+      </details>
+    </main>
+
+    <section id="overlay-strip" class="overlay-strip" hidden>
+      <a class="overlay-brand" href="?view=full&amp;supplier=openai" aria-label="在完整视图查看 OpenAI 用量和额度">
+        <div class="brand-mark mini" aria-hidden="true"><span></span></div><strong>TokenScope ↗</strong>
+      </a>
+      <div class="overlay-quota-cell">
+        <span>OpenAI · Codex 额度窗口</span>
+        <strong id="overlay-quota">读取中</strong>
+        <small id="overlay-pace">正在读取套餐额度</small>
+        <small id="overlay-quota-detail">等待额度读数</small>
+      </div>
+      <div><span>活动主任务</span><strong id="overlay-sessions">读取中</strong></div>
+      <div><span>最近活动项目</span><strong id="overlay-project">读取中</strong></div>
+      <div><span>上下文占用</span><strong id="overlay-context">读取中</strong></div>
+      <div>
+        <span>进程树当前占用</span>
+        <strong id="overlay-memory">读取中</strong>
+        <small id="overlay-memory-detail">正在读取内存与进程数</small>
+      </div>
+      <span class="overlay-status" role="status"><i id="overlay-health" class="status-orb stale" aria-hidden="true"></i><span id="overlay-status-text">采集连接中</span></span>
+    </section>
+
+    <dialog id="settings-dialog" aria-labelledby="settings-title">
+      <form id="settings-form" method="dialog">
+        <div class="dialog-head"><div><h2 id="settings-title">TokenScope 设置</h2></div><button id="settings-close" class="icon-button" type="button" aria-label="关闭设置" autofocus>×</button></div>
+        <div class="settings-section-label">布局预设</div>
+        <div class="layout-presets" role="group" aria-label="完整仪表盘布局预设">
+          <button type="button" data-layout-preset="balanced"><strong>均衡</strong><span>4K 与笔记本通用</span></button>
+          <button type="button" data-layout-preset="monitoring"><strong>监测</strong><span>额度、会话、诊断优先</span></button>
+          <button type="button" data-layout-preset="analysis"><strong>分析</strong><span>趋势与维度优先</span></button>
+        </div>
+        <p id="layout-preset-status" class="settings-hint" role="status" aria-live="polite">预设调整卡片顺序与宽度，并保留逐卡高度；当前显示器会保存独立档案。</p>
+        <div class="settings-section-label">卡片与显示器档案</div>
+        <div id="card-visibility-settings" class="card-visibility-settings" role="group" aria-label="卡片显示开关"></div>
+        <div class="layout-transfer-row">
+          <button id="layout-export" class="secondary-action" type="button">导出布局 JSON</button>
+          <button id="layout-import" class="secondary-action" type="button">导入布局 JSON</button>
+          <button id="layout-reset" class="secondary-action" type="button">恢复当前屏幕默认</button>
+          <input id="layout-import-file" type="file" accept="application/json,.json" hidden>
+          <span id="layout-transfer-status" role="status" aria-live="polite">档案键：等待显示器信息</span>
+        </div>
+        <div class="settings-section-label">内容与告警</div>
+        <label>会话主标题
+          <select id="setting-session-title-mode">
+            <option value="smart">智能（Codex 官方标题优先 + 稳定回退）</option>
+            <option value="stable">仅手工别名或稳定任务 ID</option>
+          <option value="official">详细（官方标题 + 提示词上下文）</option>
+          </select>
+          <small>默认智能模式优先使用 Codex 官方会话标题，缺失时再回退到项目、时间、角色与稳定 ID；同名任务可在标题悬停提示中查看技术标识。详细模式额外展示提示词上下文。</small>
+        </label>
+        <label class="toggle-row"><span><strong>保存消息正文（数据治理）</strong><small>仅用于本机保留与聚合统计；界面不提供提示词或响应搜索</small></span><input id="setting-capture" type="checkbox"></label>
+        <div class="retention-row">
+          <label>内容自动保留<input id="setting-content-retention" type="number" min="0" max="3650"><span>天</span></label>
+          <small>默认 90 天；0 表示不自动删除。到期内容自动逻辑清理；安全清除与压缩仅由下方手动操作执行。</small>
+        </div>
+        <div class="purge-row">
+          <button id="content-purge" class="danger-button" type="button">立即安全清除已保存消息正文</button>
+          <span id="content-purge-status">这是数据治理操作，不是搜索功能；仅清除内容索引，不影响 Token 指标。</span>
+        </div>
+        <div class="settings-grid">
+          <label>额度警告阈值<input id="setting-quota-warning" type="number" min="1" max="99"><span>%</span></label>
+          <label>额度严重阈值<input id="setting-quota-critical" type="number" min="2" max="100"><span>%</span></label>
+          <label>上下文警告阈值<input id="setting-context-warning" type="number" min="1" max="99"><span>%</span></label>
+          <label>上下文严重阈值<input id="setting-context-critical" type="number" min="2" max="100"><span>%</span></label>
+        </div>
+        <label>主题
+          <select id="setting-theme"><option value="graphite">石墨灰</option><option value="midnight">午夜深色</option><option value="light">明亮</option><option value="colorblind">色觉友好</option><option value="high-contrast">高对比度</option></select>
+        </label>
+        <label class="toggle-row"><span><strong>减少动态效果</strong><small>关闭非必要过渡和动画，降低持续重绘并改善可访问性</small></span><input id="setting-reduce-motion" type="checkbox"></label>
+        <div class="settings-section-label">Codex 官方 OpenTelemetry</div>
+        <label class="toggle-row"><span><strong>启用本机 OTel 接收器</strong><small>仅监听 127.0.0.1；关闭后也要在 Codex 侧停用 exporter 并重启 Codex，避免持续重试</small></span><input id="setting-otel-enabled" type="checkbox"></label>
+        <div class="retention-row otel-settings-row">
+          <label>接收端口<input id="setting-otel-port" type="number" min="1024" max="65535"><span>TCP</span></label>
+          <small>默认 4319。保存接收器设置后需重启 TokenScope；复制配置、手动合并到 Codex config.toml 后还需重启 Codex。</small>
+        </div>
+        <div class="purge-row">
+          <button id="setting-otel-copy" class="secondary-action" type="button">复制安全配置片段</button>
+          <span id="setting-otel-status" role="status" aria-live="polite">配置片段包含本机接收密钥；不会自动写入 Codex 配置，也不会启用提示词正文上报。</span>
+        </div>
+        <div class="settings-section-label">低开销历史回填</div>
+        <label class="toggle-row"><span><strong>启用历史回填</strong><small>以有界批次补齐当前会话与归档会话；不会改写 Codex 源文件</small></span><input id="setting-backfill-enabled" type="checkbox"></label>
+        <label class="toggle-row"><span><strong>仅在 Codex 低活动时运行</strong><small>最近 2 分钟无 Codex 会话活动且 Codex 进程 CPU 低于 10% 时运行；不再要求整机无人操作</small></span><input id="setting-backfill-idle" type="checkbox"></label>
+        <div class="settings-grid backfill-grid">
+          <label>每批文件数<input id="setting-backfill-files" type="number" min="1" max="256"><span>个</span></label>
+          <label>每批读取上限<input id="setting-backfill-mib" type="number" min="1" max="1024"><span>MiB</span></label>
+          <label>读取块大小<input id="setting-backfill-chunk" type="number" min="1" max="64"><span>MiB</span></label>
+          <label>块间延迟<input id="setting-backfill-delay" type="number" min="0" max="10000" step="50"><span>ms</span></label>
+        </div>
+        <p class="settings-hint">后台仍按设置保持低开销；历史图中的“立即回填一批”可显式运行一次 4 文件 / 64 MiB 上限的快速批次。两条路径共用同一互斥门。</p>
+        <div class="dialog-actions"><button id="settings-cancel" type="button" class="secondary">取消</button><button id="settings-save" type="submit">保存设置</button></div>
+      </form>
+    </dialog>
+  </div>
+  <script src="/app.js?v=shell1" type="module"></script>
+  <script src="/providers.js?v=ds1" type="module"></script>
+</body>
+</html>

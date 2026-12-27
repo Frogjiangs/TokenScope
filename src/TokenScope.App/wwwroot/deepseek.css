@@ -1,0 +1,106 @@
+:root { --series-deepseek: #a597ff; }
+:root[data-theme="light"] { --series-deepseek: #644bcb; }
+body[data-supplier="deepseek"] { --supplier-accent: var(--series-deepseek); }
+body[data-provider="deepseek"] #dashboard-grid { display: none !important; }
+#deepseek-view:not([hidden]) {
+  display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
+  gap: var(--grid-gap); margin: var(--glance-top) auto 44px;
+  width: min(var(--content-max), calc(100% - 40px)); font-variant-numeric: tabular-nums;
+}
+#deepseek-view > .card { min-width: 0; padding: clamp(14px, 1.25vw, 24px); }
+#ds-usage, #ds-models { grid-column: 1 / -1; }
+#ds-usage {
+  background: linear-gradient(115deg, color-mix(in srgb, var(--series-deepseek) 9%, transparent), transparent 48%), var(--card);
+}
+.ds-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 6px 15px; margin-bottom: 14px; }
+.ds-head :is(h1,h2) { margin: 0; font-size: var(--fs-num-md); line-height: 1.3; }
+.ds-head span, #ds-note, #ds-distribution span, .ds-lane small, #ds-detail th {
+  color: var(--muted); font-size: var(--fs-caption); font-weight: 500;
+}
+#ds-title { display: flex; align-items: center; gap: 8px; }
+#ds-title::before { content: ""; width: .6em; height: .6em; border-radius: 50%; background: var(--series-deepseek); }
+#ds-periods { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 8px; }
+#ds-periods button { display: grid; gap: 5px; background: var(--bg-elevated); border: 1px solid var(--line);
+  color: var(--muted); font: inherit; font-size: var(--fs-caption); text-align: left; cursor: pointer;
+  border-radius: 12px; padding: 10px clamp(8px, 1vw, 18px); min-width: 0; }
+#ds-periods button:hover { border-color: var(--line-strong); color: var(--text); }
+#ds-periods strong { color: var(--text); font-size: clamp(var(--fs-num-sm), 1.35vw, var(--fs-num-lg)); }
+#ds-periods button[aria-pressed="true"] { color: var(--series-deepseek);
+  background: color-mix(in srgb, var(--series-deepseek) 9%, transparent);
+  border-color: color-mix(in srgb, var(--series-deepseek) 64%, transparent); }
+#ds-routes { display: grid; gap: 4px; }
+.ds-lane { display: grid; grid-template-columns: 7em minmax(12px, 1fr) 6.5em 3.6em; gap: 8px;
+  align-items: center; min-height: 39px; font: inherit; font-size: var(--fs-body); text-align: left;
+  color: var(--text); background: transparent; border-radius: 10px; padding: 6px 8px;
+  border: 1px solid transparent; cursor: pointer; min-width: 0; }
+.ds-lane[hidden], .ds-flag[hidden], #ds-all[hidden], #ds-retry[hidden] { display: none; }
+.ds-lane:hover { background: color-mix(in srgb, var(--series-deepseek) 6%, transparent); }
+.ds-lane[aria-pressed="true"] {
+  border-color: color-mix(in srgb, var(--series-deepseek) 42%, var(--line));
+  background: color-mix(in srgb, var(--series-deepseek) 10%, transparent);
+}
+#deepseek-view button:focus-visible { outline: 2px solid var(--series-deepseek); outline-offset: 1px; }
+.ds-lane b { display: inline-block; font-size: var(--fs-caption); color: var(--series-deepseek); width: 2em; }
+.ds-lane strong, .ds-lane small { text-align: right; }
+.ds-flag { grid-column: 1 / -1; min-width: 0; color: var(--series-deepseek);
+  font-size: var(--fs-caption); font-weight: 600; line-height: 1.35; overflow-wrap: anywhere; }
+.ds-track { border-radius: 8px; background: var(--line); height: 7px; }
+.ds-track i { display: block; height: 100%; border-radius: inherit; background: var(--series-deepseek); }
+.ds-filter, .ds-chart-state { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.ds-filter { justify-content: space-between; min-height: 32px; margin: 10px 0 6px; font-size: var(--fs-caption); color: var(--muted); }
+#ds-all, #ds-retry {
+  background: transparent; color: var(--series-deepseek); border: 1px solid var(--line);
+  font: inherit; font-size: var(--fs-caption); min-height: 28px; padding: 3px 9px; border-radius: 9px; cursor: pointer;
+}
+#ds-all:hover, #ds-retry:hover { border-color: currentColor; }
+#ds-distribution { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 7px; }
+#ds-distribution div { display: grid; gap: 4px; font-size: var(--fs-num-sm);
+  border: 1px solid var(--line); background: color-mix(in srgb, var(--series-deepseek) 4%, transparent);
+  border-radius: 10px; padding: 9px; }
+#ds-periods button, #ds-distribution div { font-variant-numeric: tabular-nums; }
+.ds-source { margin-top: 12px; color: var(--muted); font-size: var(--fs-caption); }
+.ds-source summary { width: fit-content; cursor: pointer; }
+.ds-source summary:hover { color: var(--text); }
+#ds-detail { overflow-x: auto; }
+#ds-detail table { width: 100%; border-collapse: collapse; font-size: var(--fs-body); }
+#ds-detail :is(th,td) { text-align: right; padding: 9px 12px; white-space: nowrap; border-bottom: 1px solid var(--line); }
+#ds-detail :is(th,td):nth-child(-n+2) { text-align: left; }
+#ds-detail td:last-child { font-weight: 650; }
+#ds-note { margin: 12px 0 0; line-height: 1.6; }
+@media(max-width: 980px) {
+  #deepseek-view:not([hidden]) { grid-template-columns: minmax(0, 1fr); }
+  #ds-periods { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  #ds-periods button:last-child { grid-column: span 2; }
+}
+@media(max-width: 680px) {
+  #deepseek-view:not([hidden]) { width: calc(100% - 24px); }
+  #ds-periods { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  #ds-periods button:last-child { grid-column: 1 / -1; display: flex; justify-content: space-between; }
+  .ds-lane { grid-template-columns: 6.8em minmax(10px, 1fr) 5.7em 3.6em; gap: 4px; padding-inline: 3px; font-size: var(--fs-caption); }
+  #ds-distribution div { padding-inline: 5px; }
+  #ds-distribution { gap: 4px; }
+  #ds-periods strong, .ds-lane strong, #ds-distribution b { font-size: var(--fs-caption); }
+  #ds-chart .ts-chart-pills { flex-wrap: wrap; }
+}
+
+@media(max-width: 475px) {
+  #ds-detail table, #ds-detail tbody { display: block; }
+  #ds-detail thead { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
+  #ds-detail tbody tr { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px;
+    border-bottom: 1px solid var(--line); padding: 9px 0; font-variant-numeric: tabular-nums; }
+  #ds-detail td { border: 0; padding: 0; white-space: normal; font-size: var(--fs-caption); overflow-wrap: anywhere; text-align: left; }
+  #ds-detail td:first-child { color: var(--series-deepseek); font-weight: 700; }
+  #ds-detail td:nth-child(2) { grid-column: 2 / 4; text-align: right; }
+  #ds-detail td:nth-child(n+3)::before { display: block; color: var(--muted); }
+  #ds-detail td:nth-child(3)::before { content: "非命中输入"; }
+  #ds-detail td:nth-child(4)::before { content: "缓存命中"; }
+  #ds-detail td:nth-child(5)::before { content: "输出"; }
+  #ds-detail td:last-child { grid-column: 1 / -1; }
+  #ds-detail td:last-child::before { content: "合计 "; display: inline; font-weight: 500; }
+  body[data-view="full"] .topbar #provider-switch:not([hidden]) {
+    display: grid; grid-template-columns: repeat(6, minmax(0, 1fr));
+    border-radius: 16px; width: 100%; min-width: 0;
+  }
+  .topbar #provider-switch button { grid-column: span 2; padding-inline: 1px; min-height: 34px; }
+  .topbar #provider-switch button:nth-child(n+4) { grid-column: span 3; }
+}

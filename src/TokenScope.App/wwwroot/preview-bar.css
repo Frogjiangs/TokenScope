@@ -1,0 +1,95 @@
+#a55-preview-bar {
+  position: fixed;
+  z-index: 90;
+  inset-inline-end: 16px;
+  inset-block-end: 16px;
+  max-inline-size: calc(100vw - 32px);
+  max-block-size: calc(100dvh - 32px);
+  overflow: auto;
+  box-sizing: border-box;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  padding: 10px 14px;
+  border: 1.5px solid var(--accent);
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--card-solid) 96%, var(--accent) 4%);
+  color: var(--text);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.45);
+  font-size: 13px;
+}
+
+#a55-preview-bar[data-docked] {
+  position: sticky;
+  inset-block-start: 0;
+  inset-inline: 0;
+  max-inline-size: none;
+  border-radius: 0;
+  border-inline: 0;
+  border-top: 0;
+  justify-content: center;
+}
+
+#a55-preview-bar nav,
+#a55-preview-bar form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+}
+
+#a55-preview-bar form {
+  flex-basis: 100%;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+
+#a55-preview-bar label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 8px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--surface, var(--card-solid)) 85%, transparent);
+  border: 1px solid var(--line);
+  font-size: 12px;
+}
+
+#a55-preview-bar select {
+  background: var(--card-solid);
+  color: var(--text);
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  padding: 2px 6px;
+  font-size: 12px;
+}
+
+#a55-preview-bar a,
+#a55-preview-bar button {
+  display: inline-flex;
+  align-items: center;
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  background: transparent;
+  color: var(--text);
+  text-decoration: none;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+#a55-preview-bar a:hover,
+#a55-preview-bar button:hover {
+  border-color: var(--accent);
+}
+
+#a55-preview-bar [aria-current],
+#a55-preview-bar button[type="submit"],
+#a55-preview-bar button[aria-expanded="true"] {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #09130f;
+  font-weight: 650;
+}

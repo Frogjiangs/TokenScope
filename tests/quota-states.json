@@ -1,0 +1,22 @@
+{
+  "about": "One table for both sides: Domain/QuotaFigure.cs and wwwroot/quota-figures.js must give the same state and the same next change.",
+  "cases": [
+    { "name": "a fresh reading", "left": 40, "readAt": "2026-12-22T12:00:00Z", "staleAt": "2026-12-22T12:15:00Z", "resetsAt": "2026-12-23T00:00:00Z", "hold": null, "now": "2026-12-22T12:14:59Z", "state": "current", "until": "2026-12-22T12:15:00Z" },
+    { "name": "its time is up to the second", "left": 40, "readAt": "2026-12-22T12:00:00Z", "staleAt": "2026-12-22T12:15:00Z", "resetsAt": "2026-12-23T00:00:00Z", "hold": null, "now": "2026-12-22T12:15:00Z", "state": "last", "until": "2026-12-23T00:00:00Z" },
+    { "name": "the round ends before the reading is old", "left": 40, "readAt": "2026-12-22T12:00:00Z", "staleAt": "2026-12-22T12:15:00Z", "resetsAt": "2026-12-22T12:05:00Z", "hold": null, "now": "2026-12-22T12:01:00Z", "state": "current", "until": "2026-12-22T12:05:00Z" },
+    { "name": "a new round, nothing read in it", "left": 40, "readAt": "2026-12-22T12:00:00Z", "staleAt": "2026-12-22T12:15:00Z", "resetsAt": "2026-12-22T12:05:00Z", "hold": null, "now": "2026-12-22T12:05:00Z", "state": "reset", "until": null },
+    { "name": "old first, then the round ends", "left": 40, "readAt": "2026-12-22T12:00:00Z", "staleAt": "2026-12-22T12:15:00Z", "resetsAt": "2026-12-22T13:00:00Z", "hold": null, "now": "2026-12-22T13:00:00Z", "state": "reset", "until": null },
+    { "name": "used up is a number", "left": 0, "readAt": "2026-12-22T12:00:00Z", "staleAt": "2026-12-22T12:15:00Z", "resetsAt": "2026-12-23T00:00:00Z", "hold": null, "now": "2026-12-22T12:01:00Z", "state": "current", "until": "2026-12-22T12:15:00Z" },
+    { "name": "the round has not begun", "left": 100, "readAt": "2026-12-22T12:00:00Z", "staleAt": "2026-12-22T12:15:00Z", "resetsAt": null, "hold": null, "now": "2026-12-22T12:01:00Z", "state": "idle", "until": "2026-12-22T12:15:00Z" },
+    { "name": "had not begun when it was read", "left": 100, "readAt": "2026-12-22T12:00:00Z", "staleAt": "2026-12-22T12:15:00Z", "resetsAt": null, "hold": null, "now": "2026-12-22T13:00:00Z", "state": "last", "until": null },
+    { "name": "in use, and the source does not say until when", "left": 60, "readAt": "2026-12-22T12:00:00Z", "staleAt": "2026-12-22T12:15:00Z", "resetsAt": null, "hold": null, "now": "2026-12-22T12:01:00Z", "state": "current", "until": "2026-12-22T12:15:00Z" },
+    { "name": "full, and the round runs", "left": 100, "readAt": "2026-12-22T12:00:00Z", "staleAt": "2026-12-22T12:15:00Z", "resetsAt": "2026-12-23T00:00:00Z", "hold": null, "now": "2026-12-22T12:01:00Z", "state": "current", "until": "2026-12-22T12:15:00Z" },
+    { "name": "two sources disagree", "left": 40, "readAt": "2026-12-22T12:00:00Z", "staleAt": "2026-12-22T12:15:00Z", "resetsAt": "2026-12-23T00:00:00Z", "hold": "conflict", "now": "2026-12-22T12:01:00Z", "state": "conflict", "until": null },
+    { "name": "two sources disagree and nothing was known before", "left": null, "readAt": null, "staleAt": null, "resetsAt": null, "hold": "conflict", "now": "2026-12-22T12:01:00Z", "state": "conflict", "until": null },
+    { "name": "whose it is has not been confirmed", "left": 40, "readAt": "2026-12-22T12:00:00Z", "staleAt": "2026-12-22T12:15:00Z", "resetsAt": "2026-12-23T00:00:00Z", "hold": "unconfirmed", "now": "2026-12-22T12:01:00Z", "state": "last", "until": "2026-12-23T00:00:00Z" },
+    { "name": "the source has gone, and the round has ended since", "left": 40, "readAt": "2026-12-22T12:00:00Z", "staleAt": "2026-12-22T12:15:00Z", "resetsAt": "2026-12-22T12:05:00Z", "hold": "lost", "now": "2026-12-22T12:06:00Z", "state": "reset", "until": null },
+    { "name": "the source says that this limit does not count", "left": 100, "readAt": "2026-12-22T12:00:00Z", "staleAt": "2026-12-22T12:15:00Z", "resetsAt": "2026-12-22T12:05:00Z", "hold": "inactive", "now": "2026-12-22T12:06:00Z", "state": "off", "until": null },
+    { "name": "never read", "left": null, "readAt": null, "staleAt": null, "resetsAt": null, "hold": null, "now": "2026-12-22T12:01:00Z", "state": "none", "until": null },
+    { "name": "read after this moment", "left": 40, "readAt": "2026-12-22T12:00:00Z", "staleAt": "2026-12-22T12:15:00Z", "resetsAt": "2026-12-23T00:00:00Z", "hold": null, "now": "2026-12-22T11:59:59Z", "state": "none", "until": null }
+  ]
+}
