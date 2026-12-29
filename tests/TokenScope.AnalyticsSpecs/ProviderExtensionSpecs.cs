@@ -556,6 +556,44 @@ internal static class ProviderExtensionSpecs
         }
     }
 
+    /// <summary>"24 hours" are 24 hours. The first bar covers what is left of its quarter of an hour.</summary>
+    public static async Task ClaudeTimelineCountsItsHoursAsync()
+    {
+        var root = CreateTemporaryDirectory();
+        try
+        {
+            var projects = Path.Combine(root, "projects");
+            var projectDir = Path.Combine(projects, "C--work-hours");
+            Directory.CreateDirectory(projectDir);
+            const string sessionId = "8d9c1a2b-0000-4000-8000-000000000054";
+            var now = new DateTimeOffset(2026, 10, 21, 7, 29, 10, 250, TimeSpan.Zero);
+            // Two before the 24 hours, one of them in the same quarter of an hour; the first moment itself counts.
+            (DateTimeOffset At, long Output)[] spent = [(now.AddHours(-24).AddMinutes(-20), 1), (now.AddHours(-24).AddMinutes(-9), 10), (now.AddHours(-24).AddMilliseconds(-1), 100),
+                (now.AddHours(-24), 1_000), (now.AddHours(-23).AddMinutes(-59), 10_000), (now.AddMinutes(-3), 100_000)];
+            await File.WriteAllLinesAsync(Path.Combine(projectDir, sessionId + ".jsonl"),
+                spent.Select((row, n) => Assistant(sessionId, row.At, "h" + n, "claude-opus-5-5", 0, row.Output, 0, 0)));
+            var store = new ClaudeCodeStore(Path.Combine(root, "claude-code.db"));
+            await store.InitializeAsync();
+            var collector = new ClaudeCodeCollector(store, new[] { projects });
+            await collector.ScanAsync();
+            var analytics = Analytics(store, collector, root);
+            foreach (var bucket in new[] { 15, 60, 7 })
+            {
+                var day = await analytics.GetTimelineAsync(24, bucket, generatedAt: now);
+                var only = day.Series.Single();
+                Expect(only.TotalTokens == 111_000 && only.Points.Sum(static point => point.TotalTokens) == 111_000,
+                    $"24 hours in steps of {bucket} minutes hold {only.TotalTokens} Token instead of 111000.");
+                Expect(day.Start == now.AddHours(-24) && day.End == now, $"The 24 hours run from {day.Start:O} to {day.End:O}.");
+                Expect(only.Points.All(point => point.BucketStart.UtcTicks % TimeSpan.FromMinutes(bucket).Ticks == 0), "A bar left the grid.");
+            }
+        }
+        finally
+        {
+            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
     /// <summary>
     /// A transcript longer than one 32 MiB read is read to its end in one
     /// pass: a line cut by the read size is not a line still being written.

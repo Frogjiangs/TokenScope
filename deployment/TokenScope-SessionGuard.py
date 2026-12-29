@@ -32,6 +32,17 @@ kernel.WaitForSingleObject.argtypes = [w.HANDLE, w.DWORD]
 kernel.WaitForSingleObject.restype = w.DWORD
 kernel.GetExitCodeProcess.argtypes = [w.HANDLE, c.POINTER(w.DWORD)]
 kernel.CloseHandle.argtypes = [w.HANDLE]
+SM_SHUTTINGDOWN = 0x2000
+SHUTDOWN_POLL_SECONDS = 1
+# Windows shows what blocks a shutdown until the user decides. A real shutdown ends this process as well.
+SHUTDOWN_WAIT_LIMIT = 600
+user32 = c.WinDLL("user32", use_last_error=True)
+user32.GetSystemMetrics.argtypes = [c.c_int]
+user32.GetSystemMetrics.restype = c.c_int
+
+
+def is_shutting_down():
+    return bool(user32.GetSystemMetrics(SM_SHUTTINGDOWN))
 
 
 def log(event, **fields):
@@ -168,6 +179,16 @@ def supervise(pid):
             log("restart_limit")
             return
         time.sleep((2, 8, 30)[len(retries)])
+        waited = 0
+        while is_shutting_down():
+            if HOLD.exists() or latest_run() != run or stamp() != original:
+                log("handoff")
+                return
+            if waited >= SHUTDOWN_WAIT_LIMIT:
+                log("shutting_down", service=pid)
+                return
+            time.sleep(SHUTDOWN_POLL_SECONDS)
+            waited += SHUTDOWN_POLL_SECONDS
         if HOLD.exists() or latest_run() != run or stamp() != original:
             log("handoff")
             return
@@ -192,6 +213,9 @@ def main():
     if sys.argv[1] != "--watch" or job_flags() & 0x2000:
         log("unsafe_lifetime")
         return 1
+    # At a shutdown Windows closes programs from a high level to a low one, and all begin at 0x280. Closed before the one that
+    # blocks it, this process could not bring the service back once the user cancels.
+    kernel.SetProcessShutdownParameters(0x100, 0)
     with (DATA / ".session-guard.lock").open("a+b") as lock:
         lock.seek(0)
         try:

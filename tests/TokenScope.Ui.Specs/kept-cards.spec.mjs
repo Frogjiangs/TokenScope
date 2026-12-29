@@ -259,7 +259,7 @@ test("the list of the last range stays, by its name, while another one is slow o
   await h.answer(usages(h, 24, 4200));
   assert.equal(usageBadge(h), "精确增量");
   const drawn = usageList(h);
-  assert.match(drawn, /4200 Token<[\s\S]*24 小时真实监测增量/);
+  assert.match(drawn, /4200 Token<[\s\S]*24 小时 Token 用量/);
   h.pick(".usage-range-switcher", { usageRange: "168" });
   for (const wait of [0, 20000]) {
     h.pass(wait);
@@ -275,9 +275,9 @@ test("the list of the last range stays, by its name, while another one is slow o
   }
   await h.answer(usages(h, 168, 0));
   assert.equal(usageBadge(h), "精确增量");
-  assert.match(usageList(h), /0 Token<[\s\S]*7 天真实监测增量/, "a real zero is shown at once");
+  assert.match(usageList(h), /0 Token<[\s\S]*7 天 Token 用量/, "a real zero is shown at once");
   h.pick(".usage-range-switcher", { usageRange: "0" });
-  assert.match(usageList(h), /7 天真实监测增量/);
+  assert.match(usageList(h), /7 天 Token 用量/);
   await h.answer(usages(h, 0, null));
   assert.match(usageList(h), /该维度尚无可归因数据/);
   assert.equal(usageBadge(h), "精确增量");

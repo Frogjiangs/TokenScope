@@ -205,8 +205,16 @@ public static class CodexOtelSecretStore
         using var identity = WindowsIdentity.GetCurrent();
         var currentUser = identity.User
             ?? throw new UnauthorizedAccessException("The current Windows user SID is unavailable.");
+        var file = new FileInfo(path);
         var security = new FileSecurity();
-        security.SetOwner(currentUser);
+        // Setting the owner needs a right that a folder with "Modify" does not give, even to who owns the file already.
+        // An elevated process may create files owned by the administrators: only then the owner has to change.
+        if (!currentUser.Equals(FileSystemAclExtensions.GetAccessControl(file, AccessControlSections.Owner)
+                .GetOwner(typeof(SecurityIdentifier))))
+        {
+            security.SetOwner(currentUser);
+        }
+
         security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
         security.AddAccessRule(
             new FileSystemAccessRule(
@@ -223,7 +231,7 @@ public static class CodexOtelSecretStore
                 new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
                 FileSystemRights.FullControl,
                 AccessControlType.Allow));
-        FileSystemAclExtensions.SetAccessControl(new FileInfo(path), security);
+        FileSystemAclExtensions.SetAccessControl(file, security);
     }
 
     [SupportedOSPlatform("windows")]

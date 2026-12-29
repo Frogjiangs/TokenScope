@@ -8,7 +8,7 @@ public sealed partial class TelemetryRepository
 {
     public const int MaximumTokenFlowPoints = 500;
     public const int MaximumTokenFlowHours = 24 * 90;
-    private const long ShortObservationGapSeconds = 15 * 60;
+    internal const long ShortObservationGapSeconds = 15 * 60;
 
     public async Task<TokenFlowSeriesSnapshot> GetTokenFlowSeriesAsync(
         int hours = 24,
@@ -77,6 +77,12 @@ public sealed partial class TelemetryRepository
         bucketMinutes = Math.Max(requestedBucketMinutes, minimumBucketMinutes);
 
         var bucketSeconds = checked(bucketMinutes * 60L);
+        // "The last hour" begins with a whole bucket. Half of one looks like use that is just starting.
+        if (selection == "relative")
+        {
+            effectiveFrom = DateTimeOffset.FromUnixTimeSeconds(
+                effectiveFrom.ToUnixTimeSeconds() / bucketSeconds * bucketSeconds);
+        }
         var endBucketIndex = Math.Max(
             effectiveFrom.ToUnixTimeSeconds() / bucketSeconds,
             (effectiveTo.ToUnixTimeSeconds() - 1) / bucketSeconds);
@@ -150,6 +156,9 @@ public sealed partial class TelemetryRepository
         IReadOnlyList<TokenFlowPoint> points;
         if (includeEmptyBuckets)
         {
+            // The last use before the range tells whether its first buckets were quiet or not observed.
+            bounds.InsertRange(0, await ReadTokenFlowBoundsAsync(connection, bucketSeconds,
+                effectiveFrom.AddSeconds(-ShortObservationGapSeconds), effectiveFrom, cancellationToken));
             var continuity = new TokenFlowContinuity(bounds);
             var filled = new List<TokenFlowPoint>(
                 checked((int)(endBucketIndex - startBucketIndex + 1)));
@@ -210,7 +219,7 @@ public sealed partial class TelemetryRepository
                 .ToArray();
         }
 
-        var effectiveHours = checked(
+        var effectiveHours = selection == "relative" ? hours : checked(
             (int)Math.Ceiling((effectiveTo - effectiveFrom).TotalHours));
         return new TokenFlowSeriesSnapshot(
             generatedAt,
@@ -326,13 +335,10 @@ public sealed partial class TelemetryRepository
             && exactCoverageEnd is { } exactEnd
             && bucketEnd > exactStart
             && bucketStart <= exactEnd;
-        var coverageState = hasSourceGap
-            ? TokenFlowCoverageStates.SourceGap
-            : isCurrentPartialBucket
-                ? TokenFlowCoverageStates.Pending
-                : isInsideExactCoverage && hasNearbyObservations
-                    ? TokenFlowCoverageStates.NoEvent
-                    : TokenFlowCoverageStates.Unavailable;
+        var coverageState = EmptyTokenFlowState(
+            hasSourceGap,
+            isCurrentPartialBucket,
+            isInsideExactCoverage && hasNearbyObservations);
         var reason = coverageState switch
         {
             TokenFlowCoverageStates.SourceGap => "baseline_or_rebase_in_bucket",
@@ -346,9 +352,24 @@ public sealed partial class TelemetryRepository
         return (coverageState, reason, provenance);
     }
 
-    private readonly record struct TokenFlowObservationBounds(long Bucket, long First, long Last);
+    /// <summary>What a bucket without usage says. The OpenAI page and the overview both ask here.</summary>
+    internal static string EmptyTokenFlowState(bool hasSourceGap, bool isRunning, bool hasNearbyObservations) =>
+        hasSourceGap ? TokenFlowCoverageStates.SourceGap
+        : isRunning ? TokenFlowCoverageStates.Pending
+        : hasNearbyObservations ? TokenFlowCoverageStates.NoEvent
+        : TokenFlowCoverageStates.Unavailable;
 
-    private sealed class TokenFlowContinuity(IReadOnlyList<TokenFlowObservationBounds> bounds)
+    /// <summary>The seconds in which the source chain began again without a usage of its own.</summary>
+    internal async Task<IReadOnlySet<long>> ReadTokenFlowSourceGapsAsync(
+        DateTimeOffset from, DateTimeOffset to, CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(cancellationToken);
+        return await ReadTokenFlowSourceGapBucketsAsync(connection, 1, from, to, cancellationToken);
+    }
+
+    internal readonly record struct TokenFlowObservationBounds(long Bucket, long First, long Last);
+
+    internal sealed class TokenFlowContinuity(IReadOnlyList<TokenFlowObservationBounds> bounds)
     {
         private readonly long[] _buckets = bounds.Select(item => item.Bucket).ToArray();
 
@@ -364,7 +385,13 @@ public sealed partial class TelemetryRepository
         }
     }
 
-    private async Task<TokenFlowContinuity> ReadTokenFlowContinuityAsync(
+    private static async Task<TokenFlowContinuity> ReadTokenFlowContinuityAsync(
+        SqliteConnection connection, long bucketSeconds, DateTimeOffset from,
+        DateTimeOffset to, CancellationToken cancellationToken) =>
+        new(await ReadTokenFlowBoundsAsync(connection, bucketSeconds,
+            from.AddSeconds(-ShortObservationGapSeconds), to, cancellationToken));
+
+    private static async Task<List<TokenFlowObservationBounds>> ReadTokenFlowBoundsAsync(
         SqliteConnection connection, long bucketSeconds, DateTimeOffset from,
         DateTimeOffset to, CancellationToken cancellationToken)
     {
@@ -383,7 +410,7 @@ public sealed partial class TelemetryRepository
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
             bounds.Add(new(reader.GetInt64(0), reader.GetInt64(1), reader.GetInt64(2)));
-        return new(bounds);
+        return bounds;
     }
 
     /// <summary>
@@ -626,6 +653,50 @@ public sealed partial class TelemetryRepository
         return result;
     }
 
+    /// <summary>
+    /// The first and the last moment of all usage rows, as stored. To build every row of the history only for its two ends took
+    /// two seconds each, for every curve that was drawn. A window at either end takes milliseconds: it grows until it holds a
+    /// row that counts, and no row outside it can lie further out.
+    /// </summary>
+    internal static async Task<(string? First, string? Last)> ReadCodexUsageEndsAsync(
+        SqliteConnection connection,
+        CancellationToken cancellationToken)
+    {
+        async Task<string?> ReadAsync(string sql, string? bound = null)
+        {
+            await using var command = connection.CreateCommand();
+            command.CommandText = sql;
+            if (bound is not null) AddParameter(command, "$bound", bound);
+            return await command.ExecuteScalarAsync(cancellationToken) as string;
+        }
+
+        // Where to begin: the ends of the stored records, whether they count or not. Both are read from an index.
+        async Task<DateTimeOffset?> StoredAsync(string end)
+        {
+            var ledger = ActiveCodexUsageLedgerGeneration == 2
+                ? $"UNION ALL SELECT (SELECT {end}(observed_at) FROM codex_response_ledger)"
+                : "";
+            return await ReadAsync(
+                    $"SELECT {end}(at) FROM (SELECT (SELECT {end}(observed_at) FROM token_samples) AS at {ledger});") is { } at
+                ? ParseStoredTimestamp(at)
+                : null;
+        }
+
+        if (await StoredAsync("MIN") is not { } earliest || await StoredAsync("MAX") is not { } latest) return (null, null);
+        string? first = null, last = null;
+        foreach (var hours in new[] { 1, 24, 8 * 24, 64 * 24 })
+        {
+            first ??= await ReadAsync($"SELECT MIN(observed_at) FROM ({BuildCodexUsageRowsSql(windowEndParameter: "$bound")});",
+                earliest.UtcDateTime.AddHours(hours).ToString("O"));
+            last ??= await ReadAsync($"SELECT MAX(observed_at) FROM ({BuildCodexUsageRowsSql(windowStartParameter: "$bound")});",
+                latest.UtcDateTime.AddHours(-hours).ToString("O"));
+        }
+
+        first ??= await ReadAsync($"SELECT MIN(observed_at) FROM ({BuildCodexUsageRowsSql()});");
+        if (first is not null) last ??= await ReadAsync($"SELECT MAX(observed_at) FROM ({BuildCodexUsageRowsSql()});");
+        return (first, last);
+    }
+
     private static async Task<(
         DateTimeOffset? CombinedStart,
         DateTimeOffset? CombinedEnd,
@@ -637,14 +708,13 @@ public sealed partial class TelemetryRepository
             SqliteConnection connection,
             CancellationToken cancellationToken)
     {
+        var (firstUsage, lastUsage) = await ReadCodexUsageEndsAsync(connection, cancellationToken);
         var estimatedEligibility =
             BuildLegacyUnknownTokenEligibilitySql("token_samples");
         await using var command = connection.CreateCommand();
         command.CommandText =
             $"""
             SELECT
-                (SELECT observed_at FROM ({BuildCodexUsageRowsSql()}) ORDER BY observed_at LIMIT 1),
-                (SELECT observed_at FROM ({BuildCodexUsageRowsSql()}) ORDER BY observed_at DESC LIMIT 1),
                 (
                     SELECT observed_at
                     FROM token_samples
@@ -677,18 +747,18 @@ public sealed partial class TelemetryRepository
             return (null, null, null, null, null, null);
         }
 
-        var exactStart = reader.IsDBNull(0)
+        var exactStart = firstUsage is null
+            ? (DateTimeOffset?)null
+            : DateTimeOffset.Parse(firstUsage);
+        var exactEnd = lastUsage is null
+            ? (DateTimeOffset?)null
+            : DateTimeOffset.Parse(lastUsage);
+        var estimatedStart = reader.IsDBNull(0)
             ? (DateTimeOffset?)null
             : DateTimeOffset.Parse(reader.GetString(0));
-        var exactEnd = reader.IsDBNull(1)
+        var estimatedEnd = reader.IsDBNull(1)
             ? (DateTimeOffset?)null
             : DateTimeOffset.Parse(reader.GetString(1));
-        var estimatedStart = reader.IsDBNull(2)
-            ? (DateTimeOffset?)null
-            : DateTimeOffset.Parse(reader.GetString(2));
-        var estimatedEnd = reader.IsDBNull(3)
-            ? (DateTimeOffset?)null
-            : DateTimeOffset.Parse(reader.GetString(3));
         DateTimeOffset? estimatedDayStart = null;
         DateTimeOffset? estimatedSupportEnd = null;
         if (estimatedStart is { } firstEstimate)

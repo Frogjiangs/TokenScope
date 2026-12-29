@@ -27,7 +27,8 @@ const code = between("const auxiliaryRefreshMilliseconds =", "const cachedOvervi
   + between("function renderLiveOverview()", "function render()")
   + between('window.addEventListener("tokenscope:quota-scope-changed"', "function renderUsageAnalytics()")
   + between("function chartNiceScale(", "function formatHistoryTime(")
-  + between("function quotaHistoryWindowLabel(", "function initializeAdvancedAnalyticsControls(")
+  + between("function quotaWindowLabel(", "function quotaFetchedLabel(")
+    + between("function quotaHistoryWindowLabel(", "function initializeAdvancedAnalyticsControls(")
   + between('$("#quota-history-window").addEventListener("change"', '$("#quota-history-range").addEventListener("change"')
   + between("async function refreshForegroundVisibleSlices(", "async function runForegroundTelemetryCatchUp(")
   + between('document.addEventListener("visibilitychange"', 'window.addEventListener("focus", resumeDashboardFromForeground)')
@@ -372,7 +373,9 @@ test("offline history keeps unclaimed samples separate and counts only resets pr
   await p.live(A);
   const own = a.accountRuns[0].resetTimes;
   assert.deepEqual(resets(p), own);
-  assert.deepEqual(chart(p), { used: [90, 5, 6, 11, 12, 13], path: "MMLMLL" });
+  assert.deepEqual(chart(p), { used: [90, 5, 6, 88, 89, 90, 11, 12, 13], path: "MMLMLLMLL" });
+  assert.match(p.node("#quota-history-badge").className, /\bpartial\b/);
+  assert.match(p.node("#quota-history-badge").textContent, /登录未核实/);
   p.close();
   assert.deepEqual(resets(await open("codex")), own);
   assert.deepEqual(waiting, { used: [90, 5, 6, 90, 8, 9, 88, 89, 90, 11, 12, 13],
@@ -2270,4 +2273,135 @@ test("a local secondary kept through a later primary-only answer is plotted from
   check(back, [33], null);
   await back.live(B);
   check(back, [33], B);
+});
+
+test("keeps unclaimed official readings visible and labeled when the same window also has verified runs for the active login", async () => {
+  const { open, advance } = browser(), p = await open("codex", A, A);
+  const u = curve(86, start - 9 * minute, A);
+  u.accountRuns = [];
+  // Unclaimed drop 85 -> 10 inside U, not backed by any AccountRun.
+  u.points[1].usedPercent = 85;
+  u.points[1].remainingPercent = 15;
+  u.points[2].usedPercent = 10;
+  u.points[2].remainingPercent = 90;
+  const b = withReset(curve(22, start - 5 * minute, B));
+  const a = withReset(curve(14, start, A));
+  a.points.at(-1).continuousSince = u.points[0].observedAt;
+  const packet = combined(u, b, a);
+  packet.resetEvents.unshift({
+    windowName: "primary", seriesKey: u.points[0].seriesKey,
+    observedAt: u.points[2].observedAt, beforeUsedPercent: 85, afterUsedPercent: 10,
+  });
+
+  await receiveHistory(p, start, packet);
+  assert.deepEqual(chart(p), { used: [84, 85, 10, 90, 13, 14], path: "MLLMML" });
+  assert.deepEqual(resets(p), a.accountRuns[0].resetTimes);
+  assert.match(p.node("#quota-history-badge").className, /\bpartial\b/);
+  assert.doesNotMatch(p.node("#quota-history-badge").className, /\bofficial\b/);
+  assert.match(p.node("#quota-history-badge").textContent, /登录未核实/);
+  assert.match(p.node("#quota-history-summary").textContent, /3 个登录未核实读数/);
+  assert.match(p.node("#quota-history-meta").textContent, /3 个登录未核实/);
+
+  // Hovering an unclaimed point labels 登录未核实; hovering A's verified point does not.
+  p.state.quotaHistoryHover = p.state.quotaHistoryPlot[0];
+  p.choose("primary");
+  const uTip = p.node("#quota-history-tooltip").innerHTML;
+  assert.match(uTip, /登录未核实/);
+  p.state.quotaHistoryHover = p.state.quotaHistoryPlot.at(-1);
+  p.choose("primary");
+  const aTip = p.node("#quota-history-tooltip").innerHTML;
+  assert.doesNotMatch(aTip, /登录未核实/);
+  p.state.quotaHistoryHover = null;
+  p.flush();
+
+  // A later snapshot assigns the latter half of U (u.points[1..2]) to B; reviser removes them in memory & storage.
+  const laterAt = advance(2 * minute);
+  const later = {
+    ...packet, generatedAt: iso(laterAt), windowEnd: iso(laterAt),
+    accountRuns: [
+      { windowName: "primary", seriesKey: u.points[0].seriesKey, accountKey: B, accountKeySource: "codex_account_id",
+        from: u.points[1].observedAt, through: u.points[2].observedAt, resetTimes: [] },
+      ...packet.accountRuns,
+    ],
+  };
+  await receiveHistory(p, laterAt, later);
+  assert.deepEqual(chart(p), { used: [84, 90, 13, 14], path: "MMML" });
+  assert.match(p.node("#quota-history-summary").textContent, /1 个登录未核实读数/);
+  p.close();
+  const reopened = await open("codex", A, A);
+  assert.deepEqual(chart(reopened), { used: [84, 90, 13, 14], path: "MMML" });
+  assert.match(reopened.node("#quota-history-badge").textContent, /登录未核实/);
+});
+
+test("a delayed overview prewarm cannot cancel the active OpenAI panel read", async () => {
+  const settle = () => new Promise(done => setImmediate(done));
+  const source = between("const readSettled =", "function readRestOfCodexPage(");
+  const buildUnseen = (calls, idles) => {
+    const state = { unseenRun: 0, auxiliaryLoading: false, advancedAnalyticsLoading: false, readWaiters: [],
+      wantedCards: new Set(), auxiliarySliceLastSuccess: { sessionCatalog: 0 }, speedLastSuccess: 0, cacheProvenance: {} };
+    const dataset = { provider: "codex" };
+    const readUnseenPanels = runInNewContext(source + "\nreadUnseenPanels", {
+      state, token: "fixture", document: { hidden: false, body: { dataset } },
+      $: () => ({ classList: { contains: () => false } }),
+      panelAnsweredAt: { sessions: () => 0, speed: () => 0 }, Date,
+      whenIdle: () => new Promise(done => idles.push(done)),
+      refreshAuxiliary: async () => { calls.push("sessions"); },
+      refreshSpeed: async () => { calls.push("speed"); },
+      refreshAdvancedAnalytics: async () => { calls.push("advanced"); },
+    });
+    return { state, dataset, readUnseenPanels };
+  };
+
+  // The page is already on OpenAI when the stale overview prewarm wakes up.
+  const calls = [], idles = [];
+  const { state, dataset, readUnseenPanels } = buildUnseen(calls, idles);
+  const active = readUnseenPanels(["sessions", "speed"], 1000, () => dataset.provider === "codex");
+  await settle();
+  assert.equal(state.unseenRun, 1);
+  const stale = readUnseenPanels(["usage-summary", "sessions"], 1000, () => dataset.provider !== "codex");
+  await stale;
+  assert.equal(state.unseenRun, 1, "an inactive overview read must not take over the active codex run");
+  idles.shift()(); await settle();
+  assert.deepEqual(calls, ["sessions"]);
+  idles.shift()(); await settle();
+  await active;
+  assert.deepEqual(calls, ["sessions", "speed"]);
+  assert.equal(state.wantedCards.size, 0);
+
+  // A newer read of the same active page still takes over an earlier one.
+  const laterCalls = [], laterIdles = [];
+  const later = buildUnseen(laterCalls, laterIdles);
+  const first = later.readUnseenPanels(["sessions"], 1000, () => later.dataset.provider === "codex");
+  await settle();
+  const second = later.readUnseenPanels(["sessions"], 1000, () => later.dataset.provider === "codex");
+  await settle();
+  assert.equal(later.state.unseenRun, 2);
+  laterIdles.shift()(); await settle();
+  await first;
+  assert.deepEqual(laterCalls, [], "the superseded run must stop before reading");
+  laterIdles.shift()(); await settle();
+  await second;
+  assert.deepEqual(laterCalls, ["sessions"]);
+});
+
+test("readAheadForCodex stops after its idle wait when the provider has switched", async () => {
+  const settle = () => new Promise(done => setImmediate(done));
+  const source = between("async function readAheadForCodex(", 'window.addEventListener("tokenscope:glance-prewarm"');
+  const idles = [], calls = [], dataset = { provider: "overview" };
+  const state = { quotaHistoryLastSuccess: 0, cacheProvenance: { quotaHistory: false },
+    auxiliarySliceLastSuccess: { sessionCatalog: 0 }, unseenRun: 0, readWaiters: [], wantedCards: new Set() };
+  const readAheadForCodex = runInNewContext(source + "\nreadAheadForCodex", {
+    view: "full", document: { hidden: false, body: { dataset } }, token: "fixture", state, Date,
+    auxiliarySliceRefreshMilliseconds: { sessionCatalog: 600000 },
+    whenIdle: () => new Promise(done => idles.push(done)),
+    adoptCodexGlancePrewarm: () => { calls.push("adopt"); },
+    readUnseenPanels: async () => { calls.push("read"); },
+  });
+  const read = readAheadForCodex();
+  await settle();
+  assert.equal(idles.length, 1);
+  dataset.provider = "codex";
+  idles.shift()();
+  await read;
+  assert.deepEqual(calls, [], "the delayed prewarm must neither adopt nor read panels after the switch");
 });

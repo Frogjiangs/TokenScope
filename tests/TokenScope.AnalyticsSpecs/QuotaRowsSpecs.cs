@@ -161,7 +161,7 @@ internal static class QuotaRowsSpecs
                 resolved++;
             }
         }
-        if (resolved > 0) issues.Add($"历史 {resolved} 条缺计划读数按同一重置簇唯一计划对齐，属弱计划证据。");
+        if (resolved > 0) issues.Add($"历史上有 {resolved} 条读数没写套餐，已按同一轮里唯一出现的套餐补上，把握较低。");
         return readings;
     }
 

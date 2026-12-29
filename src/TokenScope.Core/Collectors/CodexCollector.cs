@@ -5,6 +5,7 @@ using System.Text.Json;
 using System.Threading.Channels;
 using TokenScope.Core.Contracts;
 using TokenScope.Core.Domain;
+using TokenScope.Core.History;
 using TokenScope.Core.Ingestion;
 using TokenScope.Core.IO;
 using TokenScope.Core.Monitoring;
@@ -32,8 +33,50 @@ public sealed class CodexCollector : IAsyncDisposable
 
     private enum TailResult { Unchanged, Advanced, Deferred }
 
-    private sealed record VerifiedTail(CollectorCheckpoint Checkpoint, SourceContinuityMarker Marker,
-        long Length, DateTime LastWriteUtc);
+    private sealed record VerifiedTail(
+        CollectorCheckpoint Checkpoint,
+        SourceContinuityMarker Marker,
+        long Length,
+        DateTime LastWriteUtc,
+        PreparedLiveAppend? Prepared = null);
+
+    private sealed class PreparedLiveAppend(
+        FileStream stream,
+        SourceContinuityFingerprint.Capture capture,
+        string identity,
+        SourceGeneration? generationBefore,
+        TimeSpan? fullProofAt,
+        long observedLength,
+        DateTime observedLastWriteUtc) : IAsyncDisposable
+    {
+        private int _disposed;
+
+        public FileStream Stream { get; } = stream;
+        public SourceContinuityFingerprint.Capture Capture { get; } = capture;
+        public string Identity { get; } = identity;
+        public SourceGeneration? GenerationBefore { get; } = generationBefore;
+        public TimeSpan? FullProofAt { get; } = fullProofAt;
+        public long ObservedLength { get; } = observedLength;
+        public DateTime ObservedLastWriteUtc { get; } = observedLastWriteUtc;
+
+        public async ValueTask DisposeAsync()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                return;
+            }
+
+            Capture.Dispose();
+            await Stream.DisposeAsync();
+        }
+    }
+
+    private sealed record PostReadContinuityProof(
+        string Identity,
+        SourceGeneration? GenerationBefore,
+        byte[] TailWitness,
+        byte[]? AppendedWitness,
+        TimeSpan? FullProofAt);
 
     private enum CheckpointAnchorSeedResult
     {
@@ -73,6 +116,7 @@ public sealed class CodexCollector : IAsyncDisposable
         new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, byte> _indexedPaths =
         new(StringComparer.OrdinalIgnoreCase);
+    private readonly VerifiedPrefixCache _verifiedPrefixes = new(TimeSpan.FromMinutes(60));
     private readonly object _foregroundCandidateGate = new();
     private readonly LinkedList<string> _foregroundCandidates = new();
     private readonly Dictionary<string, LinkedListNode<string>>
@@ -1194,7 +1238,7 @@ public sealed class CodexCollector : IAsyncDisposable
                 Interlocked.Increment(ref _parseErrors);
             }
 
-            _ingestor.ResetSourceState(path);
+            _ingestor.DiscardUncommittedSourceState(path);
             await WriteMetadataReplayDiagnosticAsync("degraded", message, 0, 1);
             await WriteDiagnosticAsync("degraded", message);
             return false;
@@ -1361,13 +1405,18 @@ public sealed class CodexCollector : IAsyncDisposable
         }
 
         // Head parsing may have observed an early cumulative token snapshot. It is
-        // never a safe restart anchor: only the final bounded token before the old
-        // durable checkpoint can seed post-migration exact deltas.
+        // never a safe restart anchor: replay all bounded token lines before the old
+        // durable checkpoint in file order so out-of-order late events cannot replace
+        // a newer accepted anchor.
         _ingestor.ResetTokenAnchor(path);
-        var tailTokenLine = checkpointTail.LastOrDefault(IsTokenCountLine);
-        if (tailTokenLine is not null)
+        foreach (var tailTokenLine in checkpointTail)
         {
-            await IngestAsync(
+            if (!IsTokenCountLine(tailTokenLine))
+            {
+                continue;
+            }
+
+            var seeded = await IngestAsync(
                 path,
                 tailTokenLine,
                 treatAsBaseline: true,
@@ -1377,6 +1426,11 @@ public sealed class CodexCollector : IAsyncDisposable
                 persistTokenObservations: false,
                 persistActivityObservations: false,
                 persistSessionObservation: false);
+            if (seeded.Error is not null
+                || !string.Equals(seeded.Kind, "token_count", StringComparison.Ordinal))
+            {
+                _ingestor.ResetTokenAnchor(path);
+            }
         }
         _ingestor.MarkTrustedAppendBoundary(path);
 
@@ -1655,6 +1709,7 @@ public sealed class CodexCollector : IAsyncDisposable
         path = NormalizePath(path);
         var gate = GetPathGate(path);
         await gate.WaitAsync(cancellationToken);
+        var sourcePin = _ingestor.PinSource(path);
         try
         {
             try
@@ -1713,12 +1768,13 @@ public sealed class CodexCollector : IAsyncDisposable
             }
             catch
             {
-                _ingestor.ResetSourceState(path);
+                _ingestor.DiscardUncommittedSourceState(path);
                 throw;
             }
         }
         finally
         {
+            sourcePin.Dispose();
             gate.Release();
         }
     }
@@ -1850,7 +1906,7 @@ public sealed class CodexCollector : IAsyncDisposable
     {
         CheckpointAnchorSeedResult Fail()
         {
-            _ingestor.ResetSourceState(path);
+            _ingestor.DiscardUncommittedSourceState(path);
             return CheckpointAnchorSeedResult.Failed;
         }
 
@@ -1876,72 +1932,71 @@ public sealed class CodexCollector : IAsyncDisposable
             return Fail();
         }
 
-        var headBytes = checked(
-            (int)Math.Min(expectedCheckpoint.ByteOffset, SchemaV4MetadataHeadBytes));
-        var head = await SharedJsonlReader.ReadCompleteLinesAsync(
-            CheckedSource(path),
-            0,
-            headBytes,
-            cancellationToken: cancellationToken);
-        Interlocked.Add(ref _skippedOversizedLines, head.SkippedOversizedLines);
-        if (head.SkippedOversizedLines > 0
-            || head.OversizedLineBoundaries.Count > 0
-            || head.Lines.Count == 0
-            || !TryValidateCanonicalSessionMetadata(path, head.Lines[0]))
+        var pendingResurrection = _ingestor.IsPendingResurrection(path);
+        var anchorSeeded = false;
+        if (pendingResurrection)
         {
-            return Fail();
-        }
-
-        var checkpointTail = (await ReadTailRecordsForTokenAnchorAsync(
+            // A completed fork can begin with copied parent session_meta. Replay
+            // the confirmed prefix first and validate the final canonical identity
+            // and source continuity instead of rejecting the first physical line.
+            var reconstructed = await _ingestor.TryReconstructFromConfirmedPrefixAsync(
                 path,
                 expectedCheckpoint.ByteOffset,
-                _options.MaximumTailBytes,
-                cancellationToken))
-            .Select(static record => record.Line)
-            .ToArray();
+                markTrustedAppendBoundary:
+                    _ingestor.PendingResurrectionWasForkPrefixComplete(path),
+                cancellationToken: cancellationToken);
+            if (!reconstructed
+                || !_ingestor.HasProvenCanonicalSessionIdentity(path))
+            {
+                return Fail();
+            }
 
-        var continuityAfterRead = await _repository.GetSourceContinuityMarkerAsync(
-            ContinuityScope,
-            path,
-            cancellationToken);
-        var sourceAfterRead = new FileInfo(path);
-        sourceAfterRead.Refresh();
-        if (continuityAfterRead != continuityBefore
-            || sourceAfterRead.Length != sourceBefore.Length
-            || sourceAfterRead.LastWriteTimeUtc != sourceBefore.LastWriteTimeUtc
-            || await HasSourceContinuityBreakAsync(
-                sourceAfterRead,
-                expectedCheckpoint,
-                cancellationToken))
-        {
-            return Fail();
+            anchorSeeded = _ingestor.HasTokenAnchor(path);
         }
-
-        _ingestor.ResetSourceState(path);
-        var canonical = await IngestAsync(
-            path,
-            head.Lines[0],
-            treatAsBaseline: true,
-            "tail_snapshot",
-            cancellationToken,
-            captureMessageContent: false,
-            persistTokenObservations: false,
-            persistActivityObservations: false,
-            persistSessionObservation: false);
-        _ingestor.ResetTokenAnchor(path);
-        var tailTokenLine = checkpointTail.LastOrDefault(IsTokenCountLine);
-        if (canonical.Error is not null
-            || !string.Equals(canonical.Kind, "session_meta", StringComparison.Ordinal))
+        else
         {
-            return Fail();
-        }
+            var headBytes = checked(
+                (int)Math.Min(expectedCheckpoint.ByteOffset, SchemaV4MetadataHeadBytes));
+            var head = await SharedJsonlReader.ReadCompleteLinesAsync(
+                CheckedSource(path),
+                0,
+                headBytes,
+                cancellationToken: cancellationToken);
+            Interlocked.Add(ref _skippedOversizedLines, head.SkippedOversizedLines);
+            if (head.SkippedOversizedLines > 0
+                || head.OversizedLineBoundaries.Count > 0
+                || head.Lines.Count == 0
+                || !TryValidateCanonicalSessionMetadata(path, head.Lines[0]))
+            {
+                return Fail();
+            }
 
-        var anchorSeeded = false;
-        if (tailTokenLine is not null)
-        {
-            var token = await IngestAsync(
+            var checkpointTail = await ReadCheckpointTokenAnchorLinesAsync(
                 path,
-                tailTokenLine,
+                expectedCheckpoint.ByteOffset,
+                cancellationToken);
+
+            var continuityAfterRead = await _repository.GetSourceContinuityMarkerAsync(
+                ContinuityScope,
+                path,
+                cancellationToken);
+            var sourceAfterRead = new FileInfo(path);
+            sourceAfterRead.Refresh();
+            if (continuityAfterRead != continuityBefore
+                || sourceAfterRead.Length != sourceBefore.Length
+                || sourceAfterRead.LastWriteTimeUtc != sourceBefore.LastWriteTimeUtc
+                || await HasSourceContinuityBreakAsync(
+                    sourceAfterRead,
+                    expectedCheckpoint,
+                    cancellationToken))
+            {
+                return Fail();
+            }
+
+            _ingestor.ResetSourceState(path);
+            var canonical = await IngestAsync(
+                path,
+                head.Lines[0],
                 treatAsBaseline: true,
                 "tail_snapshot",
                 cancellationToken,
@@ -1949,10 +2004,63 @@ public sealed class CodexCollector : IAsyncDisposable
                 persistTokenObservations: false,
                 persistActivityObservations: false,
                 persistSessionObservation: false);
-            anchorSeeded = token.Error is null && _ingestor.HasTokenAnchor(path);
+            _ingestor.ResetTokenAnchor(path);
+            if (canonical.Error is not null
+                || !string.Equals(canonical.Kind, "session_meta", StringComparison.Ordinal))
+            {
+                return Fail();
+            }
+
+            var quarantinedConflicts =
+                await _repository.GetQuarantinedSemanticConflictKeysAsync(
+                    "codex",
+                    cancellationToken);
+            var tailOrdinalBase =
+                expectedCheckpoint.NextTokenOrdinal.HasValue
+                && expectedCheckpoint.NextTokenOrdinal.Value >= checkpointTail.Count
+                && string.Equals(
+                    expectedCheckpoint.TokenOrdinalContract,
+                    CodexSemanticContract.TokenOrdinalContractId,
+                    StringComparison.Ordinal)
+                    ? expectedCheckpoint.NextTokenOrdinal.Value
+                      - checkpointTail.Count
+                    : (long?)null;
+            for (var tailIndex = 0; tailIndex < checkpointTail.Count; tailIndex++)
+            {
+                var tailTokenLine = checkpointTail[tailIndex];
+                var tailTokenOrdinal = tailOrdinalBase.HasValue
+                    ? tailOrdinalBase.Value + tailIndex
+                    : (long?)null;
+                if (_ingestor.IsRecordedSemanticConflictLine(
+                        path,
+                        tailTokenLine,
+                        tailTokenOrdinal,
+                        quarantinedConflicts))
+                {
+                    continue;
+                }
+
+                var token = await IngestAsync(
+                    path,
+                    tailTokenLine,
+                    treatAsBaseline: true,
+                    "tail_snapshot",
+                    cancellationToken,
+                    captureMessageContent: false,
+                    persistTokenObservations: false,
+                    persistActivityObservations: false,
+                    persistSessionObservation: false);
+                if (token.Error is not null
+                    || !string.Equals(token.Kind, "token_count", StringComparison.Ordinal))
+                {
+                    _ingestor.ResetTokenAnchor(path);
+                }
+            }
+
+            anchorSeeded = _ingestor.HasTokenAnchor(path);
+            _ingestor.MarkTrustedAppendBoundary(path);
         }
 
-        _ingestor.MarkTrustedAppendBoundary(path);
         var checkpointBeforeTail = await _repository.GetCheckpointAsync(
             path,
             cancellationToken);
@@ -1964,8 +2072,8 @@ public sealed class CodexCollector : IAsyncDisposable
         sourceBeforeTail.Refresh();
         if (checkpointBeforeTail != expectedCheckpoint
             || continuityBeforeTail != continuityBefore
-            || sourceBeforeTail.Length != sourceAfterRead.Length
-            || sourceBeforeTail.LastWriteTimeUtc != sourceAfterRead.LastWriteTimeUtc
+            || sourceBeforeTail.Length != sourceBefore.Length
+            || sourceBeforeTail.LastWriteTimeUtc != sourceBefore.LastWriteTimeUtc
             || await HasSourceContinuityBreakAsync(
                 sourceBeforeTail,
                 expectedCheckpoint,
@@ -2114,7 +2222,7 @@ public sealed class CodexCollector : IAsyncDisposable
                 lastFingerprint.Last,
                 lastFingerprint.ContextWindow))
         {
-            _ingestor.ResetSourceState(path);
+            _ingestor.DiscardUncommittedSourceState(path);
             return false;
         }
 
@@ -2145,7 +2253,7 @@ public sealed class CodexCollector : IAsyncDisposable
             || !finalVerification.IsMatch
             || history.ByteOffset > file.Length)
         {
-            _ingestor.ResetSourceState(path);
+            _ingestor.DiscardUncommittedSourceState(path);
             return false;
         }
 
@@ -2191,6 +2299,7 @@ public sealed class CodexCollector : IAsyncDisposable
         path = NormalizePath(path);
         var gate = GetPathGate(path);
         await gate.WaitAsync(cancellationToken);
+        var sourcePin = _ingestor.PinSource(path);
         try
         {
             if (!File.Exists(path))
@@ -2300,11 +2409,12 @@ public sealed class CodexCollector : IAsyncDisposable
         }
         catch
         {
-            _ingestor.ResetSourceState(path);
+            _ingestor.DiscardUncommittedSourceState(path);
             throw;
         }
         finally
         {
+            sourcePin.Dispose();
             gate.Release();
         }
     }
@@ -2383,6 +2493,7 @@ public sealed class CodexCollector : IAsyncDisposable
         var pendingQuotaSamples = new List<QuotaSampleWrite>();
         var pendingToolObservations = new List<ToolObservation>();
         var pendingMessageObservations = new List<MessageObservation>();
+        _ingestor.ResetSourceState(path);
         foreach (var record in snapshotRecords.Where(
                      static record => IsSessionMetadataLine(record.Line)))
         {
@@ -2764,6 +2875,7 @@ public sealed class CodexCollector : IAsyncDisposable
             if (!gate.Wait(0)) return ChangedFileResult.Deferred;
         }
         else await gate.WaitAsync(cancellationToken);
+        var sourcePin = _ingestor.PinSource(path);
         try
         {
             var degraded = false;
@@ -2782,6 +2894,9 @@ public sealed class CodexCollector : IAsyncDisposable
 
             var wasUncheckpointed = checkpoint is null;
             VerifiedTail? verifiedTail = null;
+            PreparedLiveAppend? preparedLiveAppend = null;
+            try
+            {
             if (checkpoint is not null
                 && string.Equals(
                     checkpoint.PendingReason,
@@ -2823,9 +2938,26 @@ public sealed class CodexCollector : IAsyncDisposable
             {
                 var marker = await _repository.GetSourceContinuityMarkerAsync(ContinuityScope, path, cancellationToken);
                 var file = new FileInfo(path);
-                if (checkpoint.ByteOffset > file.Length
-                    || await HasSourceContinuityBreakAsync(file, checkpoint, cancellationToken, marker))
+                var continuityBroken = SourceShrank(file.Length, checkpoint);
+                PreparedLiveAppend? candidatePrepared = null;
+                if (!continuityBroken)
                 {
+                    if (CanUseLiveAppendFastPath(checkpoint, marker, file))
+                    {
+                        (continuityBroken, candidatePrepared) = await TryPrepareLiveAppendAsync(
+                            path, checkpoint, marker!, cancellationToken);
+                    }
+                    else
+                    {
+                        continuityBroken = await HasSourceContinuityBreakAsync(
+                            file, checkpoint, cancellationToken, marker);
+                    }
+                }
+
+                if (continuityBroken)
+                {
+                    if (candidatePrepared is not null) await candidatePrepared.DisposeAsync();
+                    _verifiedPrefixes.Forget(path);
                     if (appendOnly) return ChangedFileResult.Deferred;
                     var requestedBoundary = _firstObservedBoundaries.TryRemove(
                         path,
@@ -2851,6 +2983,12 @@ public sealed class CodexCollector : IAsyncDisposable
                         && file.Length > checkpoint.ByteOffset
                         && _ingestor.GetSessionSnapshot(path) is null)
                     {
+                        if (candidatePrepared is not null)
+                        {
+                            await candidatePrepared.DisposeAsync();
+                            candidatePrepared = null;
+                        }
+
                         if (appendOnly) return ChangedFileResult.Deferred;
                         // Completed, unchanged sources are reused on startup without
                         // allocating their head/tail snapshots. Seed the prior token
@@ -2897,7 +3035,17 @@ public sealed class CodexCollector : IAsyncDisposable
                     {
                         // No replay, anchor seeding or other asynchronous work
                         // separates this check from the following tail read.
-                        verifiedTail = new(checkpoint, marker, file.Length, file.LastWriteTimeUtc);
+                        preparedLiveAppend = candidatePrepared;
+                        verifiedTail = new(
+                            checkpoint,
+                            marker,
+                            candidatePrepared?.ObservedLength ?? file.Length,
+                            candidatePrepared?.ObservedLastWriteUtc ?? file.LastWriteTimeUtc,
+                            candidatePrepared);
+                    }
+                    else if (candidatePrepared is not null)
+                    {
+                        await candidatePrepared.DisposeAsync();
                     }
 
                     if (!appendOnly) _firstObservedBoundaries.TryRemove(path, out _);
@@ -2931,14 +3079,23 @@ public sealed class CodexCollector : IAsyncDisposable
 
             return new ChangedFileResult(degraded, durableActivityAdvanced,
                 Changed: verifiedTail is null || degraded || durableActivityAdvanced || checkpoint != indexedCheckpoint);
+            }
+            finally
+            {
+                if (preparedLiveAppend is not null)
+                {
+                    await preparedLiveAppend.DisposeAsync();
+                }
+            }
         }
         catch
         {
-            _ingestor.ResetSourceState(path);
+            _ingestor.DiscardUncommittedSourceState(path);
             throw;
         }
         finally
         {
+            sourcePin.Dispose();
             gate.Release();
         }
     }
@@ -2953,7 +3110,14 @@ public sealed class CodexCollector : IAsyncDisposable
         sourceAtTailStart.Refresh();
         if (verified is not null && (sourceAtTailStart.Length != verified.Length
             || sourceAtTailStart.LastWriteTimeUtc != verified.LastWriteUtc))
+        {
+            if (verified.Prepared is not null)
+            {
+                await verified.Prepared.DisposeAsync();
+            }
+
             verified = null;
+        }
         if (appendOnly && verified is null) return TailResult.Deferred;
         if (appendOnly) _firstObservedBoundaries.TryRemove(path, out _);
         var checkpoint = verified?.Checkpoint ?? await _repository.GetCheckpointAsync(path, cancellationToken);
@@ -2986,13 +3150,34 @@ public sealed class CodexCollector : IAsyncDisposable
             return TailResult.Unchanged;
         }
 
-        if (verified is null) sourceAtTailStart.Refresh();
-        if (checkpoint.ByteOffset > sourceAtTailStart.Length
-            || verified is null && await HasSourceContinuityBreakAsync(
-                sourceAtTailStart,
-                checkpoint,
-                cancellationToken, durableMarker))
+        PreparedLiveAppend? localPrepared = null;
+        try
         {
+        if (verified is null) sourceAtTailStart.Refresh();
+        var tailContinuityBroken = SourceShrank(sourceAtTailStart.Length, checkpoint);
+        if (!tailContinuityBroken && verified is null)
+        {
+            if (!deferredColdReplay && CanUseLiveAppendFastPath(checkpoint, durableMarker, sourceAtTailStart))
+            {
+                (tailContinuityBroken, localPrepared) = await TryPrepareLiveAppendAsync(
+                    path, checkpoint, durableMarker!, cancellationToken);
+            }
+            else
+            {
+                tailContinuityBroken = await HasSourceContinuityBreakAsync(
+                    sourceAtTailStart, checkpoint, cancellationToken, durableMarker);
+            }
+        }
+
+        if (tailContinuityBroken)
+        {
+            if (localPrepared is not null)
+            {
+                await localPrepared.DisposeAsync();
+                localPrepared = null;
+            }
+
+            _verifiedPrefixes.Forget(path);
             _ingestor.ResetSourceState(path);
             await WriteContinuityDiagnosticAsync();
             await IndexSnapshotCoreAsync(
@@ -3049,22 +3234,108 @@ public sealed class CodexCollector : IAsyncDisposable
             var previousOffset = offset;
             var verifyAllContinuityBlocks =
                 !deferredColdReplay
-                && SourceContinuityFingerprint.RequiresFullPostReadVerification(
-                    previousOffset,
-                    capturedContinuityFingerprint);
+                && (schemaV4ReplayFromStart
+                    || SourceContinuityFingerprint.RequiresFullPostReadVerification(
+                        previousOffset,
+                        capturedContinuityFingerprint));
             var batchSessionStateChanged = false;
-            var result = await SharedJsonlReader.ReadCompleteLinesAsync(
-                CheckedSource(path),
-                offset,
-                _options.IncrementalReadBytes,
-                maxLineBytes: MaximumJsonlLineBytes,
-                discardLeadingOversizedLine: discardLeadingOversizedLine,
-                cancellationToken: cancellationToken,
-                captureContinuityProof: !deferredColdReplay,
-                previousContinuityFingerprint: deferredColdReplay
-                    ? null
-                    : capturedContinuityFingerprint,
-                leadingOversizedLineIsNonToken: leadingOversizedLineIsNonToken);
+            var activePrepared = verified?.Prepared ?? localPrepared;
+            if (verified?.Prepared is not null)
+            {
+                verified = verified with { Prepared = null };
+            }
+            localPrepared = null;
+
+            JsonlReadResult result;
+            PostReadContinuityProof? postReadProof = null;
+            if (activePrepared is not null
+                && !deferredColdReplay
+                && !schemaV4ReplayFromStart
+                && previousOffset == durableCheckpoint.ByteOffset)
+            {
+                try
+                {
+                    result = await SharedJsonlReader.ReadCompleteLinesAsync(
+                        activePrepared.Stream,
+                        offset,
+                        _options.IncrementalReadBytes,
+                        maxLineBytes: MaximumJsonlLineBytes,
+                        discardLeadingOversizedLine: discardLeadingOversizedLine,
+                        cancellationToken: cancellationToken,
+                        captureContinuityProof: true,
+                        previousContinuityFingerprint: capturedContinuityFingerprint,
+                        leadingOversizedLineIsNonToken: leadingOversizedLineIsNonToken,
+                        existingCapture: activePrepared.Capture,
+                        trackPostReadWitness: true);
+                    if (result.TailWitness is not null)
+                    {
+                        postReadProof = new PostReadContinuityProof(
+                            activePrepared.Identity,
+                            activePrepared.GenerationBefore,
+                            result.TailWitness,
+                            result.AppendedWitness,
+                            activePrepared.FullProofAt);
+                    }
+                }
+                finally
+                {
+                    // Close the handle before ingestion, test hooks or SQLite publication.
+                    await activePrepared.DisposeAsync();
+                }
+            }
+            else
+            {
+                if (activePrepared is not null)
+                {
+                    await activePrepared.DisposeAsync();
+                }
+
+                if (!deferredColdReplay
+                    && !schemaV4ReplayFromStart
+                    && previousOffset > 0
+                    && SourceContinuityFingerprint.IsVersion2(capturedContinuityFingerprint))
+                {
+                    await using var readStream = SharedJsonlReader.OpenShared(CheckedSource(path));
+                    var readHandle = readStream.SafeFileHandle;
+                    var readIdentity = ActivePrefixRead.ReadIdentity(readHandle);
+                    result = await SharedJsonlReader.ReadCompleteLinesAsync(
+                        readStream,
+                        offset,
+                        _options.IncrementalReadBytes,
+                        maxLineBytes: MaximumJsonlLineBytes,
+                        discardLeadingOversizedLine: discardLeadingOversizedLine,
+                        cancellationToken: cancellationToken,
+                        captureContinuityProof: true,
+                        previousContinuityFingerprint: capturedContinuityFingerprint,
+                        leadingOversizedLineIsNonToken: leadingOversizedLineIsNonToken,
+                        trackPostReadWitness: true);
+                    if (result.TailWitness is not null)
+                    {
+                        postReadProof = new PostReadContinuityProof(
+                            readIdentity,
+                            // No prepared first-block check for this batch. Require it at publication.
+                            GenerationBefore: null,
+                            result.TailWitness,
+                            result.AppendedWitness,
+                            FullProofAt: null);
+                    }
+                }
+                else
+                {
+                    result = await SharedJsonlReader.ReadCompleteLinesAsync(
+                        CheckedSource(path),
+                        offset,
+                        _options.IncrementalReadBytes,
+                        maxLineBytes: MaximumJsonlLineBytes,
+                        discardLeadingOversizedLine: discardLeadingOversizedLine,
+                        cancellationToken: cancellationToken,
+                        captureContinuityProof: !deferredColdReplay,
+                        previousContinuityFingerprint: deferredColdReplay
+                            ? null
+                            : capturedContinuityFingerprint,
+                        leadingOversizedLineIsNonToken: leadingOversizedLineIsNonToken);
+                }
+            }
             // A skipped compaction record cannot carry token usage, so only a
             // possibly token-bearing oversized record breaks the ordinal chain.
             var discardingTokenAmbiguousLine =
@@ -3259,7 +3530,8 @@ public sealed class CodexCollector : IAsyncDisposable
                 persistedOffset,
                 capturedContinuityFingerprint,
                 verifyAllContinuityBlocks,
-                cancellationToken);
+                cancellationToken,
+                postReadProof);
             var info = new FileInfo(path);
             info.Refresh();
             var session = batchSessionStateChanged || schemaV4ReplayFromStart
@@ -3330,6 +3602,14 @@ public sealed class CodexCollector : IAsyncDisposable
 
         await WriteLiveTailDiagnosticIfDueAsync();
         return durableActivityAdvanced ? TailResult.Advanced : TailResult.Unchanged;
+        }
+        finally
+        {
+            if (localPrepared is not null)
+            {
+                await localPrepared.DisposeAsync();
+            }
+        }
     }
 
     public async Task ReconcileAsync(CancellationToken cancellationToken = default)
@@ -4419,14 +4699,16 @@ public sealed class CodexCollector : IAsyncDisposable
         }
     }
 
+    private static bool SourceShrank(long length, CollectorCheckpoint checkpoint) =>
+        length < checkpoint.FileLength || length < checkpoint.ByteOffset;
+
     private async Task<bool> HasSourceContinuityBreakAsync(
         FileInfo file,
         CollectorCheckpoint checkpoint,
         CancellationToken cancellationToken,
         SourceContinuityMarker? loadedMarker = null)
     {
-        if (file.Length < checkpoint.FileLength
-            || checkpoint.ByteOffset > file.Length)
+        if (SourceShrank(file.Length, checkpoint))
         {
             return true;
         }
@@ -4471,13 +4753,88 @@ public sealed class CodexCollector : IAsyncDisposable
         return false;
     }
 
+    private static bool CanUseLiveAppendFastPath(
+        CollectorCheckpoint checkpoint,
+        SourceContinuityMarker? marker,
+        FileInfo file)
+    {
+        return checkpoint.ByteOffset > 0
+            && file.Length > checkpoint.ByteOffset
+            && marker is not null
+            && marker.ByteOffset == checkpoint.ByteOffset
+            && SourceContinuityFingerprint.IsVersion2(marker.Fingerprint)
+            && !string.Equals(
+                checkpoint.PendingReason,
+                DeferredColdReplayReason,
+                StringComparison.Ordinal);
+    }
+
+    private async Task<(bool ContinuityBroken, PreparedLiveAppend? Prepared)> TryPrepareLiveAppendAsync(
+        string path,
+        CollectorCheckpoint checkpoint,
+        SourceContinuityMarker marker,
+        CancellationToken cancellationToken)
+    {
+        var stream = SharedJsonlReader.OpenShared(CheckedSource(path));
+        try
+        {
+            var currentLength = stream.Length;
+            if (SourceShrank(currentLength, checkpoint))
+            {
+                await stream.DisposeAsync();
+                return (true, null);
+            }
+
+            var handle = stream.SafeFileHandle;
+            var lastWriteUtc = File.GetLastWriteTimeUtc(handle);
+            var identity = ActivePrefixRead.ReadIdentity(handle);
+            var generationBefore = SourceGeneration.TryRead(handle);
+            var sameLengthMetadataDrift =
+                currentLength == checkpoint.FileLength
+                && lastWriteUtc != checkpoint.LastWriteAt.UtcDateTime;
+
+            var verified = await SourceContinuityFingerprint.VerifyAndCreateCaptureAsync(
+                stream,
+                checkpoint.ByteOffset,
+                marker.Fingerprint,
+                verifyAllBlocks: sameLengthMetadataDrift,
+                _verifiedPrefixes,
+                path,
+                identity,
+                currentLength,
+                lastWriteUtc.Ticks,
+                generationBefore?.ChangeTime,
+                cancellationToken);
+            if (verified is null)
+            {
+                await stream.DisposeAsync();
+                return (true, null);
+            }
+
+            return (false, new PreparedLiveAppend(
+                stream,
+                verified.Capture,
+                identity,
+                generationBefore,
+                verified.FullProofAt,
+                currentLength,
+                lastWriteUtc));
+        }
+        catch
+        {
+            await stream.DisposeAsync();
+            throw;
+        }
+    }
+
     private async Task<SourceContinuityMarker> BuildVerifiedContinuityMarkerAsync(
         string path,
         long readStartOffset,
         long offset,
         string capturedFingerprint,
         bool verifyAllBlocks,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        PostReadContinuityProof? postReadProof = null)
     {
         if (_options.AfterReadBeforeContinuityProofAsync is not null)
         {
@@ -4488,6 +4845,107 @@ public sealed class CodexCollector : IAsyncDisposable
                 cancellationToken);
         }
 
+        if (!verifyAllBlocks
+            && postReadProof is not null
+            && offset > 0
+            && SourceContinuityFingerprint.IsVersion2(capturedFingerprint))
+        {
+            using var handle = File.OpenHandle(
+                CheckedSource(path),
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete);
+            var currentLength = RandomAccess.GetLength(handle);
+            if (currentLength < offset
+                || !string.Equals(
+                    ActivePrefixRead.ReadIdentity(handle),
+                    postReadProof.Identity,
+                    StringComparison.Ordinal))
+            {
+                _verifiedPrefixes.Forget(path);
+                throw new IOException(
+                    "The source generation changed after its collector batch was read.");
+            }
+
+            var generationNow = SourceGeneration.TryRead(handle);
+            var generationUnchanged = postReadProof.GenerationBefore is { } genBefore
+                && generationNow == genBefore;
+            if (!generationUnchanged)
+            {
+                var blockBytes = SourceContinuityFingerprint.Version2BlockBytes;
+                var lastBlockLength = offset % blockBytes == 0
+                    ? blockBytes
+                    : (int)(offset % blockBytes);
+                var hasMultipleBlocks = offset > blockBytes;
+                // A short source's block 0 is its whole trailing block. Otherwise
+                // the complete trailing block hash subsumes the final 64 KiB.
+                if (!SourceContinuityFingerprint.FirstBlockMatches(handle, offset, capturedFingerprint)
+                    || hasMultipleBlocks
+                        && !SourceContinuityFingerprint.TrailingBlockMatches(handle, offset, capturedFingerprint))
+                {
+                    _verifiedPrefixes.Forget(path);
+                    throw new IOException(
+                        "The source generation changed after its collector batch was read.");
+                }
+
+                // A short trailing block leaves the 64 KiB witness crossing into
+                // the previous complete block; verify that suffix separately.
+                if (hasMultipleBlocks
+                    && lastBlockLength < SourceContinuityFingerprint.TailWitnessBytes)
+                {
+                    var tailStart = offset - SourceContinuityFingerprint.TailWitnessBytes;
+                    var currentTail = SourceContinuityFingerprint.ComputeRangeWitness(
+                        handle,
+                        tailStart,
+                        SourceContinuityFingerprint.TailWitnessBytes);
+                    if (!System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(
+                            currentTail,
+                            postReadProof.TailWitness))
+                    {
+                        _verifiedPrefixes.Forget(path);
+                        throw new IOException(
+                            "The source generation changed after its collector batch was read.");
+                    }
+                }
+
+                var appendedLength = offset - readStartOffset;
+                if (appendedLength > SourceContinuityFingerprint.TailWitnessBytes
+                    && postReadProof.AppendedWitness is not null)
+                {
+                    var currentAppended = SourceContinuityFingerprint.ComputeStreamRangeWitness(
+                        handle,
+                        readStartOffset,
+                        appendedLength);
+                    if (!System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(
+                            currentAppended,
+                            postReadProof.AppendedWitness))
+                    {
+                        _verifiedPrefixes.Forget(path);
+                        throw new IOException(
+                            "The source generation changed after its collector batch was read.");
+                    }
+                }
+            }
+
+            _verifiedPrefixes.Record(
+                path,
+                postReadProof.Identity,
+                offset,
+                capturedFingerprint,
+                postReadProof.TailWitness,
+                postReadProof.FullProofAt,
+                currentLength,
+                File.GetLastWriteTimeUtc(handle).Ticks,
+                generationNow?.ChangeTime);
+
+            return new SourceContinuityMarker(
+                ContinuityScope,
+                path,
+                offset,
+                capturedFingerprint,
+                DateTimeOffset.UtcNow);
+        }
+
         var verification = await SourceContinuityFingerprint.VerifyAsync(
             CheckedSource(path),
             offset,
@@ -4496,8 +4954,21 @@ public sealed class CodexCollector : IAsyncDisposable
             cancellationToken);
         if (!verification.IsMatch)
         {
+            _verifiedPrefixes.Forget(path);
             throw new IOException(
                 "The source generation changed after its collector batch was read.");
+        }
+
+        if (offset > 0 && SourceContinuityFingerprint.IsVersion2(capturedFingerprint))
+        {
+            await SourceContinuityFingerprint.RecordVerifiedPrefixAsync(
+                CheckedSource(path),
+                offset,
+                capturedFingerprint,
+                _verifiedPrefixes,
+                path,
+                null,
+                cancellationToken);
         }
 
         return new SourceContinuityMarker(
@@ -4547,9 +5018,11 @@ public sealed class CodexCollector : IAsyncDisposable
         {
             // The token batch and collector boundary roll back together. Rebuild
             // the in-memory anchor from the last committed checkpoint before retry.
-            _ingestor.ResetSourceState(checkpoint.SourcePath);
+            _verifiedPrefixes.Forget(checkpoint.SourcePath);
+            _ingestor.DiscardUncommittedSourceState(checkpoint.SourcePath);
             throw;
         }
+        _ingestor.MarkSourceCommitted(checkpoint.SourcePath);
         // Backfill can commit the same primary sample first. The independent
         // account receipt still needs to see a genuine, newly advanced tail.
         var advanced = checkpoint.ByteOffset > (expectedCheckpoint?.ByteOffset ?? 0);
@@ -4705,6 +5178,47 @@ public sealed class CodexCollector : IAsyncDisposable
         return requestedBoundary > MaximumJsonlLineBytes
             ? new SnapshotBoundary(requestedBoundary, "oversized_line")
             : new SnapshotBoundary(0, "incomplete_tail");
+    }
+
+    private async Task<IReadOnlyList<string>> ReadCheckpointTokenAnchorLinesAsync(
+        string path,
+        long boundary,
+        CancellationToken cancellationToken)
+    {
+        var maximumTailBytes = Math.Max(1, _options.MaximumTailBytes);
+        var normalRecords = await ReadTailRecordsForTokenAnchorAsync(
+            path,
+            boundary,
+            maximumTailBytes,
+            cancellationToken);
+        var normalTokens = normalRecords
+            .Where(static record => IsTokenCountLine(record.Line))
+            .Select(static record => record.Line)
+            .ToArray();
+        if (normalTokens.Length == 0)
+        {
+            return Array.Empty<string>();
+        }
+
+        var budgetBytes = (int)Math.Min(boundary, (long)maximumTailBytes);
+        if (budgetBytes <= Math.Max(1, _options.InitialTailBytes))
+        {
+            return normalTokens;
+        }
+
+        // Cold restart must replay every token candidate inside the existing
+        // MaximumTailBytes budget in file order, not only the tail up to the
+        // first token hit: an out-of-order older token must not hide a newer one.
+        var budgetRecords = await ReadTailRecordsAtBoundaryAsync(
+            path,
+            boundary,
+            budgetBytes,
+            cancellationToken);
+        var budgetTokens = budgetRecords
+            .Where(static record => IsTokenCountLine(record.Line))
+            .Select(static record => record.Line)
+            .ToArray();
+        return budgetTokens.Length > 0 ? budgetTokens : normalTokens;
     }
 
     private async Task<IReadOnlyList<PositionedJsonlLine>>

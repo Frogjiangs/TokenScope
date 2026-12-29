@@ -153,15 +153,16 @@ test("full-row plots keep a comfortable height, a flush-left value axis and a co
   assert.match(css, /\.ts-chart-readout\s*\{[^}]*min-block-size:\s*calc\(1\.35em \+ 6px\);\s*padding-block:\s*2px 1px;/);
 });
 
-test("desktop readout is one fixed row of fixed tracks and the overview reading cell never fades or jumps", () => {
+test("desktop readout keeps fixed tracks on wide screens without 24px overflow clipping and wraps cleanly in narrow containers", () => {
   const css = readFileSync(new URL("../../src/TokenScope.App/wwwroot/shared-charts-ui.css", import.meta.url), "utf8");
-  const desktop = /@media \(min-width: 761px\) \{([\s\S]*?)\n\}/.exec(css)?.[1] ?? "";
-  assert.match(desktop, /\.ts-chart-readout\s*\{\s*display:\s*grid;\s*grid-template-columns:\s*9em repeat\(var\(--ts-cols, 1\), minmax\(0, 1fr\)\);\s*align-items:\s*baseline;\s*gap:\s*0 10px;\s*block-size:\s*24px;\s*min-block-size:\s*24px;\s*overflow:\s*hidden;/);
-  assert.match(desktop, /> \.ts-chart-reading\s*\{\s*display:\s*flex;[^}]*min-inline-size:\s*0;\s*white-space:\s*nowrap;/);
-  // Fixed grid tracks keep every series in place with zero ellipsis truncation.
+  assert.match(css, /\.plot-readout:has\(> \.ts-chart-readout\)\s*\{[^}]*container-type:\s*inline-size;[^}]*container-name:\s*ts-readout;/s);
+  const desktop = /@media \(min-width: 761px\) \{([\s\S]*?)\n\}\n\.ts-chart-legend/.exec(css)?.[1] ?? "";
+  assert.match(desktop, /\.ts-chart-readout\s*\{\s*display:\s*grid;\s*grid-template-columns:\s*9em repeat\(var\(--ts-cols, 1\), minmax\(0, 1fr\)\);\s*align-items:\s*baseline;\s*gap:\s*2px 10px;\s*min-block-size:\s*24px;\s*block-size:\s*auto;\s*overflow:\s*visible;/);
+  assert.doesNotMatch(desktop, /^\s*block-size:\s*24px;/m);
+  assert.doesNotMatch(desktop, /overflow:\s*hidden;/);
+  assert.match(desktop, /@container ts-readout \(inline-size < 720px\)/);
   assert.match(desktop, /> \.ts-readout-val\s*\{\s*flex:\s*0 0 auto;\s*white-space:\s*nowrap;/);
   assert.match(desktop, /> \.ts-readout-label\s*\{\s*flex:\s*0 0 auto;\s*white-space:\s*nowrap;/);
-  assert.match(desktop, /> \.ts-readout-meta\s*\{\s*flex:\s*0 1 auto;\s*min-inline-size:\s*0;\s*white-space:\s*nowrap;/);
   assert.doesNotMatch(desktop, /text-overflow:\s*ellipsis/);
   assert.match(css, /\.ts-chart-frame\.history-chart \.point-marker\s*\{[^}]*pointer-events:\s*none;/);
   const v3 = readFileSync(new URL("../../src/TokenScope.App/wwwroot/variants/v3/variant.css", import.meta.url), "utf8");
@@ -351,7 +352,7 @@ test("hourly totals cover exactly one real hour, including clipped boundaries an
   assert.match(d, /^M0\.00,[\d.]+ H150\.00 V[\d.]+ H450\.00 M750\.00,[\d.]+ H900\.00$/);
   // Token flow keeps its missing-bucket bridge and legend key; only quota changed.
   assert.deepEqual(f.chart.all(".ts-bridge-path").map(el => el.getAttribute("d")), ["M450.00,34.60 L750.00,220.00"]);
-  assert.match(f.legend.textContent, /60 分钟桶.*观测缺口/);
+  assert.match(f.legend.textContent, /每点 60 分钟.*观测缺口/);
   f.handle.setExternalHover(at(31));
   assert.match(f.dock.textContent, /1\.2K.*15:00–16:00/);
   f.handle.setExternalHover(at(59));
@@ -383,7 +384,7 @@ test("mixed flow plots equal per-minute values at equal heights and discloses th
   assert.equal(f.chart.all(".area-path").length, 1);
   assert.ok(f.chart.one(".area-path").getAttribute("d").startsWith(curve.getAttribute("d")));
   assert.equal(f.chart.all("linearGradient").length, 1);
-  assert.match(f.legend.textContent, /1 分钟桶.*google · 60 分钟均值/);
+  assert.match(f.legend.textContent, /每点 1 分钟.*google · 60 分钟均值/);
   assert.equal(f.legend.all(".legend-line")[1].style.borderTopStyle, "dashed");
   f.handle.setExternalHover(at(1));
   assert.equal(f.markers().length, 2);
@@ -1868,4 +1869,166 @@ test("lagging End on sibling bucket follows catch-up polling drift across remoun
     assert.equal(f.handle.focusState.atMs, at(58) + 15001);
     assert.match(f.frame.getAttribute("aria-valuetext"), /15:58–15:59；openai 158；anthropic 358/);
   }
+});
+
+test("provider flow readouts and breakdown notes use Chinese 万/亿 matching their axis while overview keeps M/K", t => {
+  for (const [chartId, provider] of [["v3-an-flow", "anthropic"], ["v3-gg-flow", "google"], ["deepseek", "deepseek"]]) {
+    const f = fixture(t, {
+      chartId, endMs: at(3),
+      series: [{
+        provider, label: provider, bucketSeconds: 60, granularity: "line",
+        points: [
+          { at: at(0), totalTokens: 320_000, inputTokens: 120_000, cachedTokens: 180_000, outputTokens: 20_000 },
+          { at: at(1), totalTokens: 125_000_000, inputTokens: 100_000_000, cachedTokens: 20_000_000, outputTokens: 5_000_000 },
+          { at: at(2), totalTokens: 5_432 },
+        ],
+      }],
+    }, renderMultiTokenFlowChart);
+    f.key("Home");
+    assert.equal(f.dock.one("b").textContent, "32.0 万");
+    assert.match(f.dock.textContent, /输入 12\.0 万 · 缓存读 18\.0 万 · 输出 2\.0 万/);
+    assert.doesNotMatch(f.dock.textContent, /[0-9][MK]\b/);
+    f.key("ArrowRight");
+    assert.equal(f.dock.one("b").textContent, "1.25 亿");
+    assert.match(f.dock.textContent, /输入 1\.00 亿 · 缓存读 2,000\.0 万 · 输出 500\.0 万/);
+    f.key("ArrowRight");
+    assert.equal(f.dock.one("b").textContent, "5,432");
+  }
+  // Mixed granularity on a provider chart uses 万/分 and 整时 万 as well.
+  const mixed = fixture(t, {
+    chartId: "v3-gg-flow", endMs: at(120),
+    series: [flow("google", [0, 310_000]), flow("google", [18_600_000, 0], 3600)],
+  }, renderMultiTokenFlowChart);
+  mixed.handle.setExternalHover(at(1));
+  assert.deepEqual(mixed.dock.all("b").map(el => el.textContent), ["31.0 万", "31.0 万/分（整时 1,860.0 万）"]);
+  // Overview flow keeps its existing M/K axis and hover units untouched (Decision 6).
+  const ov = fixture(t, {
+    chartId: "v3-ov-flow", endMs: at(2),
+    series: [{ provider: "openai", label: "OpenAI", bucketSeconds: 60, points: [{ at: at(0), totalTokens: 320_000, inputTokens: 120_000 }] }],
+  }, renderMultiTokenFlowChart);
+  ov.key("Home");
+  assert.equal(ov.dock.one("b").textContent, "0.32M");
+  assert.match(ov.dock.textContent, /输入 0\.12M/);
+});
+
+test("shared chart aria-label advertises PageUp/PageDown and PageUp/PageDown after Escape match OpenAI", t => {
+  const pts = Array.from({ length: 25 }, (_, i) => i + 1);
+  for (const [isQuota, fn, series] of [
+    [true, renderMultiQuotaChart, [quota("openai", pts)]],
+    [false, renderMultiTokenFlowChart, [flow("openai", pts)]],
+  ]) {
+    const f = fixture(t, { series, endMs: at(25) }, fn);
+    const label = f.frame.getAttribute("aria-label");
+    assert.match(label, /PageUp\/PageDown/);
+    assert.match(label, /Esc/);
+    // Escape clears cursor; subsequent PageUp steps back 10 from end, PageDown lands on end.
+    f.key("End");
+    f.key("Escape");
+    assert.equal(f.handle.focusState.atMs, null);
+    f.key("PageUp");
+    assert.equal(f.handle.focusState.atMs, at(14), (isQuota ? "quota" : "flow") + " PageUp after Escape");
+    f.key("Escape");
+    f.key("PageDown");
+    assert.equal(f.handle.focusState.atMs, at(24), (isQuota ? "quota" : "flow") + " PageDown after Escape");
+  }
+});
+
+test("clippedFirst prevents a sibling starting at the window edge from pulling a clipped first-hour Home selection", t => {
+  const held = { ...flow("anthropic", [42, 43], 3600), id: "an#1" };
+  const fresh = { ...flow("openai", [7, 8], 3600), id: "oa#1" };
+  for (const p of fresh.points) p.at += 40 * minute;
+  const opts = { startMs: at(40), endMs: at(160), series: [held, fresh] };
+  const f = fixture(t, opts, renderMultiTokenFlowChart);
+  f.key("Home");
+  assert.equal(f.handle.focusState.atMs, at(40));
+  assert.equal(f.handle.focusState.flowAnchor, null, "clipped first hour must not attach a sibling flowAnchor");
+  // Sibling shifts +10m inside the same window: Home on the clipped first hour must stay at at(40), never jump to at(50).
+  const shifted = { ...flow("openai", [7, 8], 3600), id: "oa#1" };
+  for (const p of shifted.points) p.at += 50 * minute;
+  f.handle.update({ startMs: at(40), endMs: at(160), series: [held, shifted] });
+  assert.equal(f.handle.focusState.atMs, at(40));
+  assert.equal(f.handle.focusState.flowAnchor, null);
+});
+
+test("ArrowUp and ArrowDown drop a staggered sibling supplier anchor so subsequent updates track the new active series", t => {
+  for (const key of ["ArrowUp", "ArrowDown"]) {
+    const mk = (provider, id, shiftMs, base) => ({
+      id, provider, label: provider, bucketSeconds: 60, granularity: "line",
+      points: [0, 1, 2].map(i => ({ at: at(i) + shiftMs, totalTokens: base + i })),
+    });
+    const initial = {
+      startMs: at(0) - 20000, endMs: at(3) + 20000,
+      series: [mk("openai", "oa#1", -20000, 100), mk("anthropic", "an#1", 0, 200), mk("google", "gg#1", 10000, 300)],
+    };
+    const f = fixture(t, initial, renderMultiTokenFlowChart);
+    // Step onto Anthropic's staggered tick at(1) while OpenAI leads -> flowAnchor points at supplier an#1.
+    f.key("Home");
+    f.key("ArrowRight");
+    f.key("ArrowRight");
+    f.key("ArrowRight");
+    f.key("ArrowRight");
+    assert.equal(f.handle.focusState.atMs, at(1));
+    assert.equal(f.handle.focusState.flowAnchor?.provider, "anthropic");
+    // Rotate to another series (ArrowUp -> an#1, ArrowDown -> gg#1), then rotate to gg#1 if needed.
+    f.key(key);
+    if (f.handle.focusState.provider !== "google") f.key(key);
+    assert.equal(f.handle.focusState.provider, "google");
+    assert.equal(f.handle.focusState.atMs, at(1) + 10000);
+    assert.equal(f.handle.focusState.flowAnchor?.provider, undefined, `${key} must strip old supplier identity from flowAnchor`);
+    // Now Anthropic shifts +15s while Google stays at +10s: cursor must stay anchored to Google (+10s), not jump to Anthropic (+15s).
+    f.handle.update({
+      startMs: at(0) - 20000, endMs: at(3) + 25000,
+      series: [mk("openai", "oa#1", -20000, 100), mk("anthropic", "an#1", 15000, 200), mk("google", "gg#1", 10000, 300)],
+    });
+    assert.equal(f.handle.focusState.atMs, at(1) + 10000, `${key} must follow new active series Google, not stale supplier Anthropic`);
+  }
+});
+
+test("the bucket that was still running when it was read is hollow, and no solid curve leads down to it", t => {
+  const line = (values, last = {}) => {
+    const item = flow("openai", values);
+    item.points = item.points.map((p, i, all) => ({ ...p, to: p.at + minute, ...(p.totalTokens === null ? { isGap: true } : {}), ...(i === all.length - 1 ? last : {}) }));
+    return item;
+  };
+  const now = at(4) + 20000;
+  const f = fixture(t, { startMs: start, endMs: now, series: [line([100, 300, 200, 250, 10], { to: now })] }, renderMultiTokenFlowChart);
+  const ends = () => Number(f.chart.one(".line-path").getAttribute("d").trim().split(/[ ,]/).at(-2));
+  const x = n => 760 * (at(n) - start) / (now - start);
+  const open = () => f.chart.all(".history-running");
+  const width = Number(f.chart.one("svg").getAttribute("viewBox").split(" ")[2]);
+  assert.ok(Math.abs(ends() - x(3) * width / 760) < .02, "the solid curve ends with the last whole bucket");
+  assert.equal(open().length, 1);
+  assert.equal(open()[0].all("path").length, 1);
+  assert.equal(open()[0].one("path").style.strokeDasharray, "3 4", "dashed on the overview too");
+  assert.equal(open()[0].all("circle").length, 2);
+  f.key("End");
+  assert.match(f.dock.textContent, /15:04–15:05/);
+  assert.match(f.dock.textContent, /10 · 还没过完/);
+  f.key("ArrowLeft");
+  assert.doesNotMatch(f.dock.textContent, /还没过完/);
+  // Kept while the axis goes on: its last point was read before its minute was over, and stays unfinished.
+  f.handle.update({ endMs: at(6), series: [line([100, 300, 200, 250, 10], { to: now })] });
+  assert.equal(open().length, 1);
+  // A whole last bucket is drawn as before.
+  f.handle.update({ endMs: at(5), series: [line([100, 300, 200, 250, 10])] });
+  assert.equal(open().length, 0);
+  // Nothing was observed before it: the open point stands alone, no line falls from the last use to it.
+  f.handle.update({ endMs: now, series: [line([100, 300, null, null, 0], { to: now })] });
+  assert.equal(open()[0].all("path").length, 0);
+  assert.equal(f.chart.all(".ts-bridge-path").length, 0);
+  assert.match(f.legend.textContent, /观测缺口/);
+  f.key("End"); f.key("ArrowLeft");
+  assert.match(f.dock.textContent, /openai 暂无/);
+});
+
+test("a button that cannot be chosen now keeps its place, says why and does nothing", t => {
+  const chosen = [];
+  const f = fixture(t, { series: [quota("openai", [12, 11])], filterOptions: [{ key: "all", label: "全部" }, { key: "openai", label: "机构", unavailable: "只有近 1 小时分账号" }],
+    onFilterChange: opt => chosen.push(opt.key) }, renderMultiTokenFlowChart);
+  const button = f.chart.all("button").find(item => item.textContent === "机构");
+  assert.equal(button.getAttribute("aria-disabled"), "true");
+  assert.equal(button.dataset.why, "只有近 1 小时分账号");
+  fire(button, "click");
+  assert.deepEqual(chosen, []);
+  assert.equal(button.getAttribute("aria-pressed"), "false");
 });

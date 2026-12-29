@@ -11,6 +11,7 @@ internal sealed class SingleInstanceIpc : IAsyncDisposable
     private readonly Action<SingleInstanceCommand> _dispatch;
     private readonly CancellationTokenSource _lifetime = new();
     private Task? _serverTask;
+    private int _disposed;
 
     public SingleInstanceIpc(
         string pipeName,
@@ -22,7 +23,9 @@ internal sealed class SingleInstanceIpc : IAsyncDisposable
 
     public void Start()
     {
-        _serverTask ??= RunServerAsync(_lifetime.Token);
+        // Run the listener loop on the thread pool so it never captures the WPF
+        // DispatcherSynchronizationContext (prevents UI-thread deadlock on direct OnExit).
+        _serverTask ??= Task.Run(() => RunServerAsync(_lifetime.Token));
     }
 
     public static async Task<bool> TrySendAsync(
@@ -33,13 +36,13 @@ internal sealed class SingleInstanceIpc : IAsyncDisposable
         using var timeoutCancellation = new CancellationTokenSource(timeout);
         try
         {
-            await using var client = new NamedPipeClientStream(
+            using var client = new NamedPipeClientStream(
                 ".",
                 pipeName,
                 PipeDirection.Out,
                 PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
-            await client.ConnectAsync(timeoutCancellation.Token);
-            await using var writer = new StreamWriter(
+            await client.ConnectAsync(timeoutCancellation.Token).ConfigureAwait(false);
+            using var writer = new StreamWriter(
                 client,
                 new UTF8Encoding(encoderShouldEmitUTF8Identifier: false),
                 bufferSize: 256,
@@ -50,7 +53,8 @@ internal sealed class SingleInstanceIpc : IAsyncDisposable
             await writer.WriteLineAsync(
                 AppLaunchOptions.ToWireCommand(command)
                     .AsMemory(),
-                timeoutCancellation.Token);
+                timeoutCancellation.Token).ConfigureAwait(false);
+            await writer.FlushAsync(timeoutCancellation.Token).ConfigureAwait(false);
             return true;
         }
         catch (Exception exception) when (
@@ -65,26 +69,35 @@ internal sealed class SingleInstanceIpc : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
-        _lifetime.Cancel();
-        if (_serverTask is not null)
+        var first = Interlocked.Exchange(ref _disposed, 1) == 0;
+        if (first)
+        {
+            _lifetime.Cancel();
+        }
+
+        var serverTask = _serverTask;
+        if (serverTask is not null)
         {
             try
             {
-                await _serverTask;
+                await serverTask.ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
             }
         }
 
-        _lifetime.Dispose();
+        if (first)
+        {
+            _lifetime.Dispose();
+        }
     }
 
     private async Task RunServerAsync(CancellationToken cancellationToken)
     {
         while (!cancellationToken.IsCancellationRequested)
         {
-            await using var server = new NamedPipeServerStream(
+            using var server = new NamedPipeServerStream(
                 _pipeName,
                 PipeDirection.In,
                 maxNumberOfServerInstances: 1,
@@ -92,14 +105,14 @@ internal sealed class SingleInstanceIpc : IAsyncDisposable
                 PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
             try
             {
-                await server.WaitForConnectionAsync(cancellationToken);
+                await server.WaitForConnectionAsync(cancellationToken).ConfigureAwait(false);
                 using var reader = new StreamReader(
                     server,
                     Encoding.UTF8,
                     detectEncodingFromByteOrderMarks: false,
                     bufferSize: 256,
                     leaveOpen: true);
-                var line = await reader.ReadLineAsync(cancellationToken);
+                var line = await reader.ReadLineAsync(cancellationToken).ConfigureAwait(false);
                 if (AppLaunchOptions.TryParseWireCommand(line, out var command))
                 {
                     _dispatch(command);

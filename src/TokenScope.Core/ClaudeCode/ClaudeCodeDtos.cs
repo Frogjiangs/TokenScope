@@ -23,6 +23,9 @@ public sealed record ClaudeUsagePeriod(
     public long AllTokens { get; init; }
     /// <summary>How much of that belongs to no account.</summary>
     public long UnassignedTokens { get; init; }
+    /// <summary>What of the totals side calls used. They are no messages.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ClaudeSideShare? Side { get; init; }
 }
 
 /// <summary>Native response counters. Subagent use is a subset, not another component.</summary>
@@ -58,6 +61,9 @@ public sealed record ClaudeRollingUsage(
     ClaudeExactTotals? UnassignedTotals)
 {
     public string Scope => "main_and_subagents";
+    /// <summary>What of the totals side calls used. They are no messages.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ClaudeSideShare? Side { get; init; }
 }
 
 public sealed record ClaudeModelUsage(
@@ -113,6 +119,8 @@ public sealed record ClaudeNativePool(
     public string State { get; init; } = "observed";
     internal bool PlanConfirmed { get; init; }
     internal bool Rejected { get; init; }
+    /// <summary>What this very reading said, when <see cref="Percent"/> shows the finer one it agrees with.</summary>
+    internal double? ReadPercent { get; init; }
     public double? UsedPercent => Percent;
     public double? FullPercent { get; init; }
     public double? RemainingPercent { get; init; }

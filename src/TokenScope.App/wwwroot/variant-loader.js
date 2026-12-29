@@ -1,5 +1,5 @@
 import { mountPreviewBar } from "./preview-bar.js";
-import { liveQuota } from "./t3-dashboard.js";
+import { liveQuota, sameMarkup } from "./t3-dashboard.js";
 import { awaitingRolloutReceipt, confirmedRolloutPreview, samePendingRollout, verifiedAccount } from "./openai-capacity.js?v=point4";
 import { loadQuotaInterruptions } from "./quota-history-coverage.js";
 import { createConversions } from "./quota-figures.js";
@@ -32,6 +32,19 @@ const usageIds = ["today", "yesterday", "7d", "30d", "90d", "48h", "all"];
 const providers = ["openai", "anthropic", "google"];
 // Quota history stays with the three balance providers; token flow adds DeepSeek.
 const flowProviders = [...providers, "deepseek"];
+const flowOrder = new Map(flowProviders.map((provider, index) => [provider, index]));
+function orderFlow(lines) {
+  if (!Array.isArray(lines) || lines.length < 2) return lines;
+  let ordered = true;
+  for (let i = 1; i < lines.length; i++) {
+    const prev = flowOrder.get(lines[i - 1]?.provider) ?? flowProviders.length;
+    const next = flowOrder.get(lines[i]?.provider) ?? flowProviders.length;
+    if (prev > next) { ordered = false; break; }
+  }
+  if (ordered) return lines;
+  return [...lines].sort((a, b) =>
+    (flowOrder.get(a?.provider) ?? flowProviders.length) - (flowOrder.get(b?.provider) ?? flowProviders.length));
+}
 const accounts = ["school", "personal"];
 const flowSeconds = new Map([["1h", 60], ["6h", 300], ["24h", 900], ["7d", 3600], ["30d", 14400], ["90d", 43200]]);
 // The page names its files below an address made from their content. Style sheets that it already
@@ -43,6 +56,7 @@ const slotPreference = "tokenscope-anthropic-slot-v1";
 function validQuotes(data) {
   const rows = list => Array.isArray(list) && list.every(x => x && typeof x === "object" && !Array.isArray(x));
   return rows(data?.openai?.models) && rows(data?.anthropic?.accounts) && rows(data?.google?.windows)
+    && (!Object.hasOwn(data, "forecastProviders") || Array.isArray(data.forecastProviders))
     && data.anthropic.accounts.every(a => a.models == null || rows(a.models));
 }
 
@@ -79,18 +93,39 @@ export function parseVariantConfig(search, defaultVariant) {
   return { enabled: true, baseVariant, slotVariants, preview };
 }
 
+function decodeHashId(hash) {
+  if (typeof hash !== "string" || !hash.startsWith("#")) return "";
+  try { return decodeURIComponent(hash.slice(1)); } catch { return hash.slice(1); }
+}
+
+export function isCompareHash(hash) {
+  const id = decodeHashId(hash);
+  return id === "ov-compare" || id.startsWith("ov-compare-");
+}
+
 export function applyVariantConfig(document, config) {
   const html = document.documentElement;
+  const compare = document.getElementById("ov-compare");
   if (!config.enabled) {
     html.removeAttribute("data-ui-variant");
+    compare?.removeAttribute("data-v2-revealed");
     for (const slot of SLOT_IDS) {
       const attr = "data-slot-variant-" + slot;
       html.removeAttribute(attr);
       document.getElementById(slots[slot][0])?.removeAttribute(attr);
     }
+    for (const id of ["anthropic-view", "google-view", "claude-dashboard", "t3-dashboard"]) {
+      document.getElementById(id)?.removeAttribute("data-variant-unified");
+    }
     return;
   }
   html.dataset.uiVariant = config.baseVariant;
+  const hash = (document.defaultView?.location ?? document.location)?.hash;
+  if (config.baseVariant === "v2" && isCompareHash(hash)) {
+    compare?.setAttribute("data-v2-revealed", "true");
+  } else {
+    compare?.removeAttribute("data-v2-revealed");
+  }
   for (const [slot, id] of Object.entries(config.slotVariants)) {
     const attr = "data-slot-variant-" + slot;
     html.setAttribute(attr, id);
@@ -273,7 +308,7 @@ export function readVariantData(store, tz, selectedSlot) {
     ],
     historyHeader: overview.historyHeader,
     history: values(overview.rows, row => isHistory(row) && row.key.timeRange === "1d"),
-    flow: values(overview.rows, isFlow),
+    flow: orderFlow(values(overview.rows, isFlow)),
     models: overview.rows.filter(({ key }) => key.poolScope === "models" && key.timeRange === "48h")
       .flatMap(({ key, value }) => value.filter(model => model.provider === key.provider)),
   };
@@ -505,7 +540,9 @@ function createRanges({ api, store, owners, getTz, getPanel, requestRender }) {
           if (day && previous.header) Object.assign(getPanel(), { history: last, historyHeader: previous.header });
         }
       } else if (read && awaitingFlow(header)) {
-        display = standInLines(last, data, () => true);
+        display = orderFlow(standInLines(last, data, () => true));
+      } else if (kind === "flow") {
+        display = orderFlow(display);
       }
       // Without one it only tells who is there. The range goes on with what it had, and with the time of that. If it had
       // nothing, the range on screen stays until the service has read this one.
@@ -611,12 +648,13 @@ function createRanges({ api, store, owners, getTz, getPanel, requestRender }) {
       }
       owners.keepDay(getTz(), panel.history);
       seedDefault("flow", "flowKey", "1h", panel.flow, panel.flowHeader ?? header);
-      // If the user is viewing an extended range and the live clock advanced > 45s, silently refresh it without a spinner.
+      // A finished empty range also waits 45s. A startup placeholder still
+      // needs its first reading as soon as the overview becomes available.
       if (isBrowser && panel.header?.asOf && sameEpoch(panel.header, store.fence())) {
         const liveAt = Date.parse(panel.header.asOf);
         if (state.quotaDays > 1 && Number.isFinite(liveAt) && !epochs.quota.controller
             && epochs.quota.silentFor !== liveAt) {
-          const curAt = Date.parse(floor("quota")?.asOf ?? "");
+          const curAt = unread(state.quotaHeader) && !floor("quota") ? NaN : Date.parse(state.quotaHeader.asOf);
           if (!Number.isFinite(curAt) || liveAt - curAt >= 45000 || !sameEpoch(state.quotaHeader, panel.header)) {
             const d = state.quotaDays;
             epochs.quota.silentFor = liveAt;
@@ -626,7 +664,7 @@ function createRanges({ api, store, owners, getTz, getPanel, requestRender }) {
         }
         if (state.flowKey !== "1h" && flowSeconds.has(state.flowKey) && Number.isFinite(liveAt)
             && !epochs.flow.controller && epochs.flow.silentFor !== liveAt) {
-          const curAt = Date.parse(floor("flow")?.asOf ?? "");
+          const curAt = unread(state.flowHeader) && !floor("flow") ? NaN : Date.parse(state.flowHeader.asOf);
           if (!Number.isFinite(curAt) || liveAt - curAt >= 45000 || !sameEpoch(state.flowHeader, panel.header)) {
             const k = state.flowKey, sec = flowSeconds.get(k);
             epochs.flow.silentFor = liveAt;
@@ -657,6 +695,26 @@ function retainOverviewDetails(root, factory, deps) {
   const tables = belowFold.map(selector => [root.querySelector(selector), detached.querySelector(selector)]);
   const copied = new Map();
   const status = ["ovState", "coverage", "refreshPending", "asOf", "reason"];
+  let previousScope;
+  function updateComparison(target, html) {
+    const scope = deps.store.fence();
+    const details = () => target.querySelectorAll?.(".uf-model-summary[data-model-id]") ?? [];
+    const key = row => row.dataset.figureId + "/" + row.dataset.modelId;
+    const opened = new Set();
+    let focused;
+    if (sameEpoch(scope, previousScope)) {
+      for (const row of details()) {
+        if (row.querySelector("details")?.open) opened.add(key(row));
+        if (row.contains(target.ownerDocument.activeElement)) focused = key(row);
+      }
+    }
+    previousScope = scope;
+    target.innerHTML = html;
+    if (opened.size || focused) for (const row of details()) {
+      if (opened.has(key(row))) row.querySelector("details").open = true;
+      if (focused === key(row)) row.querySelector("summary").focus({ preventScroll: true });
+    }
+  }
   return {
     render() {
       legacy.render();
@@ -669,7 +727,9 @@ function retainOverviewDetails(root, factory, deps) {
         const sanitized = source.innerHTML
           .replace(/未换算（阶段 A）/g, "未换算（原生比例）")
           .replace(/未换算 · 阶段 A/g, "未换算 · 原生比例");
-        if (target.innerHTML !== sanitized) target.innerHTML = sanitized;
+        if (sameMarkup(target, sanitized)) continue;
+        if (source === tables[1][1]) updateComparison(target, sanitized);
+        else target.innerHTML = sanitized;
       }
     },
     note: () => legacy.note?.(),
@@ -677,8 +737,194 @@ function retainOverviewDetails(root, factory, deps) {
   };
 }
 
+function createCompareReveal({ document, root, baseVariant, isHeroPending }) {
+  const window = document.defaultView;
+  const compareEl = () => document.getElementById("ov-compare") ?? root.querySelector?.("#ov-compare") ?? null;
+  const isV2 = () => (document.documentElement?.dataset?.uiVariant ?? baseVariant) === "v2";
+  const currentHash = () => (window?.location ?? document.location)?.hash ?? "";
+  const listeners = new AbortController();
+  let pendingHash = isCompareHash(currentHash()) ? currentHash() : null;
+  let focusPending = Boolean(pendingHash);
+  let triggerLink = null;
+  let shellObserver = null;
+  let rafId = 0;
+
+  function setRevealed(show) {
+    const el = compareEl();
+    if (!el) return null;
+    if (show && isV2()) el.setAttribute?.("data-v2-revealed", "true");
+    else el.removeAttribute?.("data-v2-revealed");
+    return el;
+  }
+
+  function resolveTargets(hash) {
+    const compare = compareEl();
+    if (!compare) return null;
+    const id = decodeHashId(hash);
+    if (!id) return null;
+    if (id === "ov-compare") {
+      const heading = document.getElementById("ov-compare-h") ?? compare.querySelector?.("#ov-compare-h, h2");
+      return { exact: true, scroll: compare, focus: heading || compare };
+    }
+    const escaped = id.replaceAll("\\", "\\\\").replaceAll('"', '\\"');
+    const target = document.getElementById(id) ?? compare.querySelector?.(`[id="${escaped}"]`);
+    if (target && (target === compare || compare.contains?.(target))) {
+      const windowEl = target.closest?.(".uf-window");
+      const section = windowEl || target.closest?.(".ov-basis, section") || target;
+      const focus = windowEl?.querySelector?.("h4")
+        || (target.matches?.("section") ? target.querySelector?.("h3") : null)
+        || target;
+      return { exact: true, scroll: section, focus };
+    }
+    const heading = document.getElementById("ov-compare-h") ?? compare.querySelector?.("#ov-compare-h, h2");
+    return { exact: false, scroll: compare, focus: heading || compare };
+  }
+
+  function isVisible(el) {
+    if (!el || el.closest?.("[hidden]")) return false;
+    if (typeof el.getClientRects === "function") return el.getClientRects().length > 0;
+    return true;
+  }
+
+  function focusTarget(el) {
+    if (!el || typeof el.focus !== "function") return;
+    const active = document.activeElement;
+    const compare = compareEl();
+    if (active && compare?.contains?.(active) && active !== el) return;
+    const canMove = !active
+      || active === document.body
+      || active === document.documentElement
+      || active === triggerLink
+      || Boolean(active.matches?.('a[href="#ov-compare"], a[href^="#ov-compare-"]'));
+    if (!canMove) return;
+    if (!el.hasAttribute?.("tabindex")) el.tabIndex = -1;
+    el.focus({ preventScroll: true });
+  }
+
+  function alignIfNeeded(scrollTarget, force = false) {
+    if (!scrollTarget || typeof scrollTarget.scrollIntoView !== "function") return;
+    if (!force && typeof scrollTarget.getBoundingClientRect === "function" && window?.innerHeight) {
+      const box = scrollTarget.getBoundingClientRect();
+      const topbar = document.querySelector?.(".topbar")?.getBoundingClientRect?.().bottom ?? 0;
+      const ceiling = Math.min(window.innerHeight - 100, topbar + 64);
+      if (box.height > 0 && box.top >= topbar - 2 && box.top <= ceiling && box.bottom > topbar) return;
+    }
+    scrollTarget.scrollIntoView({ block: "start", behavior: "instant" });
+  }
+
+  function cancelPending() {
+    pendingHash = null;
+    focusPending = false;
+    triggerLink = null;
+  }
+
+  function settle(forceScroll = false) {
+    const hash = pendingHash ?? currentHash();
+    if (!isCompareHash(hash)) {
+      setRevealed(false);
+      cancelPending();
+      return;
+    }
+    const compare = setRevealed(true);
+    if (!pendingHash || !compare || !isVisible(compare)) return;
+    const resolved = resolveTargets(pendingHash);
+    if (!resolved) return;
+    alignIfNeeded(resolved.scroll, forceScroll);
+    if (focusPending) focusTarget(resolved.focus);
+    const heroBusy = document.getElementById("ov-r1a")?.getAttribute?.("aria-busy") === "true";
+    const populated = Boolean(compare.querySelector?.('section[id^="ov-compare-"]'));
+    if (!heroBusy && !isHeroPending() && (resolved.exact || populated)) cancelPending();
+  }
+
+  function scheduleSettle(forceScroll = false) {
+    if (typeof window?.requestAnimationFrame !== "function") {
+      settle(forceScroll);
+      return;
+    }
+    window.cancelAnimationFrame?.(rafId);
+    rafId = window.requestAnimationFrame(() => {
+      rafId = 0;
+      settle(forceScroll);
+    });
+  }
+
+  function watchShellIfHidden() {
+    if (shellObserver) return;
+    const shell = document.getElementById("app-shell");
+    if (!shell?.hidden || typeof MutationObserver !== "function") return;
+    shellObserver = new MutationObserver(() => {
+      if (!shell.hidden) {
+        shellObserver?.disconnect();
+        shellObserver = null;
+        if (pendingHash) scheduleSettle(true);
+      }
+    });
+    shellObserver.observe(shell, { attributes: true, attributeFilter: ["hidden"] });
+  }
+
+  setRevealed(isCompareHash(currentHash()));
+  if (pendingHash) {
+    watchShellIfHidden();
+    scheduleSettle(true);
+  }
+
+  const signal = { signal: listeners.signal };
+  window?.addEventListener?.("wheel", cancelPending, { ...signal, passive: true });
+  window?.addEventListener?.("touchstart", cancelPending, { ...signal, passive: true });
+  const cancelOnInteract = event => {
+    const compare = compareEl();
+    if (compare?.contains?.(event.target)) cancelPending();
+  };
+  root.addEventListener?.("pointerdown", cancelOnInteract, signal);
+  root.addEventListener?.("keydown", cancelOnInteract, signal);
+
+  root.addEventListener?.("click", event => {
+    if (event.defaultPrevented || (event.button ?? 0) !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    const link = event.target?.closest?.('a[href^="#"]');
+    const href = link?.getAttribute?.("href");
+    if (!isCompareHash(href)) return;
+    // Reveal synchronously before native anchor navigation so #ov-compare has layout height.
+    setRevealed(true);
+    pendingHash = href;
+    focusPending = true;
+    triggerLink = link;
+    scheduleSettle(currentHash() === href);
+  }, signal);
+
+  window?.addEventListener?.("hashchange", () => {
+    const hash = currentHash();
+    if (!isCompareHash(hash)) {
+      setRevealed(false);
+      cancelPending();
+      return;
+    }
+    setRevealed(true);
+    pendingHash = hash;
+    focusPending = true;
+    watchShellIfHidden();
+    scheduleSettle(true);
+  }, signal);
+
+  return {
+    sync() {
+      setRevealed(isCompareHash(currentHash()));
+      if (pendingHash) scheduleSettle(false);
+    },
+    cancelPending,
+    dispose() {
+      listeners.abort();
+      shellObserver?.disconnect();
+      shellObserver = null;
+      if (rafId) window?.cancelAnimationFrame?.(rafId);
+      rafId = 0;
+      cancelPending();
+      setRevealed(false);
+    },
+  };
+}
+
 export function createVariantOrchestrator({
-  document, config, store, shell, api, heroApi = null, lastReplies = null, format, accountLabels,
+  document, config, store, shell, api, heroApi = null, lastReplies = null, format, accountLabels, onForecastUpdate,
   importModule = path => import(path),
 }) {
   const views = new Map();
@@ -729,7 +975,7 @@ export function createVariantOrchestrator({
   const ctx = {
     slotVariants: config.slotVariants, store, shell, api, format, accountLabels, figures: store.figures, codexAccounts,
     tz: store.canonicalTz(zone), requestRender: () => requestRender(),
-    heroEstimates: null, conversions: createConversions(), heroStatus: "loading",
+    heroEstimates: null, conversions: createConversions({ fence: () => store.fence(), figures: store.figures }), heroStatus: "loading",
     get liveQuota() {
       return receipt && samePendingRollout(receipt.current, liveQuota.current) && sameEpoch(receipt.scope, store.fence())
         ? receipt.value : liveQuota.current;
@@ -794,7 +1040,10 @@ export function createVariantOrchestrator({
     const other = codex.named && owner && codex.named.split("|")[0] !== owner.split("|")[0];
     if (Boolean(other) !== codex.barred) {
       codex.barred = Boolean(other);
-      if (other) ctx.conversions.anew("openai");
+      if (other) {
+        ctx.conversions.anew("openai");
+        onForecastUpdate?.(ctx.conversions);
+      }
       store.figures.only("openai", other ? figure => codex.windows.some(w =>
         Math.abs(Date.parse(w?.resetsAt) - Date.parse(figure.resetsAt)) < 1000) : null);
     }
@@ -807,9 +1056,11 @@ export function createVariantOrchestrator({
   }
 
   // Until the service notices the other login its replies are still of the one before.
-  function takeConversions(reply) {
-    ctx.conversions.take(reply);
+  function takeConversions(reply, accounts) {
+    const result = ctx.conversions.take(reply, store.fence(), accounts);
     if (codex.barred) ctx.conversions.anew("openai");
+    if (store.fence()) onForecastUpdate?.(ctx.conversions);
+    return result;
   }
 
   let shownRead = null, usageTimer;
@@ -821,13 +1072,15 @@ export function createVariantOrchestrator({
     ranges.state[slot === "quota" ? "quotaDays" : "flowKey"], filterState[slot + "Provider"]] : null;
   let heroEstAt = -Infinity, heroEstInflight = false, heroRetryTimer = null, heroGeneration = 0;
   let heroRetryDue = 0, failures = 0, retryDelay = 0, followUps = 0;
+  let offerTimer = null;
+  const offerEnds = new Set(), offerEndsAsked = new Set();
   // Each reading asks for its conversion once. A meter that changes quickly shares requests, and a failing service keeps
   // its own retry pace.
   const spacingMilliseconds = 2000;
-  const readings = () => new Set(store.figures.all().map(figure => figure.id + figure.left + figure.readAt));
+  const readings = () => new Set(store.figures.all().map(f => JSON.stringify([f.id, f.account, f.minutes, f.left, f.readAt, f.resetsAt])));
   let priced = new Set();
   function askForReadings() {
-    if (heroEstInflight || failures || ![...readings()].some(reading => !priced.has(reading))) return;
+    if (heroEstInflight || pendingHero || failures || ![...readings()].some(reading => !priced.has(reading))) return;
     askAgain(Math.max(0, heroEstAt + spacingMilliseconds - Date.now()));
   }
   // The figures are the only thing that says when a percentage, its age or its round has changed.
@@ -852,17 +1105,61 @@ export function createVariantOrchestrator({
       refreshHeroEstimates();
     }, delay);
   }
-  // Closed accounts and missing providers are valid responses. Only a
-  // transport failure or a malformed packet needs a retry on this clock.
+  let pendingHero = null;
+  function retryHero() {
+    ctx.heroStatus = "failed";
+    retryDelay = [2500, 8000, 15000][Math.min(failures++, 2)];
+    if (views.size) askAgain(retryDelay);
+  }
+  function publishHero(data, accounts) {
+    const { failed, save } = takeConversions(data, accounts);
+    ctx.heroEstimates = data;
+    heroEstAt = Date.now();
+    // The prefetched response may win the race with bootstrap. Keep it until
+    // the store, independently of the estimate, names the actual boot and scope.
+    if (data.forecastProviders?.length && !store.fence()) {
+      pendingHero = data;
+      return;
+    }
+    lastReplies?.put("hero-estimates", save);
+    if (failed) retryHero();
+    else {
+      ctx.heroStatus = "ready";
+      failures = 0;
+      if (data.refreshing !== true) followUps = 0;
+      else if (followUps < 6) askAgain([500, 1000, 1500, 2000, 4000, 8000][followUps++]);
+      awaitOfferEnd(data);
+    }
+  }
+  // When an offer ends, the same percentage is worth something else, and no reading tells it. An answer from before the end
+  // may also arrive after it. So each end is asked for once, on a clock of its own that no other request puts off.
+  function awaitOfferEnd(data) {
+    for (const { offer } of data.anthropic.accounts)
+      if (Date.parse(data.asOf) < Date.parse(offer?.until)) offerEnds.add(Date.parse(offer.until));
+    askAtOfferEnd();
+  }
+  function askAtOfferEnd() {
+    clearTimeout(offerTimer);
+    const next = Math.min(...[...offerEnds].filter(end => !offerEndsAsked.has(end)));
+    if (!Number.isFinite(next) || !views.size || document.hidden) return;
+    const left = next + 1000 - Date.now();
+    if (left > 0) offerTimer = window.setTimeout(askAtOfferEnd, Math.min(left, 2 ** 31 - 1));
+    else if (!heroEstInflight) {
+      heroEstAt = -Infinity;
+      refreshHeroEstimates();
+    }
+  }
   function refreshHeroEstimates() {
-    if (typeof heroApi !== "function" || heroEstInflight || document.hidden) return;
+    if (typeof heroApi !== "function" || heroEstInflight || pendingHero || document.hidden) return;
     const now = Date.now();
     if (now - heroEstAt < (failures ? retryDelay : 8000)) return;
     clearTimeout(heroRetryTimer);
     heroRetryTimer = null;
     heroEstInflight = true;
+    for (const end of offerEnds) if (end + 1000 <= now) offerEndsAsked.add(end);
     priced = readings();
     const started = store.fence();
+    const accounts = new Map(store.figures.all().map(f => [f.id, f.account]));
     const generation = heroGeneration;
     const obsolete = () => generation !== heroGeneration || (started && !sameEpoch(started, store.fence()));
     Promise.resolve(heroApi("/api/v1/overview/hero-estimates", { cache: "no-store" }))
@@ -871,31 +1168,29 @@ export function createVariantOrchestrator({
         if (!validQuotes(data)) throw new Error("Incomplete estimate response");
         // The render below decides whether this answer prices what is on screen.
         heroEstInflight = false;
-        // A successful response is authoritative, including deliberate
-        // withdrawals. An empty provider must not revive a previous account.
-        ctx.heroEstimates = data;
-        takeConversions(data);
-        ctx.heroStatus = "ready";
-        failures = 0;
-        heroEstAt = Date.now();
-        lastReplies?.put("hero-estimates", data);
-        if (data.refreshing !== true) followUps = 0;
-        else if (followUps < 6) askAgain([500, 1000, 1500, 2000, 4000, 8000][followUps++]);
+        if (!started && store.fence() && data.forecastProviders?.length) priced = readings();
+        publishHero(data, accounts);
         requestRender("hero");
+        requestRender("tables");
       })
-      .catch(() => {
+      .catch(error => {
         if (obsolete()) return;
         heroEstAt = Date.now();
-        ctx.heroStatus = "failed";
-        retryDelay = [2500, 8000, 15000][Math.min(failures++, 2)];
+        if (error?.status === 409) {
+          ctx.conversions.anew();
+          lastReplies?.put("hero-estimates", null);
+        }
+        ctx.conversions.failed();
+        onForecastUpdate?.(ctx.conversions);
+        retryHero();
         requestRender("hero");
+        requestRender("tables");
       })
       .finally(() => {
         heroEstInflight = false;
         if (!views.size) return;
         if (obsolete()) { refreshHeroEstimates(); return; }
-        if (failures && views.has("overview")) askAgain(retryDelay);
-        else askForReadings();
+        askForReadings();
       });
   }
 
@@ -979,10 +1274,17 @@ export function createVariantOrchestrator({
       if (next?.bootId === fence.bootId) ctx.conversions.anew();
       ctx.heroEstimates = null;
       ctx.heroStatus = "loading";
-      failures = 0;
+      onForecastUpdate?.(ctx.conversions);
+      failures = followUps = 0;
       heroEstAt = -Infinity;
     }
     fence = next;
+    if (pendingHero && next) {
+      const data = pendingHero;
+      pendingHero = null;
+      priced = readings();
+      publishHero(data);
+    }
     // The conversions of the last look belong to the packet that the store kept of it. They stand until this
     // look has its own.
     if (!recalled && next) {
@@ -1014,7 +1316,7 @@ export function createVariantOrchestrator({
           if (hour && isRead("flow", hour.display, hour.header)) {
             if (unread(header) || !parts.panel.flow.some(measured))
               Object.assign(parts.panel, { flow: hour.display, flowHeader: hour.header });
-            else parts.panel.flow = standInLines(hour.display, parts.panel.flow, () => true);
+            else parts.panel.flow = orderFlow(standInLines(hour.display, parts.panel.flow, () => true));
           }
         }
         const pending = provider => awaitingHistory(historyHeader, provider) || provider === "anthropic"
@@ -1081,6 +1383,12 @@ export function createVariantOrchestrator({
       const details = legacy && retainOverviewDetails(root, legacy.createOverviewView, {
         store: { ...store, fence: () => ctx.panel.header ?? store.fence() }, shell, format, accountLabels, conversions: ctx.conversions,
       });
+      const compareReveal = id === "overview"
+        ? createCompareReveal({
+          document, root, baseVariant: config.baseVariant,
+          isHeroPending: () => typeof heroApi === "function" && ctx.heroStatus === "loading",
+        })
+        : null;
       let mounted = [], login = null;
       const mount = ({ slot, render, context }) => render(
         id === "overview" ? document.getElementById(slots[slot][0]) : root, context);
@@ -1117,14 +1425,22 @@ export function createVariantOrchestrator({
             drawnFrom.set(slot, inputs);
             document.getElementById(slots[slot][0])?.removeAttribute("aria-busy");
           }
+          compareReveal?.sync();
         },
         refreshEstimates() { if (onScreen(id)) for (const renderer of mounted) renderer?.refreshEstimates?.(); },
-        activate() { for (const renderer of mounted) renderer?.activate?.(); },
-        deactivate() { for (const renderer of mounted) renderer?.deactivate?.(); },
+        activate() {
+          for (const renderer of mounted) renderer?.activate?.();
+          compareReveal?.sync();
+        },
+        deactivate() {
+          compareReveal?.cancelPending();
+          for (const renderer of mounted) renderer?.deactivate?.();
+        },
         dispose() {
           views.delete(id);
           if (id === "overview") {
             clearTimeout(heroRetryTimer);
+            clearTimeout(offerTimer);
             clearTimeout(usageTimer);
             heroRetryTimer = null;
             ranges.cancel();
@@ -1132,6 +1448,7 @@ export function createVariantOrchestrator({
             metaUnsub?.();
             metaUnsub = null;
           }
+          compareReveal?.dispose();
           details?.dispose();
           for (const renderer of mounted) renderer?.dispose?.();
         },
@@ -1140,5 +1457,5 @@ export function createVariantOrchestrator({
       return view;
     };
   }
-  return { loadView };
+  return { loadView, get conversions() { return ctx.conversions; } };
 }

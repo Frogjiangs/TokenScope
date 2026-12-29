@@ -85,7 +85,7 @@ for (const days of [1, 7]) {
     chart.setExternalHover(start + 60000);
     assert.ok(entries.every(entry => entry.children[1].textContent === "缺采"));
     const detail = legend.children[0].children[1];
-    assert.match(detail.textContent, /缺采.*99\.55→65\.67%/);
+    assert.match(detail.textContent, /没有读数，前后从 99\.55% 降到 65\.67%/);
     assert.notEqual(detail.style.visibility, "hidden");
     chart.setExternalHover(resetAt);
     assert.ok(entries.every(entry => entry.children[2].textContent.includes("重置")));
@@ -128,4 +128,20 @@ test("token flow slots never opt into quota sizing", t => {
   t.after(() => chart.destroy());
   chart.setExternalHover(start);
   assert.equal(dock.children[0].children[1].children[0].dataset.quotaLabel, undefined);
+});
+
+test("unasked, the chart names the last gap of a minute or with another figure behind it, and any gap when it is pointed at", t => {
+  const legend = new Element(), minute = 60000, reading = (after, remainingPercent, more) => ({ at: start + after, remainingPercent, resetAt, ...more });
+  const chart = renderMultiQuotaChart(new Element(), { readoutEl: new Element(), legendEl: legend, explainQuotaGaps: true, startMs: start, endMs: resetAt,
+    series: [{ provider: "google", label: "Gemini · 7 天额度", points: [reading(0, 80), reading(minute, 80, { breakBefore: true }), reading(minute + 1000, 80, { breakBefore: true })] }] });
+  t.after(() => chart.destroy());
+  const detail = legend.children[0].children[1];
+  assert.equal(detail.textContent, "Gemini · 7 天额度：14:33–14:34 没有读数，前后都是 80%");
+  chart.setExternalHover(start + minute + 500);
+  assert.match(detail.textContent, /14:34:00–.*14:34:01 没有读数，前后都是 80%$/);
+  chart.update({ series: [{ provider: "google", label: "Gemini", points: [reading(0, 80), reading(1000, 80, { breakBefore: true })] }] });
+  chart.setExternalHover(null);
+  assert.equal(detail.hidden, true, "one second without a change is not worth a line");
+  chart.update({ series: [{ provider: "google", label: "Gemini", points: [reading(0, 80), reading(1000, 79.5, { breakBefore: true })] }] });
+  assert.match(detail.textContent, /前后从 80% 降到 79\.5%$/);
 });

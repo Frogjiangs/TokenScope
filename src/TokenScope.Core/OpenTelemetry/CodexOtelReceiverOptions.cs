@@ -3,12 +3,26 @@ namespace TokenScope.Core.OpenTelemetry;
 public sealed record CodexOtelReceiverOptions
 {
     public const int DefaultMaximumRequestBodyBytes = 1024 * 1024;
+    public const int MaximumCompressedBodyBytes = 2 * 1024 * 1024;
+    public const int MaximumDecompressedBodyBytes = 8 * 1024 * 1024;
     public const int DefaultMaximumRecordsPerRequest = 2048;
     public const int DefaultMaximumAttributesPerRecord = 128;
 
-    public int MaximumRequestBodyBytes { get; init; } = DefaultMaximumRequestBodyBytes;
+    private int? _requestLimit;
+    public int MaximumRequestBodyBytes
+    {
+        get => _requestLimit ?? DefaultMaximumRequestBodyBytes;
+        init => _requestLimit = value;
+    }
+
     public int MaximumRecordsPerRequest { get; init; } = DefaultMaximumRecordsPerRequest;
     public int MaximumAttributesPerRecord { get; init; } = DefaultMaximumAttributesPerRecord;
+
+    // Retain the legacy identity limit and respect lower limits on custom receivers.
+    internal int WireLimit(string? encoding) =>
+        string.Equals(encoding?.Trim(), "gzip", StringComparison.OrdinalIgnoreCase)
+            ? Math.Min(_requestLimit ?? MaximumCompressedBodyBytes, MaximumCompressedBodyBytes)
+            : MaximumRequestBodyBytes;
 
     internal void Validate()
     {

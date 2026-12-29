@@ -7,50 +7,52 @@ public sealed partial class TelemetryRepository
 {
     private static void RegisterProjectIdentityFunctions(SqliteConnection connection)
     {
+        // Every query opens its connection and registers these anew.
+        var folders = new ProjectIdentityResolver.FolderLookups();
         connection.CreateFunction<string?, string?, string, string>(
             "tokenscope_project_id",
-            static (projectPath, projectName, sessionId) =>
-                ResolveProject(projectPath, projectName, sessionId).ProjectId,
+            (projectPath, projectName, sessionId) =>
+                ProjectIdentityResolver.Resolve(projectPath, sessionId, projectName, folders).ProjectId,
             isDeterministic: true);
         connection.CreateFunction<string?, string?, string, string>(
             "tokenscope_project_display_name",
-            static (projectPath, projectName, sessionId) =>
-                ResolveProject(projectPath, projectName, sessionId).DisplayName,
+            (projectPath, projectName, sessionId) =>
+                ProjectIdentityResolver.Resolve(projectPath, sessionId, projectName, folders).DisplayName,
             isDeterministic: true);
         connection.CreateFunction<string?, string?, string, string?>(
             "tokenscope_project_observed_path",
-            static (projectPath, projectName, sessionId) =>
-                ResolveProject(projectPath, projectName, sessionId).ObservedPath,
+            (projectPath, projectName, sessionId) =>
+                ProjectIdentityResolver.Resolve(projectPath, sessionId, projectName, folders).ObservedPath,
             isDeterministic: true);
         connection.CreateFunction<string?, string?, string, string>(
             "tokenscope_project_source",
-            static (projectPath, projectName, sessionId) =>
-                ResolveProject(projectPath, projectName, sessionId).Source,
+            (projectPath, projectName, sessionId) =>
+                ProjectIdentityResolver.Resolve(projectPath, sessionId, projectName, folders).Source,
             isDeterministic: true);
         connection.CreateFunction<string?, string?, string, string>(
             "tokenscope_project_confidence",
-            static (projectPath, projectName, sessionId) =>
-                ResolveProject(projectPath, projectName, sessionId).Confidence,
+            (projectPath, projectName, sessionId) =>
+                ProjectIdentityResolver.Resolve(projectPath, sessionId, projectName, folders).Confidence,
             isDeterministic: true);
         connection.CreateFunction<string?, string?, string, string?>(
             "tokenscope_repository_id",
-            static (projectPath, projectName, sessionId) =>
-                ResolveProject(projectPath, projectName, sessionId).RepositoryId,
+            (projectPath, projectName, sessionId) =>
+                ProjectIdentityResolver.Resolve(projectPath, sessionId, projectName, folders).RepositoryId,
             isDeterministic: true);
         connection.CreateFunction<string?, string?, string, string?>(
             "tokenscope_repository_display_name",
-            static (projectPath, projectName, sessionId) =>
-                ResolveProject(projectPath, projectName, sessionId).RepositoryDisplayName,
+            (projectPath, projectName, sessionId) =>
+                ProjectIdentityResolver.Resolve(projectPath, sessionId, projectName, folders).RepositoryDisplayName,
             isDeterministic: true);
         connection.CreateFunction<string?, string?, string, string?>(
             "tokenscope_worktree_id",
-            static (projectPath, projectName, sessionId) =>
-                ResolveProject(projectPath, projectName, sessionId).WorktreeId,
+            (projectPath, projectName, sessionId) =>
+                ProjectIdentityResolver.Resolve(projectPath, sessionId, projectName, folders).WorktreeId,
             isDeterministic: true);
         connection.CreateFunction<string?, string?, string, string?>(
             "tokenscope_worktree_display_name",
-            static (projectPath, projectName, sessionId) =>
-                ResolveProject(projectPath, projectName, sessionId).WorktreeDisplayName,
+            (projectPath, projectName, sessionId) =>
+                ProjectIdentityResolver.Resolve(projectPath, sessionId, projectName, folders).WorktreeDisplayName,
             isDeterministic: true);
     }
 

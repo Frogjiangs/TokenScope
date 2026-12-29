@@ -363,3 +363,78 @@ test("a malformed run with an invalid start timestamp cannot claim resets or blo
   assert.deepEqual(revised.resetEvents, []);
   assert.deepEqual(revised.unverifiedResets, [{ ...series, observedAt: at(0) }]);
 });
+
+test("keeps unclaimed official readings visible and separated when the same window also has verified runs for the active login", () => {
+  const series = { windowName: "primary", seriesKey: "shared-stream" };
+  const pt = (m, usedPercent, extra = {}) => ({
+    ...series, source: "codex_app_server_v2", observedAt: stamp(m),
+    usedPercent, remainingPercent: 100 - usedPercent, ...extra,
+  });
+  const run = (accountKey, from, through, resets = []) => ({
+    ...series, accountKeySource: "codex_account_id", accountKey,
+    from: stamp(from), through: stamp(through), resetTimes: resets.map(stamp),
+  });
+  const reset = (m, before, after) => ({
+    ...series, observedAt: stamp(m), beforeUsedPercent: before, afterUsedPercent: after,
+  });
+  // U (unclaimed, m=10..40 with 85->10 drop at 30) -> B (50..60 with 80->5 reset at 60) -> A (70..90 with 70->0 reset at 80 and spanning continuousSince).
+  const snapshot = {
+    generatedAt: stamp(100), windowStart: stamp(0), windowEnd: stamp(100),
+    points: [
+      pt(10, 80), pt(20, 85), pt(30, 10), pt(40, 12),
+      pt(50, 80), pt(60, 5),
+      pt(70, 70), pt(80, 0), pt(90, 3, { continuousSince: stamp(10) }),
+    ],
+    accountRuns: [run("B", 50, 60, [60]), run("A", 70, 90, [80])],
+    resetEvents: [reset(30, 85, 10), reset(60, 80, 5), reset(80, 70, 0)],
+  };
+
+  const filtered = coverage.quotaHistoryForAccount(snapshot, "A");
+  // B (50, 60) excluded; U (10..40) and A (70..90) both kept and separated at 70.
+  assert.deepEqual(filtered.points.map(p => [p.observedAt, p.usedPercent]), [
+    [stamp(10), 80], [stamp(20), 85], [stamp(30), 10], [stamp(40), 12],
+    [stamp(70), 70], [stamp(80), 0], [stamp(90), 3],
+  ]);
+  assert.equal(filtered.points[4].breakBefore, true, "A run must break from unclaimed segment");
+  assert.equal(filtered.points[6].continuousSince, stamp(70), "A continuousSince must clip at A.from");
+  assert.deepEqual(filtered.resetEvents, [reset(80, 70, 0)], "only A's verified reset counts");
+
+  // Also ensure an unclaimed point after an excluded B run clips continuousSince so it cannot bridge across B.
+  const uAfterB = {
+    generatedAt: stamp(100), windowStart: stamp(0), windowEnd: stamp(100),
+    points: [pt(10, 20), pt(20, 50), pt(30, 60, { continuousSince: stamp(10) })],
+    accountRuns: [run("A", 10, 10), run("B", 20, 20)],
+    resetEvents: [],
+  };
+  const afterB = coverage.quotaHistoryForAccount(uAfterB, "A");
+  assert.deepEqual(afterB.points.map(p => p.observedAt), [stamp(10), stamp(30)]);
+  assert.equal(afterB.points[1].breakBefore, true);
+  assert.equal(afterB.points[1].continuousSince, stamp(30));
+
+  // Later snapshot assigns the latter half of U (30..40) to B; reviser withdraws 30..40 while keeping 10..20 and A.
+  const later = {
+    generatedAt: stamp(105), windowStart: stamp(0), windowEnd: stamp(105),
+    points: snapshot.points,
+    accountRuns: [run("B", 30, 60, [60]), run("A", 70, 90, [80])],
+    resetEvents: snapshot.resetEvents,
+  };
+  const revised = coverage.quotaHistoryReviser(later, "A")(filtered);
+  assert.deepEqual(revised.points.map(p => [p.observedAt, p.usedPercent]), [
+    [stamp(10), 80], [stamp(20), 85], [stamp(70), 70], [stamp(80), 0], [stamp(90), 3],
+  ]);
+  assert.deepEqual(revised.resetEvents, [reset(80, 70, 0)]);
+
+  // When sampling removes every A point, its restored reset must not
+  // connect to the first unclaimed reading that follows it.
+  const thinned = coverage.quotaHistoryForAccount({
+    ...snapshot, points: [pt(95, 5)],
+  }, "A");
+  assert.deepEqual(thinned.points.map(p => [p.observedAt, p.breakBefore]), [[stamp(80), true], [stamp(95), true]]);
+
+  // A shorter second B run must not expose the tail of the first one as unclaimed.
+  const nested = coverage.quotaHistoryForAccount({
+    ...snapshot, points: [pt(20, 12), pt(40, 15), pt(70, 18)],
+    accountRuns: [run("B", 10, 50), run("B", 15, 30), run("A", 70, 90)],
+  }, "A");
+  assert.deepEqual(nested.points.map(p => p.observedAt), [stamp(70)]);
+});

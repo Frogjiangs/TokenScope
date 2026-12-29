@@ -64,14 +64,16 @@ public sealed partial class CodexResponseLedgerService
     // Tiering state is only touched by sweeps, which are serialized by _sweepGate.
     private readonly SourceFileTiering _tiering = new(
         TimeSpan.FromMilliseconds(FullSweepIntervalMilliseconds), HotWriteWindow);
-    // Owned by the serialized sweeps. Full passes rebase it from SQLite.
+    // Owned by the serialized sweeps (single writer). Loaded once and refreshed on read failure.
     private Dictionary<string, CodexResponseLedgerCheckpoint> _checkpointSnapshot = new(StringComparer.OrdinalIgnoreCase);
+    private bool _checkpointsLoaded;
     private bool _previousMoreWorkPending;
     private string _state = "not_started";
     private DateTimeOffset? _lastSweepCompletedAt;
     private int _filesSeen;
     private int _filesFullyScanned;
     private int _filesPending;
+    private int _filesBlank;
     private int _compressedFilesSeen;
     private int _compressedFilesUnread;
     private string? _lastError;
@@ -207,6 +209,11 @@ public sealed partial class CodexResponseLedgerService
         {
             return await SweepCoreAsync(MonotonicMilliseconds(), cancellationToken);
         }
+        catch
+        {
+            _checkpointsLoaded = false;
+            throw;
+        }
         finally
         {
             _sweepGate.Release();
@@ -236,6 +243,7 @@ public sealed partial class CodexResponseLedgerService
             }
             catch (Exception)
             {
+                _checkpointsLoaded = false;
                 _tiering.Fail();
                 throw;
             }
@@ -289,7 +297,7 @@ public sealed partial class CodexResponseLedgerService
         lock (_statusGate)
         {
             var plainSeen = _filesSeen - _compressedFilesSeen;
-            var plainPending = _filesPending - _compressedFilesUnread;
+            var plainPending = _filesPending - _compressedFilesUnread - _filesBlank;
             var sources = new List<SourceCoverageEntry>
             {
                 new(
@@ -297,7 +305,8 @@ public sealed partial class CodexResponseLedgerService
                     _lastSweepCompletedAt is null ? "partial" : plainPending > 0 ? "partial" : "ok",
                     _lastSweepCompletedAt is null
                         ? "逐响应主账尚未完成首轮扫描。"
-                        : $"已读到末尾 {plainSeen - plainPending}/{plainSeen} 个 .jsonl；{plainPending} 个尚有未读字节（多为正在写入的会话）。"),
+                        : $"已读到末尾 {plainSeen - _filesBlank - plainPending}/{plainSeen} 个 .jsonl；{plainPending} 个尚有未读字节（多为正在写入的会话）。"
+                          + (_filesBlank > 0 ? $"另有 {_filesBlank} 个末尾是一段空字节（多为断电时没写成），那一段没有内容可读。" : "")),
                 new(
                     "codex_zst",
                     _lastSweepCompletedAt is null
@@ -364,8 +373,18 @@ public sealed partial class CodexResponseLedgerService
         }
 
         Dictionary<string, CodexResponseLedgerCheckpoint> checkpoints;
-        using (Metrics?.Measure("response_ledger.checkpoints"))
-            checkpoints = await _repository.GetCodexResponseLedgerCheckpointsAsync(cancellationToken);
+        if (_checkpointsLoaded)
+        {
+            checkpoints = _checkpointSnapshot;
+        }
+        else
+        {
+            await _repository.RereadOversizedResponseSourcesOnceAsync(cancellationToken);
+            using (Metrics?.Measure("response_ledger.checkpoints"))
+                checkpoints = await _repository.GetCodexResponseLedgerCheckpointsAsync(cancellationToken);
+            _checkpointSnapshot = checkpoints;
+            _checkpointsLoaded = true;
+        }
         var pending = new List<FileInfo>();
         HashSet<FileInfo>? retired = null;
         int reusedArchives = 0;
@@ -393,7 +412,7 @@ public sealed partial class CodexResponseLedgerService
                     continue;
                 }
 
-                if (_fixtureScanner is null) file.Refresh();
+                if (_fixtureScanner is null) file.RefreshLive();
                 if (!file.Exists && ConfirmedRemoved(path))
                 {
                     (retired ??= []).Add(file);
@@ -480,6 +499,8 @@ public sealed partial class CodexResponseLedgerService
         {
             using var refresh = Metrics?.Measure("response_ledger.checkpoints");
             checkpoints = await _repository.GetCodexResponseLedgerCheckpointsAsync(cancellationToken);
+            _checkpointSnapshot = checkpoints;
+            _checkpointsLoaded = true;
         }
         bool IsComplete(FileInfo file) =>
             !_failedSources.ContainsKey(file.FullName) && checkpoints.TryGetValue(file.FullName, out var checkpoint)
@@ -490,12 +511,14 @@ public sealed partial class CodexResponseLedgerService
         var compressedUnread = rollouts.Count(file =>
             RolloutLineReader.IsCompressedRollout(file.FullName)
             && !IsComplete(file));
+        var blank = rollouts.Count(file => _blankTails.Contains(file.FullName) && !IsComplete(file));
         var completedAt = DateTimeOffset.UtcNow;
         lock (_statusGate)
         {
             _filesSeen = rollouts.Count;
             _filesFullyScanned = fully;
             _filesPending = rollouts.Count - fully;
+            _filesBlank = blank;
             _compressedFilesSeen = compressedSeen;
             _compressedFilesUnread = compressedUnread;
             _lastSweepCompletedAt = completedAt;
@@ -628,7 +651,7 @@ public sealed partial class CodexResponseLedgerService
             _checkpointSnapshot = await _repository.GetCodexResponseLedgerCheckpointsAsync(cancellationToken);
             refreshed = true;
         }
-        int fully = 0, compressedUnread = 0;
+        int fully = 0, compressedUnread = 0, blank = 0;
         if (refreshed)
         {
             bool IsComplete(SourceFileSeen file) => !_failedSources.ContainsKey(file.Path) &&
@@ -636,6 +659,7 @@ public sealed partial class CodexResponseLedgerService
             fully = listed.Values.Count(IsComplete);
             compressedUnread = listed.Values.Count(file =>
                 RolloutLineReader.IsCompressedRollout(file.Path) && !IsComplete(file));
+            blank = listed.Values.Count(file => _blankTails.Contains(file.Path) && !IsComplete(file));
         }
         lock (_statusGate)
         {
@@ -643,6 +667,7 @@ public sealed partial class CodexResponseLedgerService
             {
                 _filesFullyScanned = fully;
                 _filesPending = listedCount - fully;
+                _filesBlank = blank;
                 _compressedFilesUnread = compressedUnread;
             }
             _lastSweepCompletedAt = DateTimeOffset.UtcNow;
@@ -730,6 +755,7 @@ public sealed partial class CodexResponseLedgerService
     {
         // Every read decides afresh whether the file is quiet.
         _quietTails.Remove(file.FullName);
+        _blankTails.Remove(file.FullName);
         file.Refresh();
         var physicalLength = file.Length;
         var lastWrite = file.LastWriteTimeUtc;
@@ -788,6 +814,7 @@ public sealed partial class CodexResponseLedgerService
             completed = reader.EndOfStream && reader.IncompleteTailBytes == 0;
             // Read to the end but holding no newline yet: counted, never committed.
             tailBytes = reader.IncompleteTailBytes;
+            if (!compressed && reader.EndOfStream && reader.IncompleteTailIsBlank) _blankTails.Add(file.FullName);
             // The read reached the end of one generation that stayed put while it was read, and
             // what follows the cursor holds no newline: reading it again finds the same tail.
             // Without a reliable generation the file is read again every pass, as before

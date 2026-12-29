@@ -20,13 +20,15 @@ const week = gemini(77.2, 604800), session = gemini(0, 18000);
 // Even cached markup on the first paint may not revive an expired quota.
 const win = { windowKind: "weekly", windowLabel: "周窗", observedAt: iso(-60000), resetsAt: iso(60000), remainingPercent: 0, leftTokens: 0, roundTokens: 773411 };
 const google = change => paint(null, { ...response, google: { windows: [{ ...win, ...change }] } }).split('id="v4-col-google"')[1].split('id="v4-col-deepseek"')[0];
-assert.match(google({}), /官方剩余 0%/);
+assert.match(google({}), /已用完/);
 assert.match(google({ remainingPercent: 99.79 }), /官方剩余 99.8%/);
 assert.match(google({ observedAt: iso(-18 * 60000) }), /上次 0% · /);
 assert.match(google({ resetsAt: iso(-1) }), /已重置，等新读数.*上次 0% · /s);
-assert.match(google({ observedAt: iso(60000) }), /暂无读数/, "a clock that runs ahead");
-for (const change of [{ observedAt: iso(-18 * 60000) }, { resetsAt: iso(-1) }, { observedAt: iso(60000) }]) assert.doesNotMatch(google(change), /官方剩余/);
-assert.doesNotMatch(google({ resetsAt: iso(-1) }) + google({ observedAt: iso(60000) }), /773411/);
+assert.match(google({ observedAt: iso(60000) }), /已用完/, "within the client clock tolerance");
+const future = { observedAt: iso(120000) };
+assert.match(google(future), /暂无读数/, "beyond the client clock tolerance");
+for (const change of [{ observedAt: iso(-18 * 60000) }, { resetsAt: iso(-1) }, future]) assert.doesNotMatch(google(change), /官方剩余/);
+assert.doesNotMatch(google({ resetsAt: iso(-1) }) + google(future), /773411/);
 console.log("PASS live 0%, fresh percentage, reset, expiry, future clock");
 
 // The first overview packet may arrive well before the conversions. Each model still has a useful, properly labelled
@@ -35,12 +37,12 @@ const codex = row("openai", 84, null, { observedAt: iso(-1000) });
 const quick = [row("google", 13, { groupName: "Claude and GPT models", windowSeconds: 604800 }), week, session, codex,
   row("anthropic", 9, { slot: "personal", scope: "weekly_all" }), row("anthropic", 41, { slot: "school", scope: "five_hour" })];
 const early = paint(quick);
-for (const text of [/官方剩余 77.2%/, /5 小时 0%/, /个人 9%/, /学校 41%/, /官方剩余 84%/]) assert.match(early, text);
+for (const text of [/官方剩余 77.2%/, /· 5 小时<\/span><span class="ts-provider-pill">0%/, /个人 9%/, /机构 41%/, /官方剩余 84%/]) assert.match(early, text);
 const card = (page, id) => page.split('data-model-id="' + id + '"')[1].split("</article>")[0];
 assert.match(card(early, "gpt-6.3-astra"), /额度剩余[\s\S]*?balance-primary[^>]*>84%/);
 assert.match(card(early, "claude-opus-5-6"), /个人[\s\S]*?balance-primary[^>]*>9%/);
-assert.match(card(early, "claude-opus-5-6"), /v4-peer-acct[\s\S]*?学校[\s\S]*?41%[\s\S]*?读数/);
-assert.match(card(early, "claude-fable-5-2"), /周窗[\s\S]*?balance-primary[^>]*>9%/);
+assert.match(card(early, "claude-opus-5-6"), /v4-peer-acct[\s\S]*?机构[\s\S]*?41%[\s\S]*?读数/);
+assert.match(card(early, "claude-fable-5-2"), /7 天额度[\s\S]*?balance-primary[^>]*>9%/);
 assert.match(early, /5 小时[\s\S]*?balance-primary[^>]*>0%/);
 assert.doesNotMatch(early, /同步中|约 0 Token|13%/);
 assert.doesNotMatch(paint([], response), /同步中|换算中|正在读取|约 0/);
@@ -57,7 +59,7 @@ const rated = openai => ({ ...response, openai });
 assert.match(paint([codex], rated(quote)), /482175/);
 const between = paint([codex], rated({ ...quote, remainingPercent: 85 }));
 assert.match(between, /官方剩余 84%/);
-assert.match(between, new RegExp(`7 天主窗 85% · ${quote.observedAt.slice(11, 16)}.*约 482175`, "s"));
+assert.match(between, new RegExp(`约 482175.*上次估算\\s+${quote.observedAt.slice(11, 16)} 按 85%`, "s"));
 for (const diff of [{ remainingPercent: 60 }, { resetsAt: iso(-1) }, { resetsAt: iso(1000) }, { observedAt: iso(30000) }]) {
   const current = paint([codex], rated({ ...quote, ...diff }));
   assert.match(current, /官方剩余 84%/);

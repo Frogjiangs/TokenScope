@@ -34,12 +34,12 @@ internal static class QuotaFigures
             {
                 // Of two that disagree none is known to be right.
                 var conflict = w.HasConflict || owners > 1;
-                var owner = OwnerOf(w);
-                found.Add(Of("openai", "openai", "current", minutes, null, w.Source, conflict ? null : 100 - w.UsedPercent, w.ObservedAt,
+                var (owner, left) = (OwnerOf(w), Math.Max(0, 100 - w.UsedPercent));
+                found.Add(Of("openai", "openai", "current", minutes, null, w.Source, conflict ? null : left, w.ObservedAt,
                     w.ResetsAt, conflict ? "conflict" : w.IsLastGood && !w.IsStale ? "lost"
                         : w.Waiting is not null ? "waiting" : owner is null ? "unconfirmed" : null)
                     with { Owner = owner, SeenAt = w.ObservedAt, WindowName = w.WindowName, Named = conflict || owner is null ? null
-                        : (w.AccountKey is null ? w.VerifiedPeer!.Value.At : w.ObservedAt, 100 - w.UsedPercent, w.ResetsAt) });
+                        : (w.AccountKey is null ? w.VerifiedPeer!.Value.At : w.ObservedAt, left, w.ResetsAt) });
             }
 
         // A history line and its balance must be of the very same pool of the same account.
@@ -55,7 +55,7 @@ internal static class QuotaFigures
             var (at, reset) = (b.ObservedAt, b.ResetAt);
             // Google says it among the reasons, and calls the balance unavailable.
             var hold = b.State == "conflict" || b.Provider == "google" && b.Reasons.Contains("conflict") ? "conflict"
-                : b.State == "inactive" ? "inactive" : left is null ? "lost" : b.Provider != "anthropic" || Confirmed.Contains(b.State) ? null
+                : b.State == "inactive" && !(b.UsedPercent > 0) ? "inactive" : left is null ? "lost" : b.Provider != "anthropic" || Confirmed.Contains(b.State) ? null
                 // Stale by its age, which the figure sees by itself, or because a newer reading waits that names another reset.
                 : b.State != "stale" ? "unconfirmed" : b.ObservedAt + QuotaForecastV2Service.ReadingLifetime > now ? "waiting" : null;
             if (hold is "conflict" or "lost")
@@ -65,7 +65,8 @@ internal static class QuotaFigures
             }
             var seen = hold == "lost" ? null : b.ObservedAt ?? line?.Points.LastOrDefault()?.At;
             found.Add(Of(b.Provider, id, slot, minutes, part, b.Provider == "google" ? "antigravity" : "claude_native", left, at, reset, hold)
-                with { Owner = b.Owner ?? b.ScopeKey, ScopeKey = b.ScopeKey, SeenAt = seen, Verdicts = b.Verdicts, Account = b.Account });
+                with { Owner = b.Owner ?? b.ScopeKey, ScopeKey = b.ScopeKey, SeenAt = seen, Verdicts = b.Verdicts, Account = b.Account,
+                    Reason = hold == "unconfirmed" && b.State != "unverified" ? b.State : null });
         }
 
         return Ordered(found.GroupBy(f => f.Id).Select(One).Select(f => f.At(now)));
@@ -75,9 +76,9 @@ internal static class QuotaFigures
         [.. figures.OrderBy(f => f.Provider switch { "openai" => 0, "anthropic" => 1, _ => 2 })
             .ThenBy(f => f.Slot, StringComparer.Ordinal).ThenBy(f => f.Minutes).ThenBy(f => f.Id, StringComparer.Ordinal)];
 
-    // What a Claude pool is called when nothing or only its reset is against it. Anything else means that the account, the
-    // plan or the round it belongs to has not been confirmed.
-    private static readonly string[] Confirmed = ["active", "observed", "reset_pending", "expired", "no_reset"];
+    // What a Claude pool is called when nothing or only its reset is against it, or when it has been used and does not limit
+    // at the moment. Anything else means that the account, the plan or the round it belongs to has not been confirmed.
+    private static readonly string[] Confirmed = ["active", "observed", "inactive", "reset_pending", "expired", "no_reset"];
 
     private static QuotaFigure Of(string provider, string id, string slot, int minutes, string? part, string source, double? left,
         DateTimeOffset? at, DateTimeOffset? reset, string? hold) =>

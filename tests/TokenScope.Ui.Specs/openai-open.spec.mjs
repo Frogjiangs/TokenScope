@@ -133,8 +133,10 @@ async function turn(shift) {
     window.Date = class extends Real { constructor(...at) { super(...(at.length ? at : [Real.now() + shift])); } static now() { return Real.now() + shift; } }; }` }));
   await run(shift => window.turnClock?.(shift), shift);
 }
+// By the clock, not by a number of rounds: 50 ms last 62 on Windows and 50 on Linux, and the slow service below needs 24 s.
 const until = async (check, name) => {
-  for (let i = 0; i < 400; i++) { if (await check()) return; await delay(50); }
+  const end = performance.now() + 35_000;
+  do { if (await check()) return; await delay(50); } while (performance.now() < end);
   assert.fail("Not reached: " + name);
 };
 async function visit() {
@@ -620,3 +622,155 @@ async function checkMixedQuotaResets(t, { width, height, span = 6, legacy = fals
     }
   }
 }
+
+story("r46 fixes: OpenAI summary stays tabbable and focused on hover, narrow overview preserves order, light contrast meets AA, and mid-card switch resets scroll", async t => {
+  const prevService = { wait: service.wait, account: service.account, used: service.used, tokens: service.tokens, fails: service.fails, scale: service.scale };
+  Object.assign(service, { wait: 20, account: "acct-a", used: 40, tokens: 1000, fails: null, scale: 1 });
+  t.after(async () => {
+    Object.assign(service, prevService);
+    await run(() => { document.documentElement.dataset.theme = "graphite"; });
+    await tab("Emulation.clearDeviceMetricsOverride");
+  });
+  await tab("Emulation.setDeviceMetricsOverride", { width: 1440, height: 970, deviceScaleFactor: 1, mobile: false });
+  await visit(); await install(); await click(300);
+  await until(() => run(() => ["#quota-history-chart", "#history-chart"].every(sel =>
+    document.querySelector(sel)?.matches(":not(.empty)"))), "OpenAI chart readings");
+
+  // 1. Collapsed summaries in #quota-trend and #realtime stay in Tab order and keep focus when mouse hovers the chart.
+  for (const [chartSel, summaryId] of [["#quota-history-chart", "quota-history-summary"], ["#history-chart", "history-summary"]]) {
+    await run(id => {
+      const summary = document.getElementById(id);
+      summary.closest("details").open = false;
+    }, summaryId);
+    await run(sel => document.querySelector(sel).focus({ preventScroll: true }), chartSel);
+    // Select a point explicitly. Focusing the chart alone can leave its readout dismissed.
+    for (const type of ["keyDown", "keyUp"]) {
+      await tab("Input.dispatchKeyEvent", { type, key: "End", code: "End", windowsVirtualKeyCode: 35 });
+    }
+    await until(() => run(sel => {
+      const chart = document.querySelector(sel);
+      return chart === document.activeElement && !document.getElementById(chart.getAttribute("aria-describedby")).hidden;
+    }, chartSel), "keyboard readout for " + chartSel);
+    for (const type of ["keyDown", "keyUp"]) {
+      await tab("Input.dispatchKeyEvent", { type, key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
+    }
+    await delay(50);
+    const landed = await run(id => {
+      const el = document.getElementById(id);
+      return {
+        activeId: document.activeElement?.id ?? "",
+        visible: el.offsetHeight > 0 && el.checkVisibility({ opacityProperty: true, visibilityProperty: true }),
+      };
+    }, summaryId);
+    assert.equal(landed.activeId, summaryId, `Tab from ${chartSel} skipped ${summaryId}, landed on ${landed.activeId}`);
+    assert.equal(landed.visible, true, `${summaryId} must be visible when focused`);
+
+    // Hovering the chart while focus is on the collapsed summary must not drop focus to document.body.
+    const box = await run(sel => {
+      const el = document.querySelector(sel);
+      el.scrollIntoView({ block: "center", behavior: "instant" });
+      const r = el.getBoundingClientRect();
+      return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+    }, chartSel);
+    await tab("Input.dispatchMouseEvent", { type: "mouseMoved", x: box.x, y: box.y });
+    await delay(50);
+    const activeAfterHover = await run(() => document.activeElement?.id ?? "");
+    assert.equal(activeAfterHover, summaryId, `Hovering ${chartSel} dropped focus from ${summaryId} to "${activeAfterHover}"`);
+    await tab("Input.dispatchMouseEvent", { type: "mouseMoved", x: 5, y: 5 });
+  }
+
+  // 2. Mid-card scroll reset on supplier switch, without flashing 读取中 on cached overview.
+  const switchCheck = await run(() => {
+    window.scrollTo({ top: 200, behavior: "instant" });
+    const scrolledBefore = Math.round(window.scrollY);
+    const freshness = document.querySelector("#provider-freshness");
+    const desc = Object.getOwnPropertyDescriptor(Node.prototype, "textContent");
+    const seen = [];
+    Object.defineProperty(freshness, "textContent", {
+      configurable: true,
+      get() { return desc.get.call(this); },
+      set(v) { seen.push(String(v)); desc.set.call(this, v); },
+    });
+    try {
+      document.querySelector("#provider-switch [data-provider=overview]").click();
+    } finally {
+      delete freshness.textContent;
+    }
+    const scrolledAfter = Math.round(window.scrollY);
+    const afterText = freshness.textContent;
+    return { scrolledBefore, scrolledAfter, seen, afterText };
+  });
+  assert.ok(switchCheck.scrolledBefore >= 150, `expected scroll before switch, got ${switchCheck.scrolledBefore}`);
+  assert.equal(switchCheck.scrolledAfter, 0, "mid-card switch must reset scroll to top");
+  assert.ok(!switchCheck.seen.includes("读取中") && switchCheck.afterText !== "读取中", `overview switch flashed 读取中: ${JSON.stringify(switchCheck)}`);
+
+  // 3. v2 hidden overview regions have visibility: hidden fallback.
+  const v2Hidden = await run(() => ["#dashboard-nav", "#nav-toggle", "#overview-dashboard > .glance-below"]
+    .map(sel => [sel, getComputedStyle(document.querySelector(sel)).visibility]));
+  for (const [sel, vis] of v2Hidden) assert.equal(vis, "hidden", `${sel} must have visibility: hidden in overview`);
+
+  // 4. Narrow overview (760px): DeepSeek stays after OpenAI/Anthropic/Google (no order: -1) and gemini-4-neon status does not ellipsis-clip.
+  await tab("Emulation.setDeviceMetricsOverride", { width: 760, height: 1000, deviceScaleFactor: 1, mobile: false });
+  await delay(150);
+  const narrow = await run(() => {
+    const cols = ["openai", "anthropic", "google", "deepseek"].map(brand => {
+      const el = document.querySelector(`#ov-r1a .v4-col[data-brand="${brand}"]`);
+      return el ? { brand, order: getComputedStyle(el).order, top: Math.round(el.getBoundingClientRect().top) } : null;
+    });
+    const neon = document.querySelector('#ov-r1a [data-model-id="gemini-4-neon"]');
+    // The fixture may omit the reset and price. Exercise the same status element in that case too.
+    const status = neon.querySelector(".ts-hero-status") ?? document.createElement("p");
+    if (!status.isConnected) {
+      status.className = "balance-history-note ts-hero-status";
+      status.textContent = "下次重置 12/24 12:00 · 参考价 $123.45";
+      neon.append(status);
+    }
+    const style = getComputedStyle(status);
+    return { cols, neon: { whiteSpace: style.whiteSpace, textOverflow: style.textOverflow } };
+  });
+  const ds = narrow.cols.find(c => c?.brand === "deepseek");
+  const oa = narrow.cols.find(c => c?.brand === "openai");
+  assert.ok(ds && oa, `missing overview columns: ${JSON.stringify(narrow.cols)}`);
+  assert.equal(ds.order, "0", "DeepSeek must not use order: -1 in narrow overview");
+  assert.ok(ds.top > oa.top, `DeepSeek (${ds.top}) must appear below OpenAI (${oa.top})`);
+  assert.ok(narrow.cols.every((col, i) => col && (!i || col.top > narrow.cols[i - 1].top)), JSON.stringify(narrow.cols));
+  assert.notEqual(narrow.neon.textOverflow, "ellipsis", "gemini-4-neon status must not ellipsis-clip");
+  assert.notEqual(narrow.neon.whiteSpace, "nowrap", "gemini-4-neon status must allow wrapping");
+
+  // 5. Light theme computed contrast >= 4.5:1 for .subagent-reason and series-2 plot color.
+  const light = await run(() => {
+    document.documentElement.dataset.theme = "light";
+    const sub = document.createElement("div");
+    sub.className = "subagent-entry";
+    const reason = document.createElement("span");
+    reason.className = "subagent-reason";
+    sub.append(reason);
+    document.body.append(sub);
+    const warnColor = getComputedStyle(reason).color;
+    sub.remove();
+
+    const gView = document.querySelector("#google-view");
+    const probe = document.createElement("span");
+    probe.className = "supplier-plot-series";
+    probe.dataset.series = "2";
+    gView.append(probe);
+    const series2Color = getComputedStyle(probe).color;
+    probe.remove();
+
+    const elevated = getComputedStyle(document.documentElement).getPropertyValue("--bg-elevated").trim();
+    const cardSolid = getComputedStyle(document.documentElement).getPropertyValue("--card-solid").trim();
+    return { warnColor, series2Color, elevated, cardSolid };
+  });
+  const parseRgb = str => {
+    const nums = str.match(/[\d.]+/g).slice(0, 3).map(Number);
+    return str.startsWith("color(") ? nums.map(v => v * 255) : nums;
+  };
+  const lum = ([r, g, b]) => [r, g, b].map(v => { const c = v / 255; return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4; })
+    .reduce((acc, v, i) => acc + v * [0.2126, 0.7152, 0.0722][i], 0);
+  const ratio = (a, b) => { const l1 = Math.max(lum(a), lum(b)), l2 = Math.min(lum(a), lum(b)); return (l1 + 0.05) / (l2 + 0.05); };
+  const hex = h => { const s = h.replace("#", ""); const f = s.length === 3 ? [...s].map(c => c + c).join("") : s; return [0, 2, 4].map(i => parseInt(f.slice(i, i + 2), 16)); };
+  const warnRgb = parseRgb(light.warnColor), s2Rgb = parseRgb(light.series2Color);
+  const bgElev = hex(light.elevated), bgCard = hex(light.cardSolid);
+  assert.ok(ratio(warnRgb, bgCard) >= 4.5, `light subagent-reason contrast ${ratio(warnRgb, bgCard).toFixed(2)} < 4.5 (${light.warnColor})`);
+  assert.ok(ratio(s2Rgb, bgElev) >= 4.5, `light series-2 contrast ${ratio(s2Rgb, bgElev).toFixed(2)} < 4.5 (${light.series2Color})`);
+});

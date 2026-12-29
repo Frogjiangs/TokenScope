@@ -18,7 +18,7 @@ public sealed class CodexOtelHttpHost : IAsyncDisposable
     private DateTimeOffset? _startedAt;
     private string _state = "stopped";
     private string? _errorCode;
-    private AuthenticationRejectionAudit? _lastRejectedRequest;
+    private RequestRejectionAudit? _lastRejectedRequest;
     private int _disposeStarted;
     private bool _disposed;
 
@@ -51,6 +51,8 @@ public sealed class CodexOtelHttpHost : IAsyncDisposable
 
     public Uri? BaseUri { get; private set; }
     public Uri? Endpoint => BaseUri is null ? null : new Uri(BaseUri, "v1/logs");
+
+    internal CodexOtelHttpHostStatus CodexStatus => Status with { LastBatch = _receiver.LastCodexResult };
 
     public CodexOtelHttpHostStatus Status
     {
@@ -87,10 +89,10 @@ public sealed class CodexOtelHttpHost : IAsyncDisposable
             _errorCode = null;
             var server = new CodexOtelLoopbackServer(
                 _port,
-                _receiver.MaximumRequestBodyBytes,
+                _receiver.Options,
                 IsAuthorized,
-                RecordAuthenticationRejection,
-                _receiver.ReceiveJsonAsync);
+                RecordRejection,
+                _receiver.ReceiveSignalAsync);
 
             try
             {
@@ -216,17 +218,14 @@ public sealed class CodexOtelHttpHost : IAsyncDisposable
         }
     }
 
-    private void RecordAuthenticationRejection(bool missing)
+    private void RecordRejection(string code)
     {
-        var code = missing
-            ? "authorization_missing"
-            : "authorization_invalid";
-        AuthenticationRejectionAudit? before;
-        AuthenticationRejectionAudit after;
+        RequestRejectionAudit? before;
+        RequestRejectionAudit after;
         do
         {
             before = Volatile.Read(ref _lastRejectedRequest);
-            after = new AuthenticationRejectionAudit(
+            after = new RequestRejectionAudit(
                 _timeProvider.GetUtcNow(),
                 code,
                 (before?.Count ?? 0) + 1);
@@ -252,7 +251,7 @@ public sealed class CodexOtelHttpHost : IAsyncDisposable
         return false;
     }
 
-    private sealed record AuthenticationRejectionAudit(
+    private sealed record RequestRejectionAudit(
         DateTimeOffset AtUtc,
         string Code,
         long Count);

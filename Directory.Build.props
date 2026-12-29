@@ -12,11 +12,12 @@
     <NuGetAudit>true</NuGetAudit>
     <NuGetAuditMode>all</NuGetAuditMode>
     <WarningsAsErrors Condition="'$(CI)' == 'true'">$(WarningsAsErrors);NU1901;NU1902;NU1903;NU1904</WarningsAsErrors>
-    <Version>6.7.0-beta.62</Version>
-    <PackageVersion>6.7.0-beta.62</PackageVersion>
-    <AssemblyVersion>6.7.0.0</AssemblyVersion>
-    <FileVersion>6.7.0.62</FileVersion>
-    <InformationalVersion>6.7.0-beta.62</InformationalVersion>
+    <!-- The only place that states the version. Every installed build raises the beta number; see CONTRIBUTING.md. -->
+    <Version>6.8.0-beta.7</Version>
+    <PackageVersion>$(Version)</PackageVersion>
+    <AssemblyVersion>$(Version.Split('-')[0]).0</AssemblyVersion>
+    <FileVersion>$(Version.Replace('-beta.', '.'))</FileVersion>
+    <InformationalVersion>$(Version)</InformationalVersion>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <Product>TokenScope</Product>
     <Company>TokenScope Local</Company>

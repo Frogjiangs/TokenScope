@@ -6,6 +6,7 @@ import * as cards from "../../src/TokenScope.App/wwwroot/shared-cards-ui.js";
 import * as charts from "../../src/TokenScope.App/wwwroot/shared-charts-ui.js";
 import * as format from "../../src/TokenScope.App/wwwroot/t3-dashboard.js";
 import { createGlanceShell, ACCOUNT_LABELS } from "../../src/TokenScope.App/wwwroot/glance-shell.js";
+import { createQuotaFigures, googleFigureId } from "../../src/TokenScope.App/wwwroot/quota-figures.js";
 import { createSupplierStore } from "../../src/TokenScope.App/wwwroot/supplier-store.js";
 import { createVariantOrchestrator, parseVariantConfig, readVariantData } from "../../src/TokenScope.App/wwwroot/variant-loader.js";
 import { renderQuotaHistoryChart, renderTokenFlowChart } from "../../src/TokenScope.App/wwwroot/variants/v3/charts-wiring.js";
@@ -325,7 +326,7 @@ test("T04: Anthropic native percentages preserve named bottlenecks without token
   const pillar = must(root, '[data-v3-pillar="anthropic"]');
   const notes = must(pillar, ".v3-cards").querySelectorAll(".ts-hero-sub");
   assert.ok(notes.some(note => /并列瓶颈/.test(note.textContent) &&
-    /5 小时会话池/.test(note.textContent) && /7 天全模型池/.test(note.textContent)));
+    /5 小时额度/.test(note.textContent) && /7 天额度/.test(note.textContent)));
   assert.doesNotMatch(pillar.textContent, /9[,，]?876[,，]?543|987\.65|opaque-school|poolKey|scopeKey/);
 });
 
@@ -433,7 +434,7 @@ test("the supplier flow distinguishes a quiet hour from missing samples and coun
   ctx.schemeB.accounts.forEach(a=>a.flow=blank());
   ctx.schemeB.accounts[1].flow[3].exact=1000;
   mount(t, renderTokenFlowChart, an, ctx);
-  assert.match(must(an, ".glance-caption").textContent,/1 活跃/);
+  assert.match(must(an, ".glance-caption").textContent,/1 个有用量/);
   assert.doesNotMatch(must(an, ".glance-caption").textContent,/本时段用量 0 Token/);
 });
 
@@ -466,8 +467,8 @@ test("T09: real charts mark quota gaps/resets and draw full 3600-second Google s
   const path = must(gg, 'path[data-granularity="hour"][data-provider="google"]');
   assert.match(path.getAttribute("d"), /^M0\.00,[\d.]+ H900\.00$/);
   fire(plot(gg), "pointermove", { clientX: 10 + 0.9 * plot(gg).clientWidth, pointerType: "mouse" });
-  assert.match(must(gg, ".plot-readout").textContent, /0\.33M.*18:00–19:00/);
-  assert.match(must(gg, ".glance-caption").textContent, /60 分钟桶/);
+  assert.match(must(gg, ".plot-readout").textContent, /33\.3 万.*18:00–19:00/);
+  assert.match(must(gg, ".glance-caption").textContent, /每点 60 分钟/);
 
   ctx.rangeState.flowData.find(row => row.provider === "openai").bucketSeconds = 120;
   const ov = get("ov-r2b");
@@ -529,14 +530,14 @@ test("Overview draws local quota observations only on their own track and preser
   assert.match(readout.textContent, /17:20:07.*OpenAI 缺采.*本机·未核 35%/);
   const detail = must(quota, ".ts-quota-gap-detail");
   assert.equal(detail.hidden, false);
-  assert.match(detail.textContent, /缺采 35→30% · 16:01–18:19 · 降5\.00点/);
-  assert.match(plot(quota).getAttribute("aria-valuetext"), /本机·未核 35%.*缺采 35→30%/);
+  assert.match(detail.textContent, /16:01–18:19 没有读数，前后从 35% 降到 30%/);
+  assert.match(plot(quota).getAttribute("aria-valuetext"), /本机·未核 35%.*没有读数，前后从 35% 降到 30%/);
   fire(plot(quota), "keydown", { key: "ArrowRight" });
   assert.match(readout.textContent, /本机·未核 30%/);
   fire(plot(quota), "keydown", { key: "ArrowRight" });
   assert.match(readout.textContent, /OpenAI 30%.*本机·未核 暂无/);
-  assert.match(detail.textContent, /最近缺采 35→30%/);
-  assert.doesNotMatch(plot(quota).getAttribute("aria-valuetext"), /降5\.00点/);
+  assert.match(detail.textContent, /没有读数，前后从 35% 降到 30%/);
+  assert.doesNotMatch(plot(quota).getAttribute("aria-valuetext"), /没有读数/);
 });
 
 test("Overview first paint never invents pools while provider metadata and coverage settle", async t => {
@@ -560,7 +561,7 @@ test("Overview first paint never invents pools while provider metadata and cover
   const paint = () => mount(t, renderQuotaHistoryChart, quota, ctx);
   paint();
   const pill = must(quota, '[data-filter="all"]');
-  assert.doesNotMatch(quota.textContent, /Gemini 额度池|Anthropic · 7 天额度池/);
+  assert.doesNotMatch(quota.textContent, /Gemini 额度池|Anthropic · 其他 7 天额度/);
   assert.equal(quota.querySelectorAll(".quota-history-line").length, 0);
   await turn();
   ctx.agObs = realGoogle;
@@ -568,15 +569,15 @@ test("Overview first paint never invents pools while provider metadata and cover
   paint();
   finish({ gaps: [] });
   await turn();
-  assert.doesNotMatch(quota.textContent, /Gemini 额度池|Anthropic · 7 天额度池/);
+  assert.doesNotMatch(quota.textContent, /Gemini 额度池|Anthropic · 其他 7 天额度/);
   assert.equal(quota.querySelectorAll(".quota-history-line").length, 0);
   ctx.schemeB = realScheme;
   ctx.panel.pendingQuotaSources = [];
   paint();
   assert.equal(must(quota, '[data-filter="all"]'), pill);
-  assert.match(quota.textContent, /Google · Gemini Weekly · 7 天/);
-  assert.match(quota.textContent, /Anthropic · 个人 · 7 天全模型池/);
-  assert.doesNotMatch(quota.textContent, /学校|Claude pool|Gemini 额度池/);
+  assert.match(quota.textContent, /Google · Gemini Weekly · 7 天额度/);
+  assert.match(quota.textContent, /Anthropic · 个人 · 7 天额度/);
+  assert.doesNotMatch(quota.textContent, /机构|Claude pool|Gemini 额度池/);
   const first = must(quota, ".quota-history-line");
   paint();
   assert.equal(must(quota, ".quota-history-line"), first);
@@ -603,9 +604,9 @@ test("A self-contained quota history displays immediately even with both provide
   const paint = () => mount(t, renderQuotaHistoryChart, quota, ctx);
   paint();
   const names = () => must(quota, ".chart-legend").textContent;
-  assert.match(names(), /个人 · 7 天全模型池/);
-  assert.match(names(), /个人 · 7 天 Fable 池/);
-  assert.match(names(), /Google · Gemini Models · 7 天/);
+  assert.match(names(), /个人 · 7 天额度/);
+  assert.match(names(), /个人 · Fable 7 天额度/);
+  assert.match(names(), /Google · Gemini · 7 天额度/);
   assert.equal(quota.querySelectorAll(".quota-history-line").length, 3);
   const before = names(), first = must(quota, ".quota-history-line");
   // The live store may return rows in another order as the timestamp moves.
@@ -676,7 +677,7 @@ test("A cold history awaiting its first data never reports zero samples as a com
   ctx.rangeState.quotaData = [{ provider: "google", poolKey: null, scopeKey: null, points: [] }];
   mount(t, renderQuotaHistoryChart, quota, ctx);
   assert.match(quota.textContent, /正在核对/);
-  assert.doesNotMatch(quota.textContent, /0 条池线/);
+  assert.doesNotMatch(quota.textContent, /0 条线/);
   const pill = must(quota, '[data-range="7d"]');
   ctx.rangeState.quotaHeader.refreshPending = false;
   mount(t, renderQuotaHistoryChart, quota, ctx);
@@ -759,7 +760,7 @@ test("Overview draws sparse official runs and fills only the gaps outside their 
     [100, false], [95, false], [90, false], [88, true], [84, false], [80, false], [0, true],
   ]);
   assert.deepEqual(local.points.map(p => p.at), [5, 265, 530].map(quotaAt));
-  assert.match(must(slot, ".glance-caption").textContent, /10 个样本/);
+  assert.match(must(slot, ".glance-caption").textContent, /10 次读数/);
   const path = slot.querySelectorAll('path[data-provider="openai"]').find(p => !p.hasAttribute("data-source"));
   assert.equal(path.getAttribute("d").match(/M/g).length, 2);
 });
@@ -809,7 +810,7 @@ test("Overview applies a service interruption inside a sparse run only to offici
   ];
   mount(t, renderQuotaHistoryChart, slot, ctx);
   await turn();
-  assert.match(must(slot, ".glance-caption").textContent, /7 个样本/);
+  assert.match(must(slot, ".glance-caption").textContent, /7 次读数/);
   assert.match(must(slot, 'path[data-source="local"]').getAttribute("d"), / V/);
   fire(plot(slot), "keydown", { key: "Home" });
   fire(plot(slot), "keydown", { key: "ArrowRight" });
@@ -835,17 +836,17 @@ test("Overview gap detail compares only actual endpoints of a single known cycle
     clientX: 10 + (1 + offset / (24 * 60)) * plot(quota).clientWidth, pointerType: "mouse",
   });
   render([row("one", before, after)]);
-  assert.match(must(quota, ".ts-quota-gap-detail").textContent, /最近缺采 55\.22→48\.02%/);
+  assert.match(must(quota, ".ts-quota-gap-detail").textContent, /没有读数，前后从 55\.22% 降到 48\.02%/);
   hover(-90);
   const detail = must(quota, ".ts-quota-gap-detail");
   assert.match(must(quota, ".plot-readout").textContent, /Google 缺采/);
-  assert.match(detail.textContent, /55\.22→48\.02% · 16:06–18:26 · 降7\.20点/);
+  assert.match(detail.textContent, /16:06–18:26 没有读数，前后从 55\.22% 降到 48\.02%/);
   assert.ok(plot(quota).querySelectorAll(".point-marker").every(p => p.hidden));
   hover(-20);
   assert.equal(detail.style.visibility, "hidden", "the newest gap is unrelated to this reading");
   fire(plot(quota), "pointerleave", { pointerType: "mouse" });
   assert.notEqual(detail.style.visibility, "hidden");
-  assert.match(detail.textContent, /最近缺采 55\.22→48\.02%/);
+  assert.match(detail.textContent, /没有读数，前后从 55\.22% 降到 48\.02%/);
 
   for (const rows of [
     [row("one", before, { ...after, resetAt: stamp(now + 2 * day) })],
@@ -998,7 +999,7 @@ test("v3 flow with an empty school slot follows the personal minute through a ha
   // Both neighbours overlap the original minute by 30s. Only the earlier one contains 18:40:20.
   paint(30000);
   assert.match(read(), /个人 900/);
-  assert.match(read(), /学校 暂无/);
+  assert.match(read(), /机构 暂无/);
   assert.equal(plot(slot).getAttribute("aria-valuenow"), "39");
   key("ArrowLeft");
   assert.match(read(), /个人 0/);
@@ -1059,9 +1060,9 @@ async function personalStoreFlow(t) {
     return read();
   };
   frame.focus();
-  assert.match(read().text, /个人 184；学校 暂无/);
+  assert.match(read().text, /个人 184；机构 暂无/);
   key("ArrowUp");
-  assert.match(read().text, /学校 暂无；个人 184/);
+  assert.match(read().text, /机构 暂无；个人 184/);
   key("Escape");
   assert.deepEqual([read().text, read().visible, doc.activeElement === frame], [null, false, true]);
   return { read, key, refresh, point: () => fire(frame, "pointermove", {
@@ -1073,24 +1074,24 @@ test("v3 flow re-hovered after empty school rotation and Escape keeps the measur
   const { point, read, refresh, key } = await personalStoreFlow(t);
   point();
   const selected = read();
-  assert.match(selected.text, /学校 暂无；个人 0/);
+  assert.match(selected.text, /机构 暂无；个人 0/);
   assert.deepEqual([selected.index, selected.x], ["24", "360.00"]);
   const rolled = await refresh(14000);
   point();
   const again = read();
   assert.deepEqual(rolled, again);
-  assert.match(rolled.text, /学校 暂无；个人 0/);
+  assert.match(rolled.text, /机构 暂无；个人 0/);
   assert.deepEqual([rolled.index, rolled.x], ["24", "360.00"]);
   key("ArrowLeft");
   const left = read();
-  assert.match(left.text, /学校 暂无；个人 613/);
+  assert.match(left.text, /机构 暂无；个人 613/);
   assert.deepEqual([left.index, left.x], ["23", "345.00"]);
 });
 
 test("v3 flow re-selected with End after empty school rotation and Escape clears when personal changes owners", async t => {
   const { key, read, refresh } = await personalStoreFlow(t);
   key("End");
-  assert.match(read().text, /学校 暂无；个人 184/);
+  assert.match(read().text, /机构 暂无；个人 184/);
   const switched = await refresh(0, true);
   assert.deepEqual([switched.text, switched.visible, switched.x], [null, false, null]);
   key("End");
@@ -1148,7 +1149,7 @@ test("Anthropic flow drops a reading when the same slot receives a different acc
   filter.click();
   const frame = plot(slot), dock = must(slot, ".plot-readout");
   fire(frame, "keydown", { key: "Home" });
-  assert.match(frame.getAttribute("aria-valuetext"), /学校/);
+  assert.match(frame.getAttribute("aria-valuetext"), /机构/);
   account.scopeKey = "replacement-scope";
   paint();
   assert.equal(dock.hidden, true);
@@ -1159,7 +1160,7 @@ test("Anthropic flow drops a reading when the same slot receives a different acc
   paint();
   assert.equal(dock.hidden, true);
   fire(frame, "keydown", { key: "Home" });
-  assert.match(frame.getAttribute("aria-valuetext"), /学校 42/);
+  assert.match(frame.getAttribute("aria-valuetext"), /机构 42/);
   assert.doesNotMatch(slot.outerHTML, /replacement-scope|opaque-school/);
   ctx.rangeState.flowLoading = true;
   account.scopeKey = "another-scope";
@@ -1179,7 +1180,7 @@ test("Overview keeps real Token totals with incomplete coverage and distinguishe
     ],
   }];
   mount(t, renderTokenFlowChart, flow, ctx);
-  assert.match(must(flow, ".glance-caption").textContent, /2 个桶部分覆盖/);
+  assert.match(must(flow, ".glance-caption").textContent, /2 个点只记到一部分/);
   const readout = must(flow, ".plot-readout");
   fire(plot(flow), "keydown", { key: "Home" });
   assert.match(readout.textContent, /OpenAI 暂无/);
@@ -1397,7 +1398,7 @@ test("T11: overview filters survive remount; Anthropic pills and rows agree and 
   assert.equal(aq.dataset.v3Filter, "school");
   assert.equal(must(get("an-r1a"), ".v3-pool-row").getAttribute("aria-pressed"), "true");
   assert.equal(must(get("an-r1b"), ".v3-pool-row").getAttribute("aria-pressed"), "false");
-  assert.match(must(an, ".chart-legend").textContent, /学校/);
+  assert.match(must(an, ".chart-legend").textContent, /机构/);
   assert.doesNotMatch(must(an, ".chart-legend").textContent, /个人/);
 
   const before = plot(an);
@@ -1409,11 +1410,12 @@ test("T11: overview filters survive remount; Anthropic pills and rows agree and 
   ctx.rangeState.flowLoading = false;
   requests[0].resolve(true);
   await turn();
-  assert.equal(an.querySelectorAll("[data-filter]").length, 0);
+  assert.deepEqual(an.querySelectorAll('[data-filter][aria-disabled="true"]').map(el => el.textContent), ["机构", "个人"]);
+  assert.equal(pressed(an, "filter", "all"), "true");
   assert.strictEqual(plot(an), before);
   assert.ok(!plot(an).classList.contains("empty"));
   assert.match(must(an, ".chart-legend").textContent, /Anthropic 合计/);
-  assert.match(must(an, ".glance-caption").textContent, /近 1 小时可按账户查看/);
+  assert.match(must(an, ".glance-caption").textContent, /只有近 1 小时分账号/);
   assert.equal(an.dataset.v3Filter, "school", "remember account for returning to 1h");
 });
 
@@ -1454,14 +1456,14 @@ test("an unconfirmed model limit may show a matching window estimate, never one 
   const view = mount(t, createAnthropicVariantView, get("anthropic-view"), ctx);
   const card = () => must(get("an-r1b"), '[data-v3-card="anthropic:personal:opus"]');
   view.render("mount");
-  assert.match(card().textContent, /周窗.*预计.*7,?362/s);
+  assert.match(card().textContent, /7 天额度.*预计.*7,?362/s);
   assert.doesNotMatch(card().textContent, /其他限制未确认/);
   const entry = must(card(), "a.v3-basis");
   assert.equal(entry.getAttribute("href"), "#claude-pools");
   assert.equal(card().querySelectorAll("a.v3-basis").length, 1);
   const basis = plain(entry.getAttribute("aria-label"));
   assert.match(basis, /预计剩余 7,362 Token/);
-  assert.match(basis, /重置 12\/13 20:00 · 按本池估算 · 查看原生额度池/);
+  assert.match(basis, /重置 今天 20:00 · 按这份额度估算 · 查看各账户额度/);
   assert.doesNotMatch(get("an-r1a").textContent, /7,?362/);
   for (const change of [{slot:"school"}, {resetsAt:stamp(now + 50000)}]) {
     ctx.heroEstimates.anthropic.accounts = [{...quote,...change}];
@@ -1472,13 +1474,35 @@ test("an unconfirmed model limit may show a matching window estimate, never one 
   ctx.heroEstimates.anthropic.accounts = [{ ...quote, observedAt: stamp(now - 3600000), remainingPercent: quote.remainingPercent + 1,
     models: [{ ...quote.models[0], remainingPercent: quote.remainingPercent + 1 }] }];
   view.render("store");
-  assert.match(card().textContent, new RegExp(`周窗 ${quote.remainingPercent + 1}% · 18:00.*7,?362`, "s"));
+  assert.match(card().textContent, new RegExp(`7 天额度 ${quote.remainingPercent + 1}% · 18:00.*7,?362`, "s"));
   // A row that the store withdrew keeps it as well, and after its lifetime says from when it is.
   ctx.heroEstimates.anthropic.accounts = [quote];
   pool.observedAt = stamp(now - 3600000);
   quote.observedAt = pool.observedAt;
   view.render("store");
-  assert.match(card().textContent, new RegExp(`周窗 ${quote.remainingPercent}% · 18:00.*7,?362`, "s"));
+  assert.match(card().textContent, new RegExp(`7 天额度 ${quote.remainingPercent}% · 18:00.*7,?362`, "s"));
+});
+
+test("an official offer is one plain line on the account for which it counts, until it ends", async t => {
+  const { ctx, get } = await fixture(t);
+  const { createAnthropicVariantView } = await import(new URL("provider-views.js", v3));
+  const row = { slot: "personal", windowScope: "", models: [], offer: { until: stamp(now + 3600000), factor: 2, source: "https://support.claude.com/" } };
+  ctx.heroEstimates = { asOf: stamp(now), anthropic: { accounts: [row, { ...row, slot: "school", offer: undefined }] } };
+  const view = mount(t, createAnthropicVariantView, get("anthropic-view"), ctx);
+  const lines = id => [...get(id).querySelectorAll("[data-v3-offer]")].map(line => plain(line.textContent));
+  view.render("mount");
+  assert.equal(lines("an-r1b").length, 1);
+  assert.match(lines("an-r1b")[0], /^官方活动：到 \d\d\/\d\d 20:00 前，用量只算一半$/);
+  assert.equal(must(get("an-r1b"), "[data-v3-offer]").getAttribute("title"), null);
+  // The cards of both accounts share four rows. With a fifth part the foot lay under the models on a wide screen.
+  for (const id of ["an-r1a", "an-r1b"]) assert.equal(must(get(id), ".glance-body").children.length, 4);
+  assert.deepEqual(lines("an-r1a"), []);
+  row.offer = { ...row.offer, factor: 1.5 };
+  view.render("store");
+  assert.match(lines("an-r1b")[0], /前，用量只算 67%$/);
+  row.offer = { ...row.offer, until: stamp(now) };
+  view.render("store");
+  assert.deepEqual(lines("an-r1b"), []);
 });
 
 test("Gemini estimates require the unique matching live group even if a retired name looks similar", async t => {
@@ -1512,6 +1536,20 @@ test("Gemini estimates require the unique matching live group even if a retired 
   assert.match(get("gg-r1a").querySelector(".v3-window-cards").textContent, /已重置.*重置前.*0%/s);
 });
 
+test("Google calls that name no model keep their Tokens, say why, and are given to no model", async t => {
+  const { ctx, get } = await fixture(t);
+  const { createGoogleVariantView } = await import(new URL("provider-views.js", v3));
+  ctx.panel.models = [{ provider: "google", model: "gemini-4-neon-xhigh", exact: 900, reasons: [] },
+    { provider: "google", model: null, exact: 56397880, reasons: ["model_unknown"] }];
+  mount(t, createGoogleVariantView, get("google-view"), ctx).render("mount");
+  const cells = get("gg-r1a").querySelectorAll('[data-v3-cards="gg-models"] .v3-cell');
+  const cell = cells.find(node => node.getAttribute("data-v3-card") === "google:-:unknown");
+  assert.equal(cells.length, 2);
+  assert.match(cell.textContent, /未记录模型名[\s\S]*56,397,880 Token[\s\S]*来源没写模型名，多为自动压缩上下文/u);
+  assert.match(must(cell, ".v3-basis").getAttribute("aria-label"), /来源没写模型名/u);
+  assert.doesNotMatch(cells.find(node => node !== cell).textContent, /来源没写模型名/u);
+});
+
 test("Google default view keeps current Gemini before old names and preserves every card", async t => {
   const { ctx, get } = await fixture(t);
   const { createGoogleVariantView } = await import(new URL("provider-views.js", v3));
@@ -1532,15 +1570,63 @@ test("Google default view keeps current Gemini before old names and preserves ev
   view.render("mount");
   const cells = get("gg-r1b").querySelectorAll(".v3-cell");
   assert.equal(cells.length, 3);
-  assert.match(cells[0].textContent, /Gemini Models/);
+  assert.match(cells[0].textContent, /^\s*Gemini · 5 小时\s*0%/);
   assert.equal(must(cells[0], '[data-state="live"]').getAttribute("aria-label").includes("0%"), true);
-  assert.match(cells[1].textContent, /Claude and GPT.*34%.*读数/s);
+  assert.match(cells[1].textContent, /Claude\/GPT · 5 小时.*34%.*读数/s);
   assert.ok(cells[1].querySelector('[data-state="live"]'), "a pool of other models is as current as those of Gemini");
   assert.equal(cells[2].querySelector('[data-state="live"]'), null);
   assert.ok(cells[2].closest(".v3-past-pools"), "a retired pool remains available separately from current readings");
   assert.match(cells[2].textContent, /16:00 · 余 12%/, "with its own last reading");
   assert.ok(must(cells[2], "a").getAttribute("aria-label").includes("Fixture")
     || must(cells[2], "a").getAttribute("aria-label").includes("Gemini"));
+});
+
+test("Google limits have one name each, and an old reading makes room only for a new one of the same limit", async t => {
+  const { ctx, get } = await fixture(t);
+  const { createGoogleVariantView } = await import(new URL("provider-views.js", v3));
+  const instance = ctx.agObs.instances[0], base = instance.pools[0];
+  const read = (left, ago, reset) => ({ state: "observed", remainingPercent: left, usedPercent: 100 - left, checkedAt: stamp(now - ago), resetAt: stamp(now + reset) });
+  const pool = (poolKey, groupName, poolName, windowSeconds, current) => ({ ...base, poolKey, groupName, poolName, windowSeconds, current, history: [current], transitions: [], reasons: [] });
+  const week = 604800, old = pool("old-week", null, "Weekly", week, read(18.3, 6 * hour, 5 * 24 * hour));
+  const live = pool("week", "Gemini Models", "Weekly", week, read(6.6, minute, 5 * 24 * hour));
+  const others = [pool("other-old", "Claude and GPT models", "Claude and GPT models · Weekly", week, read(16.8, 9 * 24 * hour, 24 * hour)),
+    pool("other", null, "Claude and GPT weekly", week, read(99.5, minute, 48 * hour))];
+  let figures = ctx.figures;
+  Object.defineProperty(ctx, "figures", { get: () => figures });
+  const draw = pools => {
+    instance.pools = pools; ctx.agObs.pools = pools;
+    // The figure of every pool by its own name, as the server makes them.
+    const list = new Map(pools.map(p => [googleFigureId(0, p), p]).reverse());
+    figures = createQuotaFigures({ now: () => now, setTimer: () => 0, clearTimer() {} });
+    figures.take([...list].map(([id, p]) => ({ id, provider: "google", slot: id.split(".")[1], minutes: p.windowSeconds / 60, left: p.current.remainingPercent,
+      readAt: p.current.checkedAt, staleAt: stamp(at(p.current.checkedAt) + 17 * minute), resetsAt: p.current.resetAt, hold: null })));
+    const view = mount(t, createGoogleVariantView, get("google-view"), ctx);
+    view.render("mount");
+    return get("gg-r1b").querySelectorAll(".v3-cell").map(cell => [Boolean(cell.closest(".v3-past-pools")), plain(cell.textContent).replace(/\s+/g, " ").trim()]);
+  };
+  const at = Date.parse, all = draw([old, live, ...others]);
+  assert.deepEqual(all.map(([past, text]) => [past, text.match(/^(Gemini|Claude\/GPT) · 7 天/)?.[0]]),
+    [[false, "Gemini · 7 天"], [false, "Claude/GPT · 7 天"], [true, "Claude/GPT · 7 天"], [true, "Gemini · 7 天"]].sort((a, b) => a[0] - b[0]), JSON.stringify(all));
+  assert.match(must(get("gg-r1b"), ".v3-past-pools h3").textContent, /以前的读数 · 2/);
+  const former = all.filter(([past]) => past).map(([, text]) => text).join(" | ");
+  assert.match(former, /上次 18\.3% · 13:00 · 重置 12\/18/, "number, time and reset go along");
+  assert.match(former, /上次 16\.8% · 12\/04/);
+  assert.doesNotMatch(former, /来源写作/, "only on hover and focus");
+  const origins = get("gg-r1b").querySelectorAll("[data-origin]").map(node => [node.getAttribute("data-origin"), node.getAttribute("aria-label")]);
+  assert.deepEqual(origins.map(([origin]) => origin).sort(), ["来源写作 Claude and GPT models · Weekly", "来源写作 Weekly"]);
+  for (const [origin, spoken] of origins) assert.ok(spoken.includes(origin), "said by a screen reader as well");
+  // T3 has been silent for an hour: the latest one is old as well, and every place stays as it is.
+  const silent = draw([old, { ...live, current: read(6.6, hour, 5 * 24 * hour) }]);
+  assert.deepEqual(silent.map(([past]) => past), [false, true]);
+  assert.match(silent[0][1], /^Gemini · 7 天 ?上次 6\.6% · 18:00/);
+  // The later one is over too, and nothing new has been read: the older one does not come back beside it under the same name.
+  const over = draw([old, { ...live, current: read(6.6, hour, -minute) }]);
+  assert.deepEqual(over.map(([past]) => past), [false, true]);
+  assert.match(over[0][1], /已重置，等新读数.*6\.6%/);
+  // Nothing new: all keep their places. The bare word is no proof of Gemini by itself.
+  const alone = draw([old, others[0]]);
+  assert.ok(alone.every(([past]) => !past), JSON.stringify(alone));
+  assert.ok(alone.some(([, text]) => /^Weekly ?7 天/.test(text)), JSON.stringify(alone));
 });
 
 test("Claude opening with an unverified reading shows it as the last one, never as an active balance", async t => {
@@ -1576,7 +1662,7 @@ test("T11b: the account cards and the line below them add up to the overview, an
     const store = createSupplierStore({ now: () => now, navigationId: "v3-rest", fetchJson: async path => {
       const wire = packet(path);
       return path.startsWith(scheme) ? { ...wire, unassigned48h: 1234, otherAssigned48h: 56,
-        accounts: wire.accounts.map(account => ({ ...account, partial48h })) } : wire;
+        accounts: wire.accounts.map(account => ({ ...account, partial48h, models48h: account.models48h.map(row => ({ ...row, side: 7, sideUsd: .5 })) })) } : wire;
     } });
     t.after(() => store.dispose());
     for (const route of [bootstrap + "?tz=UTC", scheme]) assert.equal((await store.request(route)).status, "accepted");
@@ -1586,8 +1672,128 @@ test("T11b: the account cards and the line below them add up to the overview, an
       filterState: { quotaProvider: "all", flowProvider: "all" }, setFilter() {} })).render();
     assert.match(must(root, ".v3-ledger").textContent, /近 48 小时全机未归属 1,?234 Token、其他账户 56 Token 另列。/);
     for (const account of ["school", "personal"])
-      assert.equal(must(root, `[data-v3-foot="${account}"] .v3-foot-label`).textContent, "近 48 小时用量" + (partial48h ? " · 部分覆盖" : ""));
+      assert.deepEqual(root.querySelectorAll(`[data-v3-foot="${account}"] .v3-foot-label`).map(node => node.textContent),
+        ["今日", "近 48 小时"].map(label => label + (partial48h ? " · 部分覆盖" : "")));
+    // The store hands on what the service says of each model.
+    assert.match(must(root, '[data-v3-foot="personal"]').textContent, /后台调用 [\d,]+（\$/);
   }
+});
+
+test("T11d: a card says what its account used today, and the first one what all accounts did, as the overview does", async t => {
+  const { ctx, get } = await fixture(t);
+  const { createAnthropicVariantView } = await import(new URL("provider-views.js", v3));
+  const root = get("anthropic-view"), view = mount(t, createAnthropicVariantView, root, ctx);
+  const [school, personal] = ["school", "personal"].map(slot => ctx.schemeB.accounts.find(row => row.slot === slot));
+  school.exact48h = 900; school.models48h = [{ model: "claude-opus-5-6", exact: 700, today: 300, subagent: 0 }, { model: "claude-fable-5-2", exact: 200, today: 45, subagent: 0 }];
+  personal.exact48h = 0; personal.models48h = [];
+  view.render("mount");
+  const foot = slot => must(root, `[data-v3-foot="${slot}"]`).querySelectorAll(".v3-foot-value").map(node => node.textContent);
+  assert.deepEqual([foot("school"), foot("personal")], [["345", "900"], ["0", "0"]], "today comes first");
+  assert.match(must(root, '[data-v3-foot="school"]').textContent, /近 48 小时其中子代理 0/);
+  assert.doesNotMatch(root.textContent, /后台调用/, "nothing is said of calls nobody made");
+  // The calls Claude Code made on its own are in the 48 hours, and are named beside the subagents.
+  Object.assign(school.models48h[0], { side: 100, sideUsd: 3 });
+  Object.assign(school.models48h[1], { side: 20, sideUsd: .4 });
+  view.render("store");
+  assert.match(must(root, '[data-v3-foot="school"]').textContent, /近 48 小时其中子代理 0 · 后台调用 120（\$3\.40）/);
+  assert.doesNotMatch(must(root, '[data-v3-foot="personal"]').textContent, /后台调用/);
+  const overview = ctx.panel.usage.find(row => row.period === "today").parts.find(part => part.provider === "anthropic").exact;
+  assert.equal(get("an-r1a").querySelector(".v3-all-today"), null, "the count of all accounts is not one of the school account");
+  assert.match(must(root, ".v3-ledger .v3-all-today").getAttribute("aria-label"), new RegExp(`所有账号今日共 精确 ${format.number(overview)} Token`));
+  assert.equal(root.querySelectorAll(".v3-all-today").length, 1, "once on the page");
+  // A 0 that is only what could be read so far is not the 0 of a day without use.
+  const part = ctx.panel.usage.find(row => row.period === "today").parts.find(part => part.provider === "anthropic");
+  for (const coverage of ["complete", "partial"]) {
+    Object.assign(part, { exact: 0, coverage });
+    view.render("store");
+    const line = must(root, ".v3-all-today");
+    assert.equal(must(line, "b").textContent, "0");
+    assert.equal(line.textContent.includes("· 部分覆盖"), coverage === "partial");
+  }
+  // A reading of yesterday says nothing about today, and the page of the version before had no such number.
+  for (const change of [() => { school.flow = [{ from: stamp(now - 25 * hour), to: stamp(now - 24 * hour), exact: 1, gap: null }]; },
+    () => { school.flow = []; delete school.models48h[0].today; }]) {
+    change();
+    view.render("store");
+    assert.deepEqual(foot("school"), ["等新读数", "900"]);
+  }
+});
+
+test("T11e: the two limits of Fable are told apart by name, and the card says by which one it counts", async t => {
+  const { createAnthropicVariantView } = await import(new URL("provider-views.js", v3));
+  for (const [own, shared, badge, note] of [[99.3, 30, /个人共用余 30%/, /按较低的共用额度算/], [12, 30, /Fable 专用余 12%/, /按较低的专用额度算/],
+    [30, 30, /个人共用余 30%/, /· 按共用额度算/]]) {
+    t.mock.restoreAll();
+    const { ctx, get } = await fixture(t);
+    const figures = createQuotaFigures({ now: () => now, setTimer: () => 0, clearTimer() {} });
+    const figure = (id, left) => ({ id, provider: "anthropic", slot: "personal", minutes: 10080, left, readAt: stamp(now - minute), staleAt: stamp(now + 10 * minute),
+      resetsAt: stamp(now + 48 * hour), hold: null });
+    figures.take([figure("claude.personal.7d", shared), figure("claude.personal.7d.scoped-fable", own)]);
+    Object.defineProperty(ctx, "figures", { value: figures });
+    Object.defineProperty(ctx, "conversions", { value: { of: row => row && ({ remainingPercent: row.left, same: true, observedAt: row.readAt,
+      models: [{ modelId: "claude-fable-5-2", leftTokens: 287, roundTokens: 956 }] }), awaited: () => false, unified: () => null } });
+    mount(t, createAnthropicVariantView, get("anthropic-view"), ctx).render("mount");
+    const card = must(get("an-r1b"), '[data-v3-card="anthropic:personal:fable"]').textContent;
+    assert.match(card, badge);
+    assert.match(card, note);
+    assert.deepEqual(get("an-r1b").querySelectorAll(".v3-pool-name").map(node => node.textContent), ["Fable 专用"]);
+  }
+});
+
+test("T11f: a link to the tables below says whose card or which model it was, and what the cards count", async t => {
+  const { ctx, get } = await fixture(t);
+  const { createAnthropicVariantView, createGoogleVariantView } = await import(new URL("provider-views.js", v3));
+  const told = [], hear = root => { root.dispatchEvent = event => { told.push([event.type, event.detail]); return true; }; };
+  const an = get("anthropic-view"), gg = get("google-view");
+  hear(an); hear(gg);
+  mount(t, createAnthropicVariantView, an, ctx).render("mount");
+  assert.deepEqual(["school", "personal"].map(slot => must(an, `[data-v3-foot="${slot}"] a.v3-link`).getAttribute("data-v3-usage")), ["school", "personal"]);
+  ctx.panel.models = [{ provider: "google", model: "gemini-4-neon-xhigh", exact: 8616, reasons: [] }, { provider: "google", model: null, exact: 64, reasons: [] },
+    { provider: "openai", model: "gpt-6.3-astra", exact: 5, reasons: [] }];
+  mount(t, createGoogleVariantView, gg, ctx).render("mount");
+  assert.deepEqual(told.at(-1), ["tokenscope:google-models", { asOf: ctx.panel.header.asOf, models: [["gemini-4-neon-xhigh", 8616], ["", 64]] }]);
+  assert.deepEqual(gg.querySelectorAll("[data-v3-model]").map(link => link.getAttribute("data-v3-model")), ["gemini-4-neon-xhigh", ""]);
+});
+
+test("T11g: the link to the tables waits in its place for an account that the ledger does not know, and needs one", async t => {
+  const { ctx, get } = await fixture(t);
+  const { createAnthropicVariantView } = await import(new URL("provider-views.js", v3));
+  const root = get("anthropic-view"), told = [], jumps = [], pass = root.dispatchEvent.bind(root);
+  let known = true;
+  root.dispatchEvent = event => {
+    if (event.type !== "tokenscope:claude-account") return pass(event);
+    told.push(event.detail);
+    if (known) jumps.push(event.detail.settled(true));
+    return true;
+  };
+  const personal = ctx.schemeB.accounts.find(row => row.slot === "personal");
+  const view = mount(t, createAnthropicVariantView, root, ctx);
+  view.render("mount");
+  const link = slot => root.querySelector(`[data-v3-usage="${slot}"]`);
+  const click = slot => fire(link(slot), "click").defaultPrevented;
+  assert.equal(click("school"), false, "the ledger has it: the page goes there");
+  assert.deepEqual([told.at(-1).slot, jumps], ["school", [false]], "the link itself does that");
+  known = false;
+  assert.equal(click("school"), true);
+  assert.deepEqual([link("school").textContent, link("personal").textContent], ["正在核对账户", "各模型用量 ↓"]);
+  assert.equal(told.at(-1).settled(true), true, "now the page is to go there");
+  assert.equal(link("school").textContent, "各模型用量 ↓");
+  // The card itself can learn who it is while it waits.
+  const header = ctx.store.header;
+  let logins = [];
+  ctx.store = { ...ctx.store, header: route => route === scheme ? { ...header(route), logins } : header(route) };
+  assert.equal(click("school"), true);
+  assert.equal(told.at(-1).account, undefined);
+  logins = [{ slot: "school", accountKey: "a".repeat(16) }];
+  view.render("store");
+  assert.equal(told.at(-1).account, "a".repeat(16));
+  assert.equal(link("school").textContent, "正在核对账户");
+  told.at(-1).settled(true);
+  Object.assign(personal, { state: "missing", scopeKey: null, reasons: ["missing_account"], exact48h: null, pools: [], models48h: [] });
+  mount(t, createAnthropicVariantView, root, ctx).render("mount");
+  assert.equal(link("personal"), null, "there is no table of an account that is not there");
+  assert.match(must(root, '[data-v3-foot="personal"]').textContent, /未找到该账户/);
+  assert.ok(link("school"));
 });
 
 test("T11c: the line below the account cards does not come and go while nothing is outside them", async t => {
@@ -1630,9 +1836,7 @@ test("T12: provider views use native gaps, real pool cards, and an explicit ledg
   nativeGap.click();
   assert.equal(get("an-r2a").dataset.v3Filter, "school");
   assert.equal(pressed(get("an-r2a"), "filter", "school"), "true");
-  assert.equal(get("gg-r1b").querySelectorAll(".v3-cell").length, 4);
-  const poolGap = must(get("gg-r1b"), '.v3-cell [data-state="gap"]');
-  assert.notEqual(poolGap.getAttribute("aria-label"), "剩余 0%");
+  assert.equal(get("gg-r1b").querySelectorAll(".v3-cell").length, 3, "a pool that never had a reading says nothing");
   assert.equal(google.querySelector(".v3-refresh"), null);
   const legacy = doc.createElement("button");
   legacy.id = "t3-limit-refresh";
@@ -1888,11 +2092,11 @@ test("T23: a keyless no-history sentinel line is not a pool: no phantom legend a
   mount(t, renderQuotaHistoryChart, ov, ctx);
   mount(t, renderQuotaHistoryChart, gg, ctx);
   assert.doesNotMatch(must(ov, ".chart-legend").textContent, /Google|名称未对齐/);
-  assert.match(must(ov, ".glance-caption").textContent, /近 1 天 · 1 条池线/);
-  assert.match(must(ov, ".glance-caption").textContent, /Google 尚无池线历史/);
+  assert.match(must(ov, ".glance-caption").textContent, /近 24 小时 · 1 条线/);
+  assert.match(must(ov, ".glance-caption").textContent, /Google 还没有额度历史/);
   assert.doesNotMatch(must(gg, ".chart-legend").textContent, /Google|名称未对齐/);
-  assert.match(must(gg, ".glance-caption").textContent, /0 条池线/);
-  assert.doesNotMatch(must(gg, ".glance-caption").textContent, /1 条池线/);
+  assert.match(must(gg, ".glance-caption").textContent, /0 条线/);
+  assert.doesNotMatch(must(gg, ".glance-caption").textContent, /1 条线/);
 });
 
 test("T24: a 0.04% sliver reads <0.1% on Overview and Anthropic, never a false 0%", async t => {
@@ -1912,8 +2116,8 @@ test("T24: a 0.04% sliver reads <0.1% on Overview and Anthropic, never a false 0
   assert.match(pillar, /<0\.1%/);
   assert.doesNotMatch(pillar, /(?<![<>\d.])0%/);
   mount(t, createAnthropicVariantView, get("anthropic-view"), ctx).render("mount");
-  // School's top meter is its 5-hour pool, its only real limit; Personal's is the all-model weekly pool.
-  for (const [id, pool] of [["an-r1a", /5 小时会话池 <0\.1%/], ["an-r1b", /7 天全模型池 <0\.1%/]]) {
+  // Organization's top meter is its 5-hour pool, its only real limit; Personal's is the all-model weekly pool.
+  for (const [id, pool] of [["an-r1a", /5 小时额度 <0\.1%/], ["an-r1b", /7 天额度 <0\.1%/]]) {
     const text = must(get(id), ".glance-body").textContent;
     assert.match(text, /余 <0\.1% · 已用 >99\.9%/);
     assert.match(text, pool);
@@ -1921,11 +2125,11 @@ test("T24: a 0.04% sliver reads <0.1% on Overview and Anthropic, never a false 0
   }
 });
 
-test("T25: Overview draws only Personal's weekly pools (School and 5h hidden, solid, vendor first); Anthropic keeps School's 5-hour pool in its colour", async t => {
+test("T25: Overview draws only Personal's weekly pools (Organization and 5h hidden, solid, vendor first); Anthropic keeps Organization's 5-hour pool in its colour", async t => {
   const { ctx, get } = await fixture(t);
   const personal = ctx.schemeB.accounts.find(row => row.slot === "personal");
   personal.pools.push({ ...personal.pools[1], poolKey: "fable", scope: "weekly_fable" });
-  // The fixture's Anthropic line is School's 5-hour pool; School's weekly pool and two Personal weekly pools join it.
+  // The fixture's Anthropic line is Organization's 5-hour pool; Organization's weekly pool and two Personal weekly pools join it.
   const seed = ctx.rangeState.quotaData.find(row => row.provider === "anthropic");
   const copy = (slot, poolKey) => ({ ...seed, scopeKey: "opaque-" + slot, poolKey, points: seed.points.map(p => ({ ...p })) });
   ctx.rangeState.quotaData.push(copy("school", "weekly"), copy("personal", "weekly"), copy("personal", "fable"));
@@ -1933,8 +2137,8 @@ test("T25: Overview draws only Personal's weekly pools (School and 5h hidden, so
   const legendKey = (root, label) =>
     must(root.querySelectorAll(".ts-chart-key").find(node => node.textContent.startsWith(label)), ".legend-line");
   // The main account-wide line matches the provider button on Overview.
-  const expected = [["Anthropic · 个人 · 7 天全模型池", "var(--v3-anthropic)", undefined],
-    ["Anthropic · 个人 · 7 天 Fable 池", "var(--v3-pool-scoped)", undefined]];
+  const expected = [["Anthropic · 个人 · 7 天额度", "var(--v3-anthropic)", undefined],
+    ["Anthropic · 个人 · Fable 7 天额度", "var(--v3-pool-scoped)", undefined]];
   const ov = get("ov-r2a");
   mount(t, renderQuotaHistoryChart, ov, ctx);
   assert.deepEqual(drawn().filter(line => line.provider === "anthropic").map(line => [line.label, line.color, line.dash]), expected);
@@ -1943,18 +2147,18 @@ test("T25: Overview draws only Personal's weekly pools (School and 5h hidden, so
     assert.equal(key.style.color, color, label + " legend matches its line");
     assert.equal(key.style.borderTopStyle, undefined, label + " legend key is solid");
   }
-  assert.doesNotMatch(must(ov, ".chart-legend").textContent, /学校|5 小时/);
-  // The Anthropic page names the account first and tells one account's pools apart by dash. School keeps only its
+  assert.doesNotMatch(must(ov, ".chart-legend").textContent, /机构|5 小时/);
+  // The Anthropic page names the account first and tells one account's pools apart by dash. Organization keeps only its
   // 5-hour pool there; its weekly pool leaves this page too.
   const an = get("an-r2a");
   mount(t, renderQuotaHistoryChart, an, ctx);
   assert.deepEqual(drawn().map(line => [line.label, line.color, line.dash]), [
-    ["学校 · 5 小时会话池", "var(--v3-acct-school)", undefined],
-    ["个人 · 7 天全模型池", "var(--v3-acct-personal)", "6 4"],
-    ["个人 · 7 天 Fable 池", "var(--v3-acct-personal)", "1 4"],
+    ["机构 · 5 小时额度", "var(--v3-acct-school)", undefined],
+    ["个人 · 7 天额度", "var(--v3-acct-personal)", "6 4"],
+    ["个人 · Fable 7 天额度", "var(--v3-acct-personal)", "1 4"],
   ]);
-  assert.equal(legendKey(an, "学校 · 5 小时会话池").style.color, "var(--v3-acct-school)");
-  assert.doesNotMatch(must(an, ".chart-legend").textContent, /学校 · 7 天/);
+  assert.equal(legendKey(an, "机构 · 5 小时额度").style.color, "var(--v3-acct-school)");
+  assert.doesNotMatch(must(an, ".chart-legend").textContent, /机构 · 7 天/);
 });
 
 test("T26: one naming rule labels pool rows and legends alike; a limit has one row and lines that are numbered per account", async t => {
@@ -1975,18 +2179,18 @@ test("T26: one naming rule labels pool rows and legends alike; a limit has one r
   const hero = get("ov-r1a");
   mount(t, slots.heroModels, hero, ctx);
   const card = must(hero, '[data-v3-card="anthropic:personal:fable"]');
-  assert.match(card.textContent, /瓶颈 · 7 天 Fable 池/);
+  assert.match(card.textContent, /瓶颈 · Fable 7 天额度/);
   mount(t, createAnthropicVariantView, get("anthropic-view"), ctx).render("mount");
   const rows = get("an-r1b").querySelectorAll(".v3-pool-name").map(node => node.textContent);
-  assert.deepEqual(rows, ["5 小时会话池", "7 天 Fable 池"]);
+  assert.deepEqual(rows, ["5 小时额度", "Fable 专用"]);
   const [session, fable] = get("an-r1b").querySelectorAll(".v3-pool-row");
   assert.match(session.textContent, /余 61% · 已用 39%/);
   assert.match(fable.textContent, /余 37% · 已用 63%.*触顶记录/s, "the source is the one of this very pool");
   assert.equal(must(fable, ".v3-pool-swatch").dataset.dash, "dedicated");
-  assert.match(must(get("an-r1b"), '[data-v3-card="anthropic:personal:fable"]').textContent, /37%.*瓶颈 · 7 天 Fable 池/s, "the card has the number of the row that holds this model");
+  assert.match(must(get("an-r1b"), '[data-v3-card="anthropic:personal:fable"]').textContent, /37%.*受 Fable 专用额度限制/s, "the card has the number of the row that holds this model");
   const legend = must(get("an-r2a"), ".chart-legend").textContent;
-  assert.match(legend, /个人 · 7 天 Fable 池/);
-  assert.match(legend, /个人 · 5 小时会话池 · 2/);
+  assert.match(legend, /个人 · Fable 7 天额度/);
+  assert.match(legend, /个人 · 5 小时额度 · 2/);
 });
 
 test("T27: the Google mast follows the Neon binding; cached pools join once; the bound reading is not repeated", async t => {
@@ -2089,21 +2293,21 @@ test("T31: Overview keeps Google to its Gemini weekly pools, drawn solid; the Go
   const ov = get("ov-r2a");
   mount(t, renderQuotaHistoryChart, ov, ctx);
   assert.deepEqual(drawn().filter(line => line.provider === "google").map(line => [line.label, line.dash]),
-    [["Google · Gemini Weekly · 7 天", undefined]]);
+    [["Google · Gemini Weekly · 7 天额度", undefined]]);
   const legend = must(ov, ".chart-legend").textContent;
-  assert.match(legend, /Google · Gemini Weekly · 7 天/);
+  assert.match(legend, /Google · Gemini Weekly · 7 天额度/);
   assert.doesNotMatch(legend, /Claude and GPT|GPT-OSS/);
   assert.ok(ov.querySelectorAll('path[data-provider="google"]').every(path => path.style.strokeDasharray === undefined));
   mount(t, renderQuotaHistoryChart, get("gg-r2a"), ctx);
   assert.deepEqual(drawn().map(line => [line.label, line.dash]), [
-    ["Google · Gemini 4 Neon Pro · 5 小时", undefined],
-    ["Google · GPT-OSS 120B · 7 天", "6 4"],
-    ["Google · Claude and GPT models · 7 天", "6 4"],
-    ["Google · Gemini Weekly · 7 天", "6 4"],
+    ["Google · Gemini 4 Neon Pro · 5 小时额度", undefined],
+    ["Google · GPT-OSS 120B · 7 天额度", "6 4"],
+    ["Google · Claude/GPT · 7 天额度", "6 4"],
+    ["Google · Gemini Weekly · 7 天额度", "6 4"],
   ]);
 });
 
-test("T32: an inactive pool's real readings are plotted; only a never-used inactive pool leaves Overview; Cowork, OAuth and School weekly pools leave both pages", async t => {
+test("T32: an inactive pool's real readings are plotted; only a never-used inactive pool leaves Overview; Cowork, OAuth and Organization weekly pools leave both pages", async t => {
   const { ctx, get } = await fixture(t);
   const [school, personal] = ["school", "personal"].map(slot => ctx.schemeB.accounts.find(row => row.slot === slot));
   for (const account of [school, personal]) {
@@ -2118,7 +2322,7 @@ test("T32: an inactive pool's real readings are plotted; only a never-used inact
   const line = (slot, poolKey, points) => ({ provider: "anthropic", scopeKey: "opaque-" + slot, poolKey, reasons: [], points });
   ctx.rangeState.quotaDays = 7;
   ctx.rangeState.quotaData = [ctx.rangeState.quotaData.find(row => row.provider === "openai"),
-    // School's only real limit is its 5-hour pool: its weekly, OAuth and Cowork pools are not drawn, even while they move.
+    // Organization's only real limit is its 5-hour pool: its weekly, OAuth and Cowork pools are not drawn, even while they move.
     line("school", "primary", hourly(2, i => 40 + i)),
     ...["weekly", "oauth", "cowork"].map(poolKey => line("school", poolKey, hourly(2, i => 10 + i))),
     line("personal", "weekly", hourly(2, i => 30 + i)),
@@ -2133,33 +2337,33 @@ test("T32: an inactive pool's real readings are plotted; only a never-used inact
   mount(t, renderQuotaHistoryChart, ov, ctx);
   const overview = drawn().filter(line => line.provider === "anthropic");
   assert.deepEqual(overview.map(line => [line.label, line.color, line.dash]), [
-    ["Anthropic · 个人 · 7 天全模型池", "var(--v3-anthropic)", undefined],
-    ["Anthropic · 个人 · 7 天 Fable 池", "var(--v3-pool-scoped)", undefined],
+    ["Anthropic · 个人 · 7 天额度", "var(--v3-anthropic)", undefined],
+    ["Anthropic · 个人 · Fable 7 天额度", "var(--v3-pool-scoped)", undefined],
   ]);
   const fable = overview.at(-1).points;
   assert.equal(fable.filter(p => !p.isGap).length, 130);
   assert.deepEqual([fable[0].remainingPercent, fable.at(-1).remainingPercent], [100, 80.2]);
   const legend = must(ov, ".chart-legend").textContent;
-  assert.match(legend, /Anthropic · 个人 · 7 天 Fable 池/);
-  assert.doesNotMatch(legend, /无观测|学校|Opus|OAuth|Cowork|7 天额度池/);
+  assert.match(legend, /Anthropic · 个人 · Fable 7 天额度/);
+  assert.doesNotMatch(legend, /无观测|机构|Opus|OAuth|Cowork|其他 7 天额度/);
   assert.ok(ov.querySelectorAll('path[data-provider="anthropic"]').every(path => path.style.strokeDasharray === undefined));
-  assert.equal(must(ov, ".glance-caption").textContent, "近 7 天 · 3 条池线 · 134 个样本 · 周池 0 次重置");
-  // The Anthropic page keeps School's 5-hour pool and every other Personal pool, the flat inactive one included,
+  assert.equal(must(ov, ".glance-caption").textContent, "近 7 天 · 3 条线 · 134 次读数 · 7 天额度重置 0 次");
+  // The Anthropic page keeps Organization's 5-hour pool and every other Personal pool, the flat inactive one included,
   // each with its account colour and dash.
   const an = get("an-r2a");
   mount(t, renderQuotaHistoryChart, an, ctx);
   const page = drawn();
   assert.deepEqual(page.map(line => [line.label, line.color, line.dash]), [
-    ["学校 · 5 小时会话池", "var(--v3-acct-school)", undefined],
-    ["个人 · 7 天全模型池", "var(--v3-acct-personal)", "6 4"],
-    ["个人 · 7 天 Opus 池", "var(--v3-acct-personal)", "1 4"],
-    ["个人 · 7 天 Fable 池", "var(--v3-acct-personal)", "1 4"],
+    ["机构 · 5 小时额度", "var(--v3-acct-school)", undefined],
+    ["个人 · 7 天额度", "var(--v3-acct-personal)", "6 4"],
+    ["个人 · Opus 7 天额度", "var(--v3-acct-personal)", "1 4"],
+    ["个人 · Fable 7 天额度", "var(--v3-acct-personal)", "1 4"],
   ]);
   assert.ok(page[2].points.every(p => p.isGap && p.isInactive && p.remainingPercent === null));
-  assert.match(must(an, ".chart-legend").textContent, /Opus 池 · 未生效/);
+  assert.match(must(an, ".chart-legend").textContent, /Opus 7 天额度 · 未生效/);
   assert.equal(page[3].points.filter(p => !p.isGap).length, 130);
-  assert.doesNotMatch(must(an, ".chart-legend").textContent, /无观测|OAuth|Cowork|学校 · 7 天|7 天额度池/);
-  assert.equal(must(an, ".glance-caption").textContent, "近 7 天 · 4 条池线 · 134 个样本 · 周池 0 次重置 · 5 小时池 0 次重置");
+  assert.doesNotMatch(must(an, ".chart-legend").textContent, /无观测|OAuth|Cowork|机构 · 7 天|其他 7 天额度/);
+  assert.equal(must(an, ".glance-caption").textContent, "近 7 天 · 4 条线 · 134 次读数 · 7 天额度重置 0 次 · 5 小时额度重置 0 次");
 });
 
 test("the caption counts only drawn pools and their resets, including after an account click", async t => {
@@ -2187,19 +2391,19 @@ test("the caption counts only drawn pools and their resets, including after an a
     ctx.filterState.quotaProvider = filter ?? "all";
     const slot = get(id);
     mount(t, renderQuotaHistoryChart, slot, ctx);
-    return must(slot, ".glance-caption").textContent.match(/周池.*次重置|5 小时池.*次重置/)?.[0];
+    return must(slot, ".glance-caption").textContent.match(/7 天额度重置.*次|5 小时额度重置.*次/)?.[0];
   };
-  assert.equal(resets("an-r2a"), "周池 1 次重置 · 5 小时池 2 次重置");
-  assert.equal(resets("gg-r2a"), "5 小时池 1 次重置");
-  assert.equal(resets("ov-r2a"), "周池 2 次重置");
-  assert.equal(resets("ov-r2a", "anthropic"), "周池 1 次重置");
+  assert.equal(resets("an-r2a"), "7 天额度重置 1 次 · 5 小时额度重置 2 次");
+  assert.equal(resets("gg-r2a"), "5 小时额度重置 1 次");
+  assert.equal(resets("ov-r2a"), "7 天额度重置 2 次");
+  assert.equal(resets("ov-r2a", "anthropic"), "7 天额度重置 1 次");
   assert.equal(resets("ov-r2a", "google"), undefined);
-  assert.equal(resets("ov-r2a", "openai"), "周池 1 次重置");
+  assert.equal(resets("ov-r2a", "openai"), "7 天额度重置 1 次");
   const an = get("an-r2a");
   fire(must(an, '[data-filter="school"]'), "click");
-  assert.equal(must(an, ".glance-caption").textContent, "近 1 天 · 1 条池线 · 4 个样本 · 5 小时池 2 次重置");
+  assert.equal(must(an, ".glance-caption").textContent, "近 24 小时 · 1 条线 · 4 次读数 · 5 小时额度重置 2 次");
   fire(must(an, '[data-filter="personal"]'), "click");
-  assert.equal(must(an, ".glance-caption").textContent, "近 1 天 · 1 条池线 · 3 个样本 · 周池 1 次重置");
+  assert.equal(must(an, ".glance-caption").textContent, "近 24 小时 · 1 条线 · 3 次读数 · 7 天额度重置 1 次");
 });
 
 test("an inactive model after reset does not invent full quota or erase the earlier real cycle", async t => {
@@ -2253,7 +2457,7 @@ test("Google's unchanged endpoints show the balance only within one cycle or an 
   assert.match(conflict, /冲突/);
   assert.doesNotMatch(conflict, /65\.78%|持平/);
   assert.match(show(a, sample(400, null, null, { gap: "missing" }), { ...b, usedPercent: 42.22 }),
-    /缺采 65\.78→57\.78%.*降8\.00点/);
+    /没有读数，前后从 65\.78% 降到 57\.78%/);
 });
 
 test("idle Google pools are not retired by another instance or joined across a whole short window", async t => {
@@ -2293,7 +2497,7 @@ test("a model that became inactive after an active zero no longer promises a ful
     assert.match(frame.getAttribute("aria-valuetext"), /Fable 100%/);
     fire(frame, "keydown", { key: "End" });
     assert.match(frame.getAttribute("aria-valuetext"), /Fable 未生效/);
-    assert.match(must(slot, ".glance-caption").textContent, /1 个样本/);
+    assert.match(must(slot, ".glance-caption").textContent, /1 次读数/);
   }
 });
 
@@ -2328,7 +2532,7 @@ test("a retired Google pool keeps its real zero through its last observation, " 
     mount(t, renderQuotaHistoryChart, slot, ctx);
     const frame = plot(slot), labels = slot.querySelectorAll(".ts-chart-key").map(el => el.textContent);
     assert.equal(new Set(labels).size, labels.length);
-    assert.match(labels.join(" "), /历史/);
+    assert.match(labels.join(" "), /以前的记录 \d\d\/\d\d/);
     fire(frame, "keydown", { key: "Home" });
     assert.match(frame.getAttribute("aria-valuetext"), / 0%/);
     fire(frame, "keydown", { key: "End" });
@@ -2361,7 +2565,7 @@ test("a Google window that returns after another one stops at its last zero and 
     assert.equal(must(slot, ".ts-quota-gap-detail").hidden, true);
     fire(frame, "keydown", { key: "ArrowLeft" });
     assert.match(frame.getAttribute("aria-valuetext"), /18:45.* 0%/);
-    assert.match(must(slot, ".glance-caption").textContent, /2 条池线 · 4 个样本 · 周池 0 次重置/);
+    assert.match(must(slot, ".glance-caption").textContent, /2 条线 · 4 次读数 · 7 天额度重置 0 次/);
     assert.match(must(slot, ".quota-history-line").getAttribute("d"), / H890\.63$/);
     assert.equal(must(slot, ".history-singletons").children.length, 2);
   }
@@ -2376,8 +2580,8 @@ test("a Google check with only a missing percentage still ends the absent window
     const frame = plot(slot);
     fire(frame, "pointermove", { clientX: 10 + frame.clientWidth, pointerType: "mouse" });
     assert.doesNotMatch(frame.getAttribute("aria-valuetext"), /%/);
-    assert.match(must(slot, ".chart-legend").textContent, /历史/);
-    assert.match(must(slot, ".glance-caption").textContent, /1 条池线 · 2 个样本/);
+    assert.match(must(slot, ".chart-legend").textContent, /以前的记录/);
+    assert.match(must(slot, ".glance-caption").textContent, /1 条线 · 2 次读数/);
     assert.match(must(slot, ".quota-history-line").getAttribute("d"), / H890\.63$/);
     fire(frame, "keydown", { key: "End" });
     assert.match(frame.getAttribute("aria-valuetext"), /18:45.* 0%/);
@@ -2397,7 +2601,7 @@ test("a Google window present without a value stays distinct from an absent wind
     const slot = get(id);
     mount(t, renderQuotaHistoryChart, slot, ctx);
     assert.doesNotMatch(must(slot, ".chart-legend").textContent, /历史/);
-    assert.match(must(slot, ".ts-quota-gap-detail").textContent, /缺采 0→10%/);
+    assert.match(must(slot, ".ts-quota-gap-detail").textContent, /没有读数，前后从 0% 升到 10%/);
     const b = drawn().find(line => line.id === JSON.stringify(["google", "g", "b"]));
     assert.deepEqual(b.points.map(p => p.breakBefore), [false, false, false]);
     fire(plot(slot), "keydown", { key: "End" });
@@ -2471,30 +2675,30 @@ test("Google snapshot badge names the snapshot clock, while each live pool keeps
   const timeOf = name => plain(must(cellOf(name), ".v3-window-time").textContent);
   const labelOf = name => plain(must(cellOf(name), "a.v3-pool-link").getAttribute("aria-label"));
 
-  // header.asOf is the fresh snapshot time (19:00), not either pool's earlier checkedAt.
-  assert.equal(badge(), "快照 19:00");
-  assert.ok(must(root, ".card-head .source-badge").classList.contains("official"));
+  // header.asOf is the fresh snapshot time (19:00), not either pool's earlier checkedAt. That one is old: the head says so.
+  assert.equal(badge(), "缺新的 5 小时额度读数 · 快照 19:00");
+  assert.ok(must(root, ".card-head .source-badge").classList.contains("partial"));
   assert.doesNotMatch(root.textContent, /观测于/);
-  assert.equal(timeOf("Gemini Models"), "重置 12/13 20:15");
-  assert.equal(timeOf("另一时刻池"), "重置 12/13 21:40");
-  assert.doesNotMatch(timeOf("Gemini Models"), /19:00|17:22/);
+  assert.equal(timeOf("Gemini · 5 小时"), "重置 今天 20:15");
+  assert.equal(timeOf("另一时刻池"), "重置 今天 21:40");
+  assert.doesNotMatch(timeOf("Gemini · 5 小时"), /19:00|17:22/);
   assert.doesNotMatch(timeOf("另一时刻池"), /19:00|18:04/);
-  assert.match(labelOf("Gemini Models"), /剩余 上次 68%.*下次重置 12\/13 20:15 · .*查看额度明细/);
-  assert.match(labelOf("另一时刻池"), /剩余 上次 45%.*下次重置 12\/13 21:40 · .*查看额度明细/);
+  assert.match(labelOf("Gemini · 5 小时"), /剩余 上次 68%.*下次重置 今天 20:15 · .*查看额度明细/);
+  assert.match(labelOf("另一时刻池"), /剩余 上次 45%.*下次重置 今天 21:40 · .*查看额度明细/);
 
   // Re-stamping the snapshot moves only the badge; the pool keeps its own reading time.
   ctx.agObs.header = { ...ctx.agObs.header, asOf: "2026-12-13T18:47:00Z" };
   view.render("store");
-  assert.equal(badge(), "快照 18:47");
-  assert.equal(timeOf("Gemini Models"), "重置 12/13 20:15");
+  assert.equal(badge(), "缺新的 5 小时额度读数 · 快照 18:47");
+  assert.equal(timeOf("Gemini · 5 小时"), "重置 今天 20:15");
   ctx.agObs.header = { ...ctx.agObs.header, refreshState: "failed" };
   view.render("store");
-  assert.equal(badge(), "更新失败 · 快照 18:47");
+  assert.equal(badge(), "更新失败 · 缺新的 5 小时额度读数 · 快照 18:47");
   assert.ok(must(root, ".card-head .source-badge").classList.contains("warning"));
-  assert.equal(timeOf("Gemini Models"), "重置 12/13 20:15");
+  assert.equal(timeOf("Gemini · 5 小时"), "重置 今天 20:15");
   ctx.agObs.header = { ...ctx.agObs.header, refreshState: "ready", coverage: "partial" };
   view.render("store");
-  assert.equal(badge(), "快照 18:47 · 部分覆盖");
+  assert.equal(badge(), "缺新的 5 小时额度读数 · 部分读数 · 快照 18:47");
 
   // The refresh control and its pending accessibility state survive the header wording change.
   const legacy = doc.createElement("button");
@@ -2563,7 +2767,7 @@ test("Google pool times keep cross-day dates, 0% is a reading like any other, an
   const timeOf = name => plain(must(cellOf(name), ".v3-window-time").textContent);
   const labelOf = name => plain(must(cellOf(name), "a.v3-pool-link").getAttribute("aria-label"));
 
-  assert.equal(badge(), "快照 19:00");
+  assert.equal(badge(), "缺 Gemini 额度读数 · 快照 19:00");
   assert.equal(root.querySelectorAll(".v3-cell").length, 6);
   assert.equal(must(root, ".v3-gg-grid").getAttribute("data-count"), "6");
   const valueOf = name => plain(must(cellOf(name), ".v3-window-value strong").textContent);
@@ -2571,13 +2775,13 @@ test("Google pool times keep cross-day dates, 0% is a reading like any other, an
 
   // Nothing left is a current reading, with its reset and its own time on one line.
   assert.equal(valueOf("Zero pool"), "0%");
-  assert.equal(timeOf("Zero pool"), "重置 12/14 01:30 · 读数 18:58");
+  assert.equal(timeOf("Zero pool"), "重置 明天 01:30 · 读数 18:58");
   assert.match(must(cellOf("Zero pool"), '[data-state="live"]').getAttribute("aria-label"), /剩余 0%，余量低/);
-  assert.match(labelOf("Zero pool"), /剩余 0%.*下次重置 12\/14 01:30 · 读数 18:58 · 查看额度明细/);
+  assert.match(labelOf("Zero pool"), /剩余 0%.*下次重置 明天 01:30 · 读数 18:58 · 查看额度明细/);
 
   // A reading of yesterday is the last one, by its date. The same for one that has just grown old, and for another instance.
-  for (const [name, value, reset] of [["Cross pool", "上次 0% · 12/12 23:55", "12/14 01:30"], ["Old pool", "上次 40% · 18:30", "12/13 20:00"],
-    ["Neighbour pool", "上次 33% · 16:15", "12/13 22:00"]]) {
+  for (const [name, value, reset] of [["Cross pool", "上次 0% · 12/12 23:55", "明天 01:30"], ["Old pool", "上次 40% · 18:30", "今天 20:00"],
+    ["Neighbour pool", "上次 33% · 16:15", "今天 22:00"]]) {
     assert.equal(cellOf(name).closest(".v3-past-pools"), null, name);
     assert.equal(cellOf(name).querySelector('[data-state="live"]'), null, name);
     assert.ok(cellOf(name).querySelector('[data-state="aged"]'), name);
@@ -2595,14 +2799,14 @@ test("Google pool times keep cross-day dates, 0% is a reading like any other, an
   // Two sources that disagree are named, with the last reading behind them.
   const disputed = must(cellOf("Disputed pool"), '.v3-window-time[data-state="gap"]');
   assert.equal(plain(disputed.textContent), "来源不一致 · 上次 44% · 18:40");
-  assert.match(plain(disputed.getAttribute("aria-label")), /来源不一致.*下次重置 12\/13 20:00/);
+  assert.match(plain(disputed.getAttribute("aria-label")), /来源不一致.*下次重置 今天 20:00/);
 
   // A snapshot generated on another day carries its date too; pool lines still use their own checkedAt.
   ctx.agObs.header = { ...ctx.agObs.header, asOf: "2026-12-12T18:30:00Z" };
   view.render("store");
-  assert.equal(badge(), "快照 12/12 18:30");
+  assert.equal(badge(), "缺 Gemini 额度读数 · 快照 12/12 18:30");
   assert.equal(valueOf("Cross pool"), "上次 0% · 12/12 23:55");
-  assert.equal(timeOf("Zero pool"), "重置 12/14 01:30 · 读数 18:58");
+  assert.equal(timeOf("Zero pool"), "重置 明天 01:30 · 读数 18:58");
   assert.equal(timeOf("Untimed pool"), "暂无读数");
 });
 
@@ -2734,4 +2938,190 @@ test("v3 overview aligned leading supplier missing first or last bucket leaves s
   fire(f, "keydown", { key: "End" });
   assert.equal(f.getAttribute("aria-valuetext"), click59Text);
   assert.equal(f.querySelector(".hover-crosshair.visible")?.getAttribute("x1"), "885.00");
+});
+
+test("cold-start loadingCoverage does not blank ready Anthropic/Google/OpenAI curves and updates OpenAI breaks in place", async t => {
+  const { ctx, get } = await fixture(t);
+  const quota = get("ov-r2a");
+  const at = mins => stamp(now + mins * minute);
+  let resolveCoverage;
+  const coverage = new Promise(resolve => { resolveCoverage = resolve; });
+  ctx.api = async path => {
+    assert.match(path, /quota\/sampling-coverage/);
+    return coverage;
+  };
+  ctx.rangeState.quotaData = [
+    {
+      provider: "openai", scopeKey: "verified-main", poolKey: "primary", reasons: [],
+      points: [-62, -61, -20, -10].map(m => ({ at: at(m), usedPercent: m < -25 ? 73 : 74, resetAt: at(125) })),
+    },
+    {
+      provider: "anthropic", scopeKey: "opaque-personal", poolKey: "weekly", reasons: [],
+      pool: { slot: "personal", scope: "weekly_all" },
+      points: [{ at: at(-50), usedPercent: 20, resetAt: at(1200) }, { at: at(-10), usedPercent: 22, resetAt: at(1200) }],
+    },
+    {
+      provider: "google", scopeKey: "opaque-google", poolKey: "weekly", reasons: [],
+      pool: { groupName: "Gemini Models", windowSeconds: 604800 },
+      points: [{ at: at(-50), usedPercent: 30, resetAt: at(1200) }, { at: at(-10), usedPercent: 31, resetAt: at(1200) }],
+    },
+  ];
+  mount(t, renderQuotaHistoryChart, quota, ctx);
+  // While sampling-coverage is still pending, all three ready curves must already be drawn (no blank preparing screen).
+  assert.doesNotMatch(quota.textContent, /正在核对额度历史/);
+  assert.ok(quota.querySelector('path[data-provider="anthropic"]'), "Anthropic curve must not be blocked by OpenAI coverage");
+  assert.ok(quota.querySelector('path[data-provider="google"]'), "Google curve must not be blocked by OpenAI coverage");
+  const beforeOpenAi = quota.querySelector('path[data-provider="openai"]');
+  assert.ok(beforeOpenAi);
+  assert.equal((beforeOpenAi.getAttribute("d").match(/M/g) || []).length, 1);
+  assert.match(must(quota, ".glance-caption").textContent, /正在核对停机记录/);
+
+  // Once sampling-coverage resolves, OpenAI updates in place with the service break and clears the note.
+  resolveCoverage({ gaps: [{ start: at(-60), end: at(-21), state: "service_not_running" }] });
+  await new Promise(resolve => setImmediate(resolve));
+  const afterOpenAi = quota.querySelector('path[data-provider="openai"]');
+  assert.equal((afterOpenAi.getAttribute("d").match(/M/g) || []).length, 2);
+  assert.doesNotMatch(must(quota, ".glance-caption").textContent, /正在核对停机记录/);
+});
+
+test("A4: shared Claude pools stay active at 0% after reset and inactive 0% recovers when active 0% follows in the same round", async t => {
+  const { ctx, get } = await fixture(t);
+  const at = mins => stamp(now - mins * minute);
+  // Case 1: weekly_all shared pool has active usage, resets, then reports idle 0% with gap:"inactive" -> must show 100%, not 未生效.
+  ctx.rangeState.quotaData = [{
+    provider: "anthropic", scopeKey: "p", poolKey: "weekly",
+    pool: { slot: "personal", scope: "weekly_all" },
+    points: [
+      { at: at(180), usedPercent: 40, resetAt: at(120), gap: null },
+      { at: at(110), usedPercent: 0, resetAt: at(-5000), gap: "inactive", reset: true },
+      { at: at(10), usedPercent: 0, resetAt: at(-5000), gap: "inactive" },
+    ],
+  }];
+  for (const id of ["ov-r2a", "an-r2a"]) {
+    const slot = get(id);
+    mount(t, renderQuotaHistoryChart, slot, ctx);
+    const frame = plot(slot);
+    fire(frame, "keydown", { key: "End" });
+    assert.match(frame.getAttribute("aria-valuetext"), /100%/);
+    assert.doesNotMatch(frame.getAttribute("aria-valuetext"), /未生效/);
+  }
+
+  // Case 2: non-shared scoped pool starts with inactive 0%, then reports active 0% (gap: null) in the same round -> earlier 0% recovers.
+  ctx.rangeState.quotaData = [{
+    provider: "anthropic", scopeKey: "p", poolKey: "fable",
+    pool: { slot: "personal", scope: "weekly_scoped", model: "fable" },
+    points: [
+      { at: at(60), usedPercent: 0, resetAt: at(-5000), gap: "inactive" },
+      { at: at(30), usedPercent: 0, resetAt: at(-5000), gap: null },
+    ],
+  }];
+  const an = get("an-r2a");
+  mount(t, renderQuotaHistoryChart, an, ctx);
+  const frame = plot(an);
+  fire(frame, "keydown", { key: "Home" });
+  assert.match(frame.getAttribute("aria-valuetext"), /Fable 100%/);
+  assert.doesNotMatch(frame.getAttribute("aria-valuetext"), /未生效/);
+  assert.match(must(an, ".glance-caption").textContent, /2 次读数/);
+});
+
+test("B6b: Claude long pause over 1 hour with changed usage breaks and reports 缺采 while flat same-cycle stays solid", async t => {
+  const { ctx, get } = await fixture(t);
+  const slot = get("an-r2a");
+  const at = mins => stamp(now - mins * minute);
+  const future = stamp(now + day);
+  const showMid = points => {
+    ctx.rangeState.quotaData = [{
+      provider: "anthropic", scopeKey: "p", poolKey: "weekly",
+      pool: { slot: "personal", scope: "weekly_all" },
+      // Give both ends a short run. The renderer draws lone samples as dots.
+      points: [{ ...points[0], at: at(601) }, ...points, { ...points[1], at: at(119) }],
+    }];
+    mount(t, renderQuotaHistoryChart, slot, ctx);
+    const frame = plot(slot);
+    // Midpoint between now-600m and now-120m is now-360m (75% of 24h window).
+    fire(frame, "pointermove", { clientX: 10 + frame.clientWidth * 0.75, pointerType: "mouse" });
+    return {
+      text: frame.getAttribute("aria-valuetext"),
+      segments: (must(slot, 'path[data-provider="personal"]').getAttribute("d").match(/M/g) || []).length,
+    };
+  };
+  // Changed usage (20% -> 45%) across an 8h pause (with 120s reset rounding): breaks line and reports 缺采 with endpoints.
+  const changed = showMid([
+    { at: at(600), usedPercent: 20, resetAt: future, gap: null },
+    { at: at(120), usedPercent: 45, resetAt: stamp(now + day + 120000), gap: null },
+  ]);
+  assert.equal(changed.segments, 2);
+  assert.match(changed.text, /缺采/);
+  assert.match(changed.text, /前后从 80% 降到 55%/);
+
+  // Flat unchanged usage (20% -> 20%) across the same 8h pause within the same cycle: stays solid and reports 80%.
+  const flat = showMid([
+    { at: at(600), usedPercent: 20, resetAt: future, gap: null },
+    { at: at(120), usedPercent: 20, resetAt: stamp(now + day + 120000), gap: null },
+  ]);
+  assert.equal(flat.segments, 1);
+  assert.match(flat.text, /80%/);
+  assert.doesNotMatch(flat.text, /缺采/);
+});
+
+// The context of the pages works these out itself; here they are given.
+const given = (ctx, values) => { for (const [key, value] of Object.entries(values)) Object.defineProperty(ctx, key, { value, configurable: true }); };
+
+test("a limit whose other limit leaves less says so, and the cards of Google have the colour of what is left", async t => {
+  const { ctx, get } = await fixture(t);
+  const { createGoogleVariantView } = await import(new URL("provider-views.js", v3));
+  const figure = (kind, minutes, left) => ({ id: "google.gemini." + kind, provider: "google", slot: "gemini", account: "a", minutes, left, state: "current",
+    readAt: stamp(now - minute), resetsAt: stamp(now + hour) });
+  const rows = [figure("7d", 10080, 3.6), figure("5h", 300, 95.8)], worth = { "7d": [204e6, 57e8], "5h": [1317e6, 1375e6] };
+  let same = true;
+  given(ctx, { figures: { all: () => rows, get: id => rows.find(row => row.id === id) ?? null }, conversions: { awaited: () => false,
+    of: row => { const [leftTokens, roundTokens] = worth[row?.id.split(".").at(-1)] ?? []; return leftTokens && { leftTokens, roundTokens, remainingPercent: row.left, same, models: [] }; } } });
+  const view = mount(t, createGoogleVariantView, get("google-view"), ctx);
+  view.render("mount");
+  const cards = () => get("gg-r1a").querySelectorAll(".v3-estimate article");
+  const [week, session] = cards();
+  assert.match(session.textContent, /约 13\.17 亿[\s\S]*眼下受 7 天额度限制，最多约 2\.04 亿/);
+  assert.doesNotMatch(week.textContent, /眼下受/);
+  assert.match(week.getAttribute("style"), /--warning/);
+  assert.match(session.getAttribute("style"), /--accent/);
+  same = false;
+  view.render("store");
+  assert.doesNotMatch(get("gg-r1a").textContent, /眼下受/, "an older conversion does not say what counts now");
+  same = true;
+  rows[0].state = "last";
+  view.render("store");
+  assert.doesNotMatch(get("gg-r1a").textContent, /眼下受/, "nor does an old reading");
+});
+
+test("the heads of the cards warn of what these cards lack, by name, and of nothing else", async t => {
+  const { ctx, get } = await fixture(t);
+  const { createAnthropicVariantView } = await import(new URL("provider-views.js", v3));
+  const figure = (id, minutes, state = "current") => ({ id, provider: "anthropic", slot: id.split(".")[1], account: "a", minutes, left: 40, state,
+    readAt: stamp(now - minute), resetsAt: stamp(now + hour) });
+  const rows = [figure("claude.school.5h", 300), figure("claude.personal.7d", 10080)];
+  given(ctx, { figures: { all: () => rows, get: id => rows.find(row => row.id === id) ?? null } });
+  for (const account of ctx.schemeB.accounts) Object.assign(account, { state: "partial", reasons: ["history_truncated", "pool_unavailable"] });
+  const view = mount(t, createAnthropicVariantView, get("anthropic-view"), ctx);
+  const head = id => { const badge = must(get(id), ".card-head .source-badge"); return [plain(badge.textContent), badge.classList.contains("partial")]; };
+  view.render("mount");
+  assert.deepEqual(head("an-r1a"), ["更新于 19:00", false]);
+  assert.deepEqual(head("an-r1b"), ["更新于 19:00 · 没有 5 小时读数", false]);
+  rows[1].state = "last";
+  for (const account of ctx.schemeB.accounts) account.reasons = ["collector_lag"];
+  view.render("store");
+  assert.deepEqual(head("an-r1a"), ["还有记录没读完 · 19:00", true]);
+  assert.deepEqual(head("an-r1b"), ["缺新的 7 天额度读数、还有记录没读完 · 19:00", true]);
+});
+
+test("a number of an account that is clicked brings the tables of that account", async t => {
+  const { ctx, get } = await fixture(t);
+  const { createAnthropicVariantView } = await import(new URL("provider-views.js", v3));
+  const root = get("anthropic-view"), told = [], pass = root.dispatchEvent.bind(root);
+  root.dispatchEvent = event => event.type === "tokenscope:claude-account" ? (told.push(event.detail), event.detail.settled(true), true) : pass(event);
+  mount(t, createAnthropicVariantView, root, ctx).render("mount");
+  for (const slot of ["school", "personal"]) {
+    const link = must(root, `[data-v3-card="anthropic:${slot}:opus"] .v3-basis`);
+    assert.equal(fire(link, "click").defaultPrevented, false);
+    assert.deepEqual([told.at(-1)?.slot, told.at(-1)?.target], [slot, "#claude-pools"]);
+  }
 });

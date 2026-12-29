@@ -15,11 +15,13 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.FileProviders;
 using Microsoft.Extensions.Logging;
 using TokenScope.Core.Analytics;
+using TokenScope.Core.ClaudeCode;
 using TokenScope.Core.Collectors;
 using TokenScope.Core.Configuration;
 using TokenScope.Core.Contracts;
 using TokenScope.Core.Diagnostics;
 using TokenScope.Core.Domain;
+using TokenScope.Core.Harnesses;
 using TokenScope.Core.History;
 using TokenScope.Core.Monitoring;
 using TokenScope.Core.OpenTelemetry;
@@ -45,6 +47,22 @@ public sealed partial class LocalDashboardHost : IAsyncDisposable
     private readonly CodexCollector _collector;
     private CodexSpeedMonitor? _codexSpeed;
     public void AttachCodexSpeed(CodexSpeedMonitor monitor) => _codexSpeed = monitor;
+    private sealed record AttachedHarnessServices(
+        IHarnessUsageStore? UsageStore,
+        HarnessDiscoveryService? DiscoveryService);
+    private AttachedHarnessServices _attachedHarnessServices = new(null, null);
+    public void AttachHarnessServices(
+        IHarnessUsageStore? usageStore,
+        HarnessDiscoveryService? discoveryService = null)
+    {
+        Volatile.Write(
+            ref _attachedHarnessServices,
+            new AttachedHarnessServices(usageStore, discoveryService));
+        // A previous run's active registration cannot prove this run is collecting usage.
+        _repository.CurrentHarnessCoverage = discoveryService is null
+            ? null
+            : () => discoveryService.CurrentDedupContext;
+    }
     private readonly SettingsStore _settings;
     private readonly CodexProcessMonitor _processMonitor;
     private readonly CodexOtelRuntime? _otelRuntime;
@@ -113,10 +131,15 @@ public sealed partial class LocalDashboardHost : IAsyncDisposable
     private int _contentAnalyticsCachedCaptureEnabled = -1;
     private ContentRetentionRuntimeStatus _contentRetentionStatus =
         new("not_started", null, 0, "保留任务尚未运行。");
+    private readonly object _lifecycleGate = new();
     private CancellationTokenSource? _retentionLoopCancellation;
     private Task? _retentionLoopTask;
     private CancellationTokenSource? _idleResourceReleaseCancellation;
     private Task? _idleResourceReleaseTask;
+    private long _idleResourceReleaseGeneration;
+    private long _hostGeneration;
+    private long _activeHostGeneration;
+    private long _latestActivityHostGeneration;
     private int _activeDashboardEventStreams;
     private int _activeDashboardRequests;
     private long _dashboardActivityVersion;
@@ -410,11 +433,6 @@ public sealed partial class LocalDashboardHost : IAsyncDisposable
 
     public void StartContentRetentionMaintenance(TimeSpan? initialDelay = null)
     {
-        if (_retentionLoopTask is not null)
-        {
-            return;
-        }
-
         var resolvedInitialDelay = initialDelay ?? TimeSpan.FromSeconds(1);
         if (resolvedInitialDelay < TimeSpan.Zero
             || resolvedInitialDelay > TimeSpan.FromHours(1))
@@ -422,10 +440,18 @@ public sealed partial class LocalDashboardHost : IAsyncDisposable
             throw new ArgumentOutOfRangeException(nameof(initialDelay));
         }
 
-        _retentionLoopCancellation = new CancellationTokenSource();
-        _retentionLoopTask = RunContentRetentionLoopAsync(
-            resolvedInitialDelay,
-            _retentionLoopCancellation.Token);
+        lock (_lifecycleGate)
+        {
+            if (_retentionLoopTask is not null)
+            {
+                return;
+            }
+
+            _retentionLoopCancellation = new CancellationTokenSource();
+            _retentionLoopTask = RunContentRetentionLoopAsync(
+                resolvedInitialDelay,
+                _retentionLoopCancellation.Token);
+        }
     }
 
     public async Task StartAsync(CancellationToken cancellationToken = default)
@@ -435,33 +461,60 @@ public sealed partial class LocalDashboardHost : IAsyncDisposable
             return;
         }
 
-        if (!Directory.Exists(_webRoot))
-        {
-            throw new DirectoryNotFoundException(_webRoot);
-        }
-
-        if (_preferredPort is not { } preferredPort)
-        {
-            await StartOnPortAsync(0, cancellationToken);
-            return;
-        }
-
         try
         {
-            await StartOnPortAsync(preferredPort, cancellationToken);
-            return;
-        }
-        catch (Exception exception) when (IsAddressAlreadyInUse(exception))
-        {
-            // Another program answers there now, or Windows has set the port aside.
-        }
+            if (!Directory.Exists(_webRoot))
+            {
+                throw new DirectoryNotFoundException(_webRoot);
+            }
 
-        if (_continuesAddress && await StartOnKeptPortAsync(cancellationToken))
-        {
-            return;
-        }
+            if (_preferredPort is not { } preferredPort)
+            {
+                await StartOnPortAsync(0, cancellationToken);
+                return;
+            }
 
-        await StartOnPortAsync(0, cancellationToken);
+            try
+            {
+                await StartOnPortAsync(preferredPort, cancellationToken);
+                return;
+            }
+            catch (Exception exception) when (IsAddressAlreadyInUse(exception))
+            {
+                // Another program answers there now, or Windows has set the port aside.
+            }
+
+            if (_continuesAddress && await StartOnKeptPortAsync(cancellationToken))
+            {
+                return;
+            }
+
+            await StartOnPortAsync(0, cancellationToken);
+        }
+        catch
+        {
+            // Startup failed after every port fallback: stop any host-owned Claude
+            // signal loop before releasing the pools it could otherwise reopen.
+            try
+            {
+                await StopClaudeQuotaSignalsAsync();
+            }
+            catch
+            {
+                // Preserve the startup failure while still releasing managed pools.
+            }
+            finally
+            {
+                // If the loop did not finish within Stop's wait, keep the pools until
+                // DisposeAsync can await its actual exit before clearing them.
+                if (!HasRunningClaudeQuotaSignalTask)
+                {
+                    ClearManagedConnectionPoolsBestEffort();
+                }
+            }
+
+            throw;
+        }
     }
 
     private async Task StartOnPortAsync(
@@ -484,6 +537,8 @@ public sealed partial class LocalDashboardHost : IAsyncDisposable
         var app = builder.Build();
         var dashboardLifetimeCancellation = new CancellationTokenSource();
         _sharedReadLifetime = dashboardLifetimeCancellation.Token;
+        var hostGeneration = Interlocked.Increment(ref _hostGeneration);
+        var harnessRescanLifecycle = BeginHarnessRescanGeneration(dashboardLifetimeCancellation.Token);
         app.Use(
             async (context, next) =>
             {
@@ -531,7 +586,7 @@ public sealed partial class LocalDashboardHost : IAsyncDisposable
                     return;
                 }
 
-                BeginDashboardActivity(isEventStream: false);
+                BeginDashboardActivity(isEventStream: false, hostGeneration);
                 using var measurement = _runtimeMetrics.Measure("dashboard.api.request");
                 try
                 {
@@ -553,7 +608,7 @@ public sealed partial class LocalDashboardHost : IAsyncDisposable
                 }
                 finally
                 {
-                    EndDashboardActivity(isEventStream: false);
+                    EndDashboardActivity(isEventStream: false, hostGeneration);
                 }
             });
 
@@ -594,10 +649,12 @@ public sealed partial class LocalDashboardHost : IAsyncDisposable
         MapClaudeSchemeBEndpoints(app);
         MapAntigravityObservationEndpoints(app);
         MapOverviewEndpoints(app);
+        MapUnifiedForecastEndpoints(app);
         MapRateLimitObservationEndpoints(app);
         MapCodexResponseLedgerEndpoints(app);
         MapTodaySubagentEndpoints(app);
         MapReliabilityEndpoints(app);
+        MapHarnessEndpoints(app, harnessRescanLifecycle);
         app.MapGet(
             "/api/v1/health",
             async (CancellationToken token) =>
@@ -1758,9 +1815,6 @@ public sealed partial class LocalDashboardHost : IAsyncDisposable
                 throw new InvalidOperationException("Local dashboard address was not assigned.");
             }
 
-            _application = app;
-            _dashboardLifetimeCancellation = dashboardLifetimeCancellation;
-            BaseUri = new Uri(address.EndsWith('/') ? address : address + "/");
             if (_ownsSessionTitleMaintenance)
             {
                 await _sessionTitleMaintenance.RefreshNowAsync(
@@ -1769,12 +1823,24 @@ public sealed partial class LocalDashboardHost : IAsyncDisposable
             }
 
             await _repository.RecordServingLedgerAsync(cancellationToken);
-            StartContentRetentionMaintenance();
+            var assignedBaseUri = new Uri(address.EndsWith('/') ? address : address + "/");
             StartAntigravityObservations(_repository.DatabaseDirectory, _snapshotRevisions);
-            _quotaCalibrationTask = RunQuotaCalibrationAsync(dashboardLifetimeCancellation.Token);
+            StartContentRetentionMaintenance();
+            await ResumeHostOwnedClaudeQuotaSignalLoopAsync(cancellationToken);
+            StartUnifiedForecastWorkers();
+            var quotaCalibrationTask = RunQuotaCalibrationAsync(dashboardLifetimeCancellation.Token);
+            lock (_lifecycleGate)
+            {
+                _application = app;
+                _dashboardLifetimeCancellation = dashboardLifetimeCancellation;
+                _quotaCalibrationTask = quotaCalibrationTask;
+                _activeHostGeneration = hostGeneration;
+                BaseUri = assignedBaseUri;
+            }
         }
         catch
         {
+            AbortHarnessRescanGeneration(harnessRescanLifecycle);
             await dashboardLifetimeCancellation.CancelAsync();
             try
             {
@@ -1806,98 +1872,279 @@ public sealed partial class LocalDashboardHost : IAsyncDisposable
                 // Preserve the original startup failure for diagnosis.
             }
 
-            _application = null;
-            _dashboardLifetimeCancellation = null;
-            BaseUri = null;
+            Task? failedQuotaTask = null;
+            lock (_lifecycleGate)
+            {
+                if (ReferenceEquals(_application, app))
+                {
+                    _application = null;
+                    _dashboardLifetimeCancellation = null;
+                    failedQuotaTask = _quotaCalibrationTask;
+                    _quotaCalibrationTask = null;
+                    if (_activeHostGeneration == hostGeneration)
+                    {
+                        _activeHostGeneration = 0;
+                    }
+
+                    BaseUri = null;
+                }
+            }
+
+            if (failedQuotaTask is not null)
+            {
+                try
+                {
+                    await failedQuotaTask;
+                }
+                catch
+                {
+                    // Preserve the original startup failure for diagnosis.
+                }
+            }
+
+            await CancelIdleResourceReleaseAsync(hostGeneration);
+            await DrainHarnessRescanLifecycleAsync(harnessRescanLifecycle, CancellationToken.None);
             dashboardLifetimeCancellation.Dispose();
-            await CloseClaudeLedgerAsync();
+            try
+            {
+                if (_ownsSessionTitleMaintenance)
+                {
+                    await _sessionTitleMaintenance.DisposeAsync();
+                }
+            }
+            catch
+            {
+                // Preserve the attempt's failure so an address-in-use fallback can proceed.
+            }
+
+            try
+            {
+                await CloseClaudeLedgerAsync();
+            }
+            catch
+            {
+                // Preserve the attempt's failure so an address-in-use fallback can proceed.
+            }
+
             throw;
         }
     }
 
     public async Task StopAsync(CancellationToken cancellationToken = default)
     {
-        await CancelIdleResourceReleaseAsync();
-        if (_retentionLoopCancellation is not null)
-        {
-            await _retentionLoopCancellation.CancelAsync();
-            if (_retentionLoopTask is not null)
-            {
-                try
-                {
-                    await _retentionLoopTask;
-                }
-                catch (OperationCanceledException)
-                {
-                }
-            }
-
-            _retentionLoopCancellation.Dispose();
-            _retentionLoopCancellation = null;
-            _retentionLoopTask = null;
-        }
-
-        var application = _application;
-        var dashboardLifetimeCancellation = _dashboardLifetimeCancellation;
-        _application = null;
-        _dashboardLifetimeCancellation = null;
-        BaseUri = null;
-        if (application is null && dashboardLifetimeCancellation is null)
-        {
-            return;
-        }
-
         try
         {
-            await StopAntigravityObservationsAsync();
-            if (dashboardLifetimeCancellation is not null)
+            // Close this host generation's harness rescan gate and snapshot every per-generation
+            // background task/handle (including idle resource release) BEFORE clearing BaseUri or
+            // awaiting any teardown work, so an overlapping StartAsync cannot have its tasks or
+            // newly scheduled idle resource release awaited or canceled by this StopAsync.
+            var harnessRescanLifecycle = DetachHarnessRescanLifecycleForShutdown();
+            CancellationTokenSource? retentionLoopCancellation;
+            Task? retentionLoopTask;
+            WebApplication? application;
+            CancellationTokenSource? dashboardLifetimeCancellation;
+            Task? quotaCalibrationTask;
+            AntigravityObservationGeneration? agObservations;
+            CancellationTokenSource? initialIdleReleaseCancellation;
+            Task? initialIdleReleaseTask;
+            long stoppedGeneration;
+            lock (_lifecycleGate)
             {
-                await dashboardLifetimeCancellation.CancelAsync();
-                if (_quotaCalibrationTask is { } task)
-                {
-                    await task;
-                    _quotaCalibrationTask = null;
-                }
+                retentionLoopCancellation = _retentionLoopCancellation;
+                retentionLoopTask = _retentionLoopTask;
+                _retentionLoopCancellation = null;
+                _retentionLoopTask = null;
 
-                // It runs on the host's token, not on a request. Let it leave the database first.
-                await _forecastReads.DrainAsync(SharedReadDrainLimit);
+                application = _application;
+                dashboardLifetimeCancellation = _dashboardLifetimeCancellation;
+                quotaCalibrationTask = _quotaCalibrationTask;
+                _application = null;
+                _dashboardLifetimeCancellation = null;
+                _quotaCalibrationTask = null;
+
+                stoppedGeneration = _activeHostGeneration;
+                _activeHostGeneration = 0;
+
+                agObservations = DetachAntigravityObservationsLocked();
+                (initialIdleReleaseCancellation, initialIdleReleaseTask) =
+                    DetachIdleResourceRelease(stoppedGeneration);
+                BaseUri = null;
             }
 
-            if (application is not null)
+            await CancelDetachedIdleResourceReleaseAsync(
+                initialIdleReleaseCancellation,
+                initialIdleReleaseTask);
+            if (retentionLoopCancellation is not null)
             {
-                await application.StopAsync(cancellationToken);
+                await retentionLoopCancellation.CancelAsync();
+                if (retentionLoopTask is not null)
+                {
+                    try
+                    {
+                        await retentionLoopTask;
+                    }
+                    catch (OperationCanceledException)
+                    {
+                    }
+                }
+
+                retentionLoopCancellation.Dispose();
+            }
+
+            if (application is null && dashboardLifetimeCancellation is null)
+            {
+                await StopAntigravityObservationsAsync(agObservations);
+                await DrainHarnessRescanLifecycleAsync(harnessRescanLifecycle, cancellationToken);
+                return;
+            }
+
+            try
+            {
+                await StopAntigravityObservationsAsync(agObservations);
+                if (dashboardLifetimeCancellation is not null)
+                {
+                    await dashboardLifetimeCancellation.CancelAsync();
+                    if (quotaCalibrationTask is not null)
+                    {
+                        await quotaCalibrationTask;
+                    }
+
+                    // It runs on the host's token, not on a request. Let it leave the database first.
+                    await _forecastReads.DrainAsync(SharedReadDrainLimit);
+                    await DrainUnifiedForecastReadsAsync();
+                }
+
+                if (application is not null)
+                {
+                    await application.StopAsync(cancellationToken);
+                }
+            }
+            finally
+            {
+                await DrainHarnessRescanLifecycleAsync(harnessRescanLifecycle, cancellationToken);
+                _t3CodeAnalytics.KeepLastTurns(_repository.DatabaseDirectory, ending: true);
+                _overviewSnapshots?.Quota.Keep(ending: true);
+                if (_ownsSessionTitleMaintenance)
+                {
+                    await _sessionTitleMaintenance.DisposeAsync();
+                }
+
+                await CloseClaudeLedgerAsync();
+                if (application is not null)
+                {
+                    await application.DisposeAsync();
+                }
+
+                dashboardLifetimeCancellation?.Dispose();
+                await CancelIdleResourceReleaseAsync(stoppedGeneration);
             }
         }
         finally
         {
-            _t3CodeAnalytics.KeepLastTurns(_repository.DatabaseDirectory, ending: true);
-            _overviewSnapshots?.Quota.Keep(ending: true);
-            await CloseClaudeLedgerAsync();
-            if (application is not null)
+            try
             {
-                await application.DisposeAsync();
+                // Stop and await the host-owned Claude signal loop before the final
+                // pool clear so no later pass can reopen the signal store.
+                await StopClaudeQuotaSignalsAsync();
             }
-
-            dashboardLifetimeCancellation?.Dispose();
-            await CancelIdleResourceReleaseAsync();
+            catch
+            {
+                // Preserve an earlier stop failure while still releasing pools.
+            }
+            finally
+            {
+                // A timed-out loop keeps the pools until DisposeAsync awaits its exit.
+                if (!HasRunningClaudeQuotaSignalTask)
+                {
+                    ClearManagedConnectionPoolsBestEffort();
+                }
+            }
         }
     }
 
     public async ValueTask DisposeAsync()
     {
-        await StopAsync();
-        await StopClaudeQuotaSignalsAsync();
-        _collector.DataChanged -= HandleCollectorDataChanged;
-        _sessionTitleMaintenance.TitlesChanged -=
-            HandleSessionTitlesChanged;
-        if (_ownsSessionTitleMaintenance)
+        try
         {
-            await _sessionTitleMaintenance.DisposeAsync();
+            await StopAsync();
+            _collector.DataChanged -= HandleCollectorDataChanged;
+            _sessionTitleMaintenance.TitlesChanged -=
+                HandleSessionTitlesChanged;
+            if (_ownsSessionTitleMaintenance)
+            {
+                await _sessionTitleMaintenance.DisposeAsync();
+            }
+
+            if (_ownsDashboardSnapshots)
+            {
+                await _dashboardSnapshots.StopAsync();
+            }
+        }
+        finally
+        {
+            try
+            {
+                await StopClaudeQuotaSignalsAsync();
+            }
+            catch
+            {
+                // Preserve the disposal failure while still releasing pools.
+            }
+            finally
+            {
+                // Wait for a loop that outlived Stop's timeout before the final pool clear.
+                await WaitForClaudeQuotaSignalExitAsync();
+                ClearManagedConnectionPoolsBestEffort();
+            }
+        }
+    }
+
+    private void ClearManagedConnectionPoolsBestEffort()
+    {
+        try
+        {
+            _repository.ClearIdleConnectionPool();
+        }
+        catch
+        {
+            // Shutdown cleanup is best-effort if a provider-specific pool trim fails.
         }
 
-        if (_ownsDashboardSnapshots)
+        var claudePath = _claudeAnalytics?.Store.DatabasePath ?? _claudeQuotaSignals?.Store.DatabasePath;
+        if (!string.IsNullOrWhiteSpace(claudePath))
         {
-            await _dashboardSnapshots.StopAsync();
+            try
+            {
+                ClaudeSchemeBService.ClearIdleConnectionPool(claudePath);
+            }
+            catch
+            {
+                // Shutdown cleanup is best-effort if a provider-specific pool trim fails.
+            }
+        }
+
+        if (_claudeAnalytics?.Store is { } claudeStore)
+        {
+            try
+            {
+                claudeStore.ClearIdleConnectionPool();
+            }
+            catch
+            {
+                // Shutdown cleanup is best-effort if a provider-specific pool trim fails.
+            }
+        }
+
+        if (_claudeQuotaSignals?.Store is { } signalStore)
+        {
+            try
+            {
+                signalStore.ClearIdleConnectionPool();
+            }
+            catch
+            {
+                // Shutdown cleanup is best-effort if a provider-specific pool trim fails.
+            }
         }
     }
 
@@ -3214,7 +3461,7 @@ public sealed partial class LocalDashboardHost : IAsyncDisposable
         string Name,
         DateTimeOffset ObservedAt);
 
-    private void BeginDashboardActivity(bool isEventStream)
+    private void BeginDashboardActivity(bool isEventStream, long hostGeneration = 0)
     {
         CancellationTokenSource? pendingRelease;
         lock (_dashboardActivityGate)
@@ -3228,18 +3475,24 @@ public sealed partial class LocalDashboardHost : IAsyncDisposable
                 return;
             }
 
+            if (hostGeneration > _latestActivityHostGeneration)
+            {
+                _latestActivityHostGeneration = hostGeneration;
+            }
+
             _activeDashboardRequests++;
             _dashboardActivityVersion++;
             _lastDashboardActivityTimestamp = Stopwatch.GetTimestamp();
             pendingRelease = _idleResourceReleaseCancellation;
             _idleResourceReleaseCancellation = null;
             _idleResourceReleaseTask = null;
+            _idleResourceReleaseGeneration = 0;
         }
 
         CancelReleaseSafely(pendingRelease);
     }
 
-    private void EndDashboardActivity(bool isEventStream)
+    private void EndDashboardActivity(bool isEventStream, long hostGeneration = 0)
     {
         CancellationTokenSource? previousRelease;
         lock (_dashboardActivityGate)
@@ -3252,6 +3505,11 @@ public sealed partial class LocalDashboardHost : IAsyncDisposable
                 return;
             }
 
+            if (hostGeneration > _latestActivityHostGeneration)
+            {
+                _latestActivityHostGeneration = hostGeneration;
+            }
+
             _activeDashboardRequests = Math.Max(
                 0,
                 _activeDashboardRequests - 1);
@@ -3260,6 +3518,7 @@ public sealed partial class LocalDashboardHost : IAsyncDisposable
             previousRelease = _idleResourceReleaseCancellation;
             _idleResourceReleaseCancellation = null;
             _idleResourceReleaseTask = null;
+            _idleResourceReleaseGeneration = 0;
             if (_activeDashboardRequests == 0)
             {
                 var releaseCancellation = new CancellationTokenSource();
@@ -3268,6 +3527,7 @@ public sealed partial class LocalDashboardHost : IAsyncDisposable
                 _idleResourceReleaseTask = ReleaseIdleResourcesAfterDelayAsync(
                     activityVersion,
                     releaseCancellation);
+                _idleResourceReleaseGeneration = _latestActivityHostGeneration;
             }
         }
 
@@ -3306,17 +3566,6 @@ public sealed partial class LocalDashboardHost : IAsyncDisposable
                     using var releaseMeasurement =
                         _runtimeMetrics.Measure("dashboard.idle.release");
                     ReleaseDashboardReadCaches();
-                    try
-                    {
-                        _repository.ClearIdleConnectionPool();
-                    }
-                    catch
-                    {
-                        releaseMeasurement.MarkFailed();
-                        // Cache release remains useful if a provider-specific pool
-                        // trim is temporarily unavailable. A later activity epoch
-                        // will safely retry the scoped pool trim.
-                    }
 
                     _lastReleasedDashboardActivityVersion = activityVersion;
                     _idleDashboardResourceReleaseCount++;
@@ -3337,6 +3586,7 @@ public sealed partial class LocalDashboardHost : IAsyncDisposable
                 {
                     _idleResourceReleaseCancellation = null;
                     _idleResourceReleaseTask = null;
+                    _idleResourceReleaseGeneration = 0;
                 }
             }
 
@@ -3344,20 +3594,37 @@ public sealed partial class LocalDashboardHost : IAsyncDisposable
         }
     }
 
-    private async Task CancelIdleResourceReleaseAsync()
+    private (CancellationTokenSource? Cancellation, Task? Task) DetachIdleResourceRelease(
+        long expectedGeneration)
     {
-        CancellationTokenSource? releaseCancellation;
-        Task? releaseTask;
-        lock (_dashboardActivityGate)
+        if (expectedGeneration <= 0)
         {
-            releaseCancellation = _idleResourceReleaseCancellation;
-            releaseTask = _idleResourceReleaseTask;
-            _idleResourceReleaseCancellation = null;
-            _idleResourceReleaseTask = null;
-            _dashboardActivityVersion++;
-            _lastDashboardActivityTimestamp = Stopwatch.GetTimestamp();
+            return (null, null);
         }
 
+        lock (_dashboardActivityGate)
+        {
+            if (_idleResourceReleaseCancellation is null
+                || _idleResourceReleaseGeneration != expectedGeneration)
+            {
+                return (null, null);
+            }
+
+            var releaseCancellation = _idleResourceReleaseCancellation;
+            var releaseTask = _idleResourceReleaseTask;
+            _idleResourceReleaseCancellation = null;
+            _idleResourceReleaseTask = null;
+            _idleResourceReleaseGeneration = 0;
+            _dashboardActivityVersion++;
+            _lastDashboardActivityTimestamp = Stopwatch.GetTimestamp();
+            return (releaseCancellation, releaseTask);
+        }
+    }
+
+    private static async Task CancelDetachedIdleResourceReleaseAsync(
+        CancellationTokenSource? releaseCancellation,
+        Task? releaseTask)
+    {
         if (releaseCancellation is null)
         {
             return;
@@ -3374,6 +3641,12 @@ public sealed partial class LocalDashboardHost : IAsyncDisposable
             {
             }
         }
+    }
+
+    private Task CancelIdleResourceReleaseAsync(long expectedGeneration)
+    {
+        var (releaseCancellation, releaseTask) = DetachIdleResourceRelease(expectedGeneration);
+        return CancelDetachedIdleResourceReleaseAsync(releaseCancellation, releaseTask);
     }
 
     private void ReleaseDashboardReadCaches()

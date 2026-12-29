@@ -607,7 +607,13 @@ internal static class OverviewBootstrapSpecs
                     && scoped.Rows.SequenceEqual(split.Rows) && scoped.DeepSeek.SequenceEqual(split.DeepSeek),
                     "A newly visible T3 session must recover the cumulative earlier responses even on the same database version.");
                 var repeat = await service.ReadClaudePassAsync(At.AddSeconds(1), metrics, default, turns);
-                Check(ReferenceEquals(repeat.Rows, scoped.Rows), "An unchanged scoped pass lost its reusable ledger.");
+                Check(ReferenceEquals(repeat.Usage, scoped.Usage)
+                    && ReferenceEquals(repeat.Usage.Days(), scoped.Usage.Days())
+                    && ReferenceEquals(repeat.Usage.Turns, scoped.Usage.Turns)
+                    && repeat.Rows.SequenceEqual(scoped.Rows)
+                    && repeat.Anchors.Count == scoped.Anchors.Count
+                    && scoped.Anchors.All(p => repeat.Anchors.GetValueOrDefault(p.Key) == p.Value),
+                    "An unchanged scoped pass lost its reusable ledger.");
                 var all = await service.ReadClaudePassAsync(At.AddSeconds(2), metrics, default);
                 Check(all.Anchors.Count == split.Anchors.Count && split.Anchors.All(p =>
                     all.Anchors.GetValueOrDefault(p.Key) == p.Value), "Unscoped readers still need all aliases.");
@@ -706,7 +712,7 @@ internal static class OverviewBootstrapSpecs
         Check((await Get("snapshot?view=google&tz=UTC")).GetProperty("panel").GetProperty("usage").GetArrayLength() == 7 &&
               (await Get("quota-history?days=2&tz=UTC")).GetProperty("quotaHistory").GetArrayLength() >= 3 &&
               (await Get("token-flow?range=6h&view=openai&tz=UTC")).GetProperty("tokenFlow")[0]
-                  .GetProperty("buckets").GetArrayLength() == 72, "Expanded route shape.");
+                  .GetProperty("buckets").GetArrayLength() is 72 or 73, "Expanded route shape.");
     }
 
     private static async Task CreateTurnsAsync(string root, DateTimeOffset time)

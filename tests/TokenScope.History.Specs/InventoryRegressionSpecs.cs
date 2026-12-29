@@ -115,7 +115,7 @@ internal static class InventoryRegressionSpecs
                 | FileSystemRights.ReadExtendedAttributes, test));
 
     [SupportedOSPlatform("windows")]
-    private static void WithDeniedAccess(DirectoryInfo dir, FileSystemRights rights, Action test)
+    internal static void WithDeniedAccess(DirectoryInfo dir, FileSystemRights rights, Action test)
     {
         const AccessControlSections section = AccessControlSections.Access;
         var security = dir.GetAccessControl(section);
@@ -157,7 +157,7 @@ internal static class InventoryRegressionSpecs
         target.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)
         ?? throw new MissingFieldException(name);
 
-    private static async Task WithInventoryAsync(Func<string, Task> run)
+    internal static async Task WithInventoryAsync(Func<string, Task> run)
     {
         var home = Directory.CreateTempSubdirectory("tokenscope-inventory-");
         try
@@ -174,7 +174,7 @@ internal static class InventoryRegressionSpecs
     private static string Line(DateTimeOffset timestamp, string type, object payload) =>
         JsonSerializer.Serialize(new { timestamp, type, payload }) + "\n";
 
-    private static string Turn(DateTimeOffset start, string key, int output) =>
+    internal static string Turn(DateTimeOffset start, string key, int output) =>
         Line(start, "event_msg", new { type = "task_started" }) +
         Line(start.AddSeconds(1), "token_usage_record", new
         {
@@ -182,7 +182,7 @@ internal static class InventoryRegressionSpecs
             usage = new { input_tokens = 1, output_tokens = output, total_tokens = output + 1 }
         });
 
-    private static string WriteRollout(string directory, int index, DateTimeOffset stamp, bool archive = false)
+    internal static string WriteRollout(string directory, int index, DateTimeOffset stamp, bool archive = false)
     {
         Directory.CreateDirectory(directory);
         var id = $"74000000-0000-0000-0000-{index:D12}";

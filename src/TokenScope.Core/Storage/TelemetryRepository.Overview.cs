@@ -97,12 +97,14 @@ public sealed partial class TelemetryRepository
     internal static readonly TimeSpan OverviewClockMargin = TimeSpan.FromSeconds(30);
 
     internal async Task<Domain.QuotaWindowStatus?> ReadOverviewLeadAsync(DateTimeOffset at, CancellationToken token)
-        => (await ReadOverviewQuotaAsync(at, token)).Lead;
+        => (await ReadOverviewQuotaAsync(at, token, lastOwners: true)).Lead;
 
-    internal async Task<Domain.QuotaAssessment> ReadOverviewQuotaAsync(DateTimeOffset at, CancellationToken token)
+    /// <param name="lastOwners">Also tells whose a reading is that has become old since. Nothing else says so for it.</param>
+    internal async Task<Domain.QuotaAssessment> ReadOverviewQuotaAsync(DateTimeOffset at, CancellationToken token,
+        bool lastOwners = false)
     {
         await using var db = await OpenAsync(token);
-        var windows = await ReadQuotaWindowStatusesAsync(db, "codex", at, token);
+        var windows = await ReadQuotaWindowStatusesAsync(db, "codex", at, token, lastOwners);
         return Domain.QuotaAssessmentPolicy.Assess(windows, null, null, Domain.ProvenanceGrade.StaleOrUnknown, at);
     }
 

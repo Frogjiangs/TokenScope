@@ -202,7 +202,7 @@ public sealed partial class CodexHistoryBackfill
         var relocations = new List<HistorySourceRelocation>();
         foreach (var (path, checkpoint) in checkpoints)
         {
-            if (jsonlByPath.ContainsKey(path) || IsFixtureHistorySource(path) && File.Exists(path))
+            if (jsonlByPath.ContainsKey(path) || IsFixtureHistorySource(path) && SourceFileStat.Exists(path))
             {
                 continue;
             }

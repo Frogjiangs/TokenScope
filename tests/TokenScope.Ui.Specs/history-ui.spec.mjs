@@ -9,17 +9,17 @@ const end=app.indexOf("function renderDimension(",start);
 const helpersStart=app.indexOf("function chartNiceScale(");
 const chartHelpers=app.slice(helpersStart,app.indexOf("function formatHistoryTime(",helpersStart));
 const source=chartHelpers+app.slice(start,end);
-function render(mode,coverageState,coverageReason=null,totalTokens=0){
+function render(mode,coverageState,coverageReason=null,totalTokens=0,extra={},pick=1,now=Date.now()){
  const nodes=new Map();
  const node=selector=>{if(!nodes.has(selector))nodes.set(selector,{textContent:"",innerHTML:"",attributes:{},style:{},hidden:false,offsetWidth:100,flags:{},classList:{toggle(name,value){nodes.get(selector).flags[name]=value;},add(){},remove(){}},setAttribute(name,value){this.attributes[name]=value;},removeAttribute(name){delete this.attributes[name];},querySelector:child=>node(child),getBoundingClientRect:()=>({left:0,top:0,width:900,height:260})});return nodes.get(selector);};
  const series={bucketMinutes:5,windowStart:"1970-01-01T00:00:00Z",windowEnd:"1970-01-01T00:15:00Z",exactCoverageStart:"1970-01-01T00:00:00Z",exactCoverageEnd:"1970-01-01T00:15:00Z",points:[
  {bucketStart:"1970-01-01T00:00:00Z",totalTokens:100,hasSamples:true,coverageState:"exact",estimatedTotalTokens:20,hasEstimatedSamples:true},
  {bucketStart:"1970-01-01T00:05:00Z",totalTokens,hasSamples:coverageState==="exact" || totalTokens > 0,coverageState,coverageReason},
- {bucketStart:"1970-01-01T00:10:00Z",totalTokens:300,hasSamples:true,coverageState:"exact",estimatedTotalTokens:30,hasEstimatedSamples:true}]};
+ {bucketStart:"1970-01-01T00:10:00Z",totalTokens:300,hasSamples:true,coverageState:"exact",estimatedTotalTokens:30,hasEstimatedSamples:true}],...extra};
  const state={accountingMode:mode,cacheProvenance:{},historySeriesError:null,historyPlot:null};
- const context={state,series,$:node,$$:()=>[],historyGeometry:{width:900,height:260,left:0,right:900,top:12,bottom:218},selectedHistoryRange:()=>({key:"24",label:"24 小时",hours:24,bucketMinutes:5}),historyRangeRequestKey:()=>"24",renderHistoryAxis:()=>{},escapeHtml:String,integer:{format:String},formatInteger:value=>Number.isFinite(value)?String(value):"未知",formatHistoryTime:String,lastSuccessLabel:()=>"test"};
+ const context={state,series,$:node,$$:()=>[],historyGeometry:{width:900,height:260,left:0,right:900,top:12,bottom:218},selectedHistoryRange:()=>({key:"24",label:"24 小时",hours:24,bucketMinutes:5}),historyRangeRequestKey:()=>"24",renderHistoryAxis:()=>{},escapeHtml:String,integer:{format:String},formatInteger:value=>Number.isFinite(value)?String(value):"未知",formatHistoryTime:String,lastSuccessLabel:()=>"test",Date:class extends Date{static now(){return now;}}};
  runInNewContext(source+"\nrenderHistory(series);",context);
- const middle=state.historyPlot.points[1];
+ const middle=state.historyPlot.points[pick];
  runInNewContext(`showHistoryHover({clientX:${middle.x}});`,context);
  return {nodes,state};
 }
@@ -52,6 +52,25 @@ assert.match(partial.nodes.get("#history-tooltip").innerHTML, /450 Token.*部分
 assert.equal(partial.nodes.get(".point-marker").hidden, false);
 assert.match(partial.nodes.get(".gap-markers").innerHTML, /来源缺口/);
 console.log("PASS a proven Token count inside a gap is shown as an independent point");
+// The server calls the last bucket "exact" as soon as it has a Token, though it is still running.
+{
+  const readAt = Date.parse("1970-01-01T00:12:00Z"), at = { generatedAt: new Date(readAt).toISOString() };
+  const live = render("exact", "exact", null, 200, at, 2, readAt), layer = page => page.nodes.get(".history-running").innerHTML;
+  assert.match(layer(live), /^<path d="M450\.0,[^"]+900\.0,[\d.]+"><\/path>(<circle cx="900\.0"[^>]*><\/circle>){2}$/);
+  assert.doesNotMatch(live.nodes.get(".line-path").attributes.d, /900\.0/, "the solid curve ends with the last whole bucket");
+  assert.doesNotMatch(live.nodes.get(".area-path").attributes.d, /900\.0/);
+  assert.match(live.nodes.get("#history-tooltip").innerHTML, /这 5 分钟还没过完，目前 300 Token/);
+  assert.match(live.nodes.get("#history-summary").textContent, /最后一点还没过完/);
+  const later = render("exact", "exact", null, 200, at, 2, readAt + 3600000);
+  assert.match(later.nodes.get("#history-tooltip").innerHTML, /读取时这 5 分钟还没过完，当时 300 Token/);
+  const whole = render("exact", "exact", null, 200, { generatedAt: "1970-01-01T00:15:00Z" }, 2);
+  assert.equal(layer(whole), "");
+  assert.match(whole.nodes.get(".line-path").attributes.d, /900\.0/);
+  assert.doesNotMatch(whole.nodes.get("#history-tooltip").innerHTML, /没过完/);
+  const alone = render("exact", "unavailable", null, null, at, 2, readAt);
+  assert.match(layer(alone), /^(<circle [^>]*><\/circle>){2}$/, "after a gap there is no line to it");
+  console.log("PASS a bucket that is still running is a hollow point, and is said to be unfinished");
+}
 const mixed = { result: null };
 runInNewContext(source + `
  const points = ["exact","unavailable","source_gap","source_gap","unavailable","source_gap","unavailable","exact"].map((coverageState,index) => ({x:100+index*100,y:100,coverageState,hasSamples:coverageState === "exact"}));

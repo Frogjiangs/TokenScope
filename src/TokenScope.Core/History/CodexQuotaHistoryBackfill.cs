@@ -39,6 +39,17 @@ public sealed class CodexQuotaHistoryBackfill
     private readonly FixtureSources? _fixture;
     private readonly Dictionary<string, long> _stalled = new(StringComparer.Ordinal);
     private long _attempt;
+    private DiagnosticSignature? _lastPublishedDiagnostic;
+
+    private readonly record struct DiagnosticSignature(
+        string State,
+        int CompleteFiles,
+        int ObservedFiles,
+        double CoveragePercent,
+        bool RestoredAny,
+        int Failures,
+        int Errors,
+        int Oversized);
 
     public CodexQuotaHistoryBackfill(CodexEventParser parser,
         TelemetryRepository repository, SourcePathStatusRegistry? statuses = null,
@@ -144,7 +155,7 @@ public sealed class CodexQuotaHistoryBackfill
                     if (_repository.ActiveQuota.IsParked(file.FullName))
                     {
                         // The wakeup compares the parked length and time with a live stat.
-                        file.Refresh();
+                        file.RefreshLive();
                         _repository.ActiveQuota.QueueIfChanged(file);
                     }
                     continue;
@@ -155,7 +166,7 @@ public sealed class CodexQuotaHistoryBackfill
                 if (statStarted is not null && statStarted.TryGetValue(file.FullName, out var statAt)
                     && CanReuseScanStat(uninterrupted, Stopwatch.GetElapsedTime(statAt))
                     && AtCommittedBoundary(file, expected)) continue;
-                file.Refresh();
+                file.RefreshLive();
                 if (DateTimeOffset.UtcNow - new DateTimeOffset(file.LastWriteTimeUtc) < options.MinimumFileAge) continue;
                 if (AtCommittedBoundary(file, expected)) continue;
                 // This batch now verifies or reads: later files take a live stat.
@@ -230,7 +241,7 @@ public sealed class CodexQuotaHistoryBackfill
         {
             try
             {
-                file.Refresh();
+                file.RefreshLive();
                 total += file.Length;
                 var offset = markers[file.FullName]?.ByteOffset ?? 0;
                 covered += Math.Clamp(offset, 0, file.Length);
@@ -253,10 +264,20 @@ public sealed class CodexQuotaHistoryBackfill
             }), options, checkedDirectories);
         var complete = completeFiles == files.Length && failures == 0;
         var coverage = total == 0 ? 100 : Math.Clamp(covered * 100d / total, 0, 100);
-        await _repository.UpsertSourceDiagnosticAsync(new SourceDiagnostic("codex-quota-history", "codex",
-            failures > 0 || errors > 0 || oversized > 0 ? "partial" : "healthy",
-            $"Quota history: {completeFiles}/{files.Length} sources at the observed record boundary; restored {quotaSamples} actual rate-limit observations in this batch.",
-            DateTimeOffset.UtcNow, quotaSamples, errors, oversized, coverage), cancellationToken);
+        var state = failures > 0 || errors > 0 || oversized > 0 ? "partial" : "healthy";
+        var signature = new DiagnosticSignature(
+            state, completeFiles, files.Length, coverage, quotaSamples > 0, failures, errors, oversized);
+        var skipDiagnosticWrite = bytes == 0 && touched == 0 && quotaSamples == 0
+            && failures == 0 && errors == 0 && oversized == 0
+            && _lastPublishedDiagnostic == signature;
+        if (!skipDiagnosticWrite)
+        {
+            await _repository.UpsertSourceDiagnosticAsync(new SourceDiagnostic("codex-quota-history", "codex",
+                state,
+                $"Quota history: {completeFiles}/{files.Length} sources at the observed record boundary; restored {quotaSamples} actual rate-limit observations in this batch.",
+                DateTimeOffset.UtcNow, quotaSamples, errors, oversized, coverage), cancellationToken);
+            _lastPublishedDiagnostic = signature;
+        }
         return new(complete, bytes, touched, quotaSamples, errors, oversized)
         { SourceFailures = failures, ObservedFiles = files.Length, CompletedFiles = completeFiles, CoveragePercent = coverage };
     }

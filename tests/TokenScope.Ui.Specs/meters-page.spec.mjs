@@ -18,17 +18,17 @@ function places(page, meter) {
   const row = (id, name) => words(page.table("ov-compare").split(`id="ov-compare-${id}"`)[1]?.split("</section>")[0].split("<tr>").find(part => name.test(words(part))) ?? "");
   if (owner === "openai") out.push(["总览", head(column("openai"))], ["对照", row("openai", /7 天/)]);
   if (owner === "personal" || owner === "school") {
-    const name = owner === "school" ? "学校" : "个人", part = column("anthropic").split('<div class="v4-acct-row">')[owner === "school" ? 2 : 1] ?? "";
-    out.push(["总览", words(part.split('<div class="v4-col-models')[0])], ["对照", row("anthropic", owner === "school" ? /^学校 · 5 小时/ : /^个人 · 周池/)]);
+    const name = owner === "school" ? "机构" : "个人", part = column("anthropic").split('<div class="v4-acct-row">')[owner === "school" ? 2 : 1] ?? "";
+    out.push(["总览", words(part.split('<div class="v4-col-models')[0])], ["对照", row("anthropic", owner === "school" ? /^机构 · 5 小时额度/ : /^个人 · 7 天额度/)]);
     const html = page.detail("anthropic", owner === "school" ? "an-r1a" : "an-r1b");
     out.push([`Claude 页大圈（${name}）`, head(html.split('<div class="v3-pools"')[0])]);
     for (const line of html.split('<button type="button" class="v3-pool-row"').slice(1)) if (owner === "school" && /5 小时/.test(line)) out.push(["Claude 页池", words("<" + line)]);
     const card = html.split('data-v3-card="').find(part => part.startsWith("anthropic:" + owner + ":opus")) ?? "";
-    if (/原生剩余额度/.test(card)) out.push(["Claude 页 Opus 卡", words(card.split("balance-forecast")[1].split("</article>")[0])]);
+    if (/剩余额度/.test(card)) out.push(["Claude 页 Opus 卡", words(card.split("balance-forecast")[1].split("</article>")[0])]);
   }
   if (owner === "google") {
-    const both = head(column("google")), name = limit === "5h" ? "5 小时" : "周窗";
-    out.push(["总览", both.slice(both.indexOf(name) + name.length)], ["对照", row("google", limit === "5h" ? /^Gemini · 5 小时/ : /^Gemini · 7 天/)]);
+    const both = head(column("google")), name = limit === "5h" ? "5 小时额度" : "7 天额度";
+    out.push(["总览", both.slice(both.indexOf(name) + name.length)], ["对照", row("google", limit === "5h" ? /^Gemini · 5 小时额度/ : /^Gemini · 7 天额度/)]);
     for (const cell of page.detail("google", "gg-r1b").split('<div class="v3-cell"').slice(1)) if (words(cell).includes(limit === "5h" ? "5 小时" : "7 天")) out.push(["Google 页池", words("<" + cell)]);
   }
   return out;
@@ -120,7 +120,7 @@ test("the Tokens stand beside the reading they were made from; late ones say so,
   service.observe("personal/weekly_all", "use", 3);
   service.rebuild();
   await page.boot();
-  assert.ok(fable().includes("约 " + worth) && fable().includes(`${first.percent}% · ${seen(first.at)}`), "the ones before: " + fable());
+  assert.ok(fable().includes("约 " + worth) && fable().includes(`上次估算 ${seen(first.at)} 按 ${first.percent}%`), "the ones before: " + fable());
   await one(page, "personal/weekly_all", now(service)("personal/weekly_all"), "the percentage does not wait");
   service.observe("personal/weekly_all", "reset");
   await wait(2 * day);
@@ -240,12 +240,12 @@ test("a model with a week of its own: its cards show that week once less of it i
     for (const view of ["anthropic", "overview"]) await page.look(view);
     const overview = page.overview(), claude = page.detail("anthropic", "an-r1b");
     for (const text of [card(overview, 'data-model-id="claude-fable-5-2"'), card(claude, 'data-v3-card="anthropic:personal:fable"')]) {
-      assert.equal(text.includes("7 天 Fable 池"), counts, text);
+      assert.equal(/Fable (7 天额度|专用)/.test(text), counts, text);
       if (counts) assert.match(text, /(^|\s)7%/);
       assert.ok(!counts || !text.includes("换算中"), text);
     }
     assert.ok(!card(claude, 'data-v3-card="anthropic:personal:opus"').includes("Fable"), "the other model");
-    const row = words(page.table("ov-compare")).match(/个人 · Fable 周池 Fable (.*?)未换算/)?.[1] ?? "";
+    const row = words(page.table("ov-compare")).match(/个人 · Fable 7 天额度 Fable (.*?)未换算/)?.[1] ?? "";
     assert.match(row, hold ? /该池未生效/ : new RegExp(`(^|\\s)${left}%`), words(page.table("ov-compare")));
   }
 });

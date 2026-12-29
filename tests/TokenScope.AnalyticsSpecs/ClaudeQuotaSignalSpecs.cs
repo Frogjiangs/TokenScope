@@ -96,7 +96,12 @@ internal static class ClaudeQuotaSignalSpecs
                 1_000_000, 1_000_000, 1_000_000, "fast") == 74.4m
             && !ClaudeModelPricing.TryGetPrice("claude-opus-5-60", out _),
             "Opus 5.6 must have its own supported model id, cache rates and Fast tier.");
-        Expect(ClaudeModelPricing.SourceId == "anthropic_api_list_prices_2026-12-21",
+        Expect(ClaudeModelPricing.TryGetPrice("claude-sonnet-5-6-20261221", out var sonnet)
+            && sonnet == new ClaudeModelPrice("sonnet", 2m, 10m, 2.5m, 4m, 0.10m)
+            && ClaudeModelPricing.ReferenceFor("claude-sonnet-5-6") is { Source: "anthropic_api_list_prices_2026-12-28" }
+            && ClaudeModelPricing.ReferenceFor("claude-opus-5-6") is { Source: "anthropic_api_list_prices_2026-12-21" },
+            "Sonnet 5.6 must have the five official rates, and Opus 5.6 the source it was read from.");
+        Expect(ClaudeModelPricing.SourceId == "anthropic_api_list_prices_2026-12-28",
             "The price card version must change with the card, so stored costs are repriced.");
         return Task.CompletedTask;
     }
@@ -151,6 +156,20 @@ internal static class ClaudeQuotaSignalSpecs
                 """;
             cmd.Parameters.AddWithValue("$source", ClaudeModelPricing.SourceId);
             Expect(await cmd.ExecuteScalarAsync() is 1L, "Only previously unpriced Opus 5.6 rows should change once.");
+
+            // The card of 2026-12-21 lacked Sonnet 5.6. Its rows get a cost, no other row changes.
+            cmd.CommandText = """
+                DELETE FROM touched;
+                UPDATE cc_meta SET value='anthropic_api_list_prices_2026-12-21' WHERE key='pricing_source';
+                INSERT INTO cc_messages(message_key, model, speed, cost_usd, observed_at, session_id, source_path,
+                    input_tokens, output_tokens, cache_write_5m_tokens, cache_write_1h_tokens, cache_read_tokens)
+                VALUES ('f','claude-sonnet-5-6',null,null,'2026-12-27T20:00:00.000Z','s','f',1000000,100000,0,0,1000000);
+                """;
+            await cmd.ExecuteNonQueryAsync();
+            await store.InitializeAsync();
+            await store.InitializeAsync();
+            cmd.CommandText = "SELECT (SELECT group_concat(id) FROM touched)='f' AND cost_usd=3.1 FROM cc_messages WHERE message_key='f';";
+            Expect(await cmd.ExecuteScalarAsync() is 1L, "The Sonnet 5.6 row did not get its cost once.");
         }
         finally
         {
@@ -504,11 +523,13 @@ internal static class ClaudeQuotaSignalSpecs
                 [Row(schoolScope), Row(personalScope), Row(schoolScope[..16]), Row(a + new string('0', 54))],
                 at.AddMinutes(11), store, replay);
             Expect(projected.Summary is { ReplayPending: true, QuarantinedObservations: 4 }
-                && projected.Accounts[0].Quota!.Pools.Single() is { Percent: 101, Source: "t3_provider_log" } first
+                && projected.Accounts[0].Quota!.Pools.Single() is { Percent: 100, Source: "t3_provider_log" } first
                 && first.ObservedAt == at.AddMinutes(2)
                 && projected.Accounts[1].Quota!.Pools.Single().ObservedAt == at.AddMinutes(4)
                 && projected.Accounts.Skip(2).All(row => row.Quota is { Status: "unlinked", Pools.Count: 0 }),
                 "An event was attached by the current login, a common prefix, or through a gap in event-time ownership.");
+            Expect(result[2].UsedPercent == 101 && store.CapturePools().Accounts.Single(g => g.Matches(schoolScope)).Pools.Single().Percent == 101,
+                "Projecting a full pool changed the original over-limit reading.");
 
             // Same prefix, different namespace: not a conflict. Same namespace and
             // different suffixes: both the earlier and later matches are isolated.

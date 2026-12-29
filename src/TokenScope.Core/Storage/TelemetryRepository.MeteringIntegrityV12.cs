@@ -1233,8 +1233,8 @@ public sealed partial class TelemetryRepository
             command,
             "$confirmed_at",
             confirmation.ObservedAt.UtcDateTime.ToString("O", CultureInfo.InvariantCulture));
-        AddParameter(command, "$before_used_percent", anchor.UsedPercent);
-        AddParameter(command, "$after_used_percent", candidate.UsedPercent);
+        AddParameter(command, "$before_used_percent", Math.Clamp(anchor.UsedPercent, 0d, 100d));
+        AddParameter(command, "$after_used_percent", Math.Clamp(candidate.UsedPercent, 0d, 100d));
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 

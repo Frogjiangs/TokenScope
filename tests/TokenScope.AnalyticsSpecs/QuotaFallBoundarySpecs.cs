@@ -67,7 +67,7 @@ internal static class QuotaFallBoundarySpecs
         }
         var control = m.Scenarios.Single(s => s.Id == "unchanged");
         Check(control.RemainingTokens is Estimate { Value: 186_000_000 } && control.Label.Contains("试算") &&
-            !change.Text.Contains("同按剩余") && boundary.Detail.Contains("超过") && m.BasisText.Contains("末报"),
+            !change.Text.Contains("同按剩余") && boundary.Detail.Contains("超过") && m.BasisText.Contains("最近读数"),
             "A fixed-remainder control was presented as actual stable-regime headroom.");
         var subMillisecond = At(input with
         {

@@ -1455,14 +1455,14 @@ if (-not (Test-Path -LiteralPath $versionPropsPath -PathType Leaf)) {
 [xml]$versionProps = Get-Content -LiteralPath $versionPropsPath -Raw -Encoding UTF8
 $versionPropertyGroup = @($versionProps.Project.PropertyGroup |
     Where-Object {
-        -not [string]::IsNullOrWhiteSpace($_.InformationalVersion) -and
-        -not [string]::IsNullOrWhiteSpace($_.FileVersion)
+        -not [string]::IsNullOrWhiteSpace($_.Version)
     }) | Select-Object -First 1
 if ($null -eq $versionPropertyGroup) {
     throw "Source snapshot does not declare release version metadata."
 }
-$expectedProductVersion = [string]$versionPropertyGroup.InformationalVersion
-$expectedFileVersion = [string]$versionPropertyGroup.FileVersion
+# Directory.Build.props states the version once and derives the file version the same way.
+$expectedProductVersion = [string]$versionPropertyGroup.Version
+$expectedFileVersion = $expectedProductVersion.Replace("-beta.", ".")
 if (-not $provenance.productVersion.Equals(
         $expectedProductVersion,
         [System.StringComparison]::Ordinal)) {

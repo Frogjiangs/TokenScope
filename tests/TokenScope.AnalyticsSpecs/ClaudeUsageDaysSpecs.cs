@@ -8,7 +8,8 @@ using TokenScope.Core.ClaudeCode;
 /// </summary>
 internal static class ClaudeUsageDaysSpecs
 {
-    private static readonly DateTimeOffset Start = new(2026, 12, 24, 9, 30, 0, 125, TimeSpan.Zero);
+    // After the newest price these days use: before it nothing is answered from memory.
+    private static readonly DateTimeOffset Start = ClaudeModelPricing.ReferenceFor("claude-sonnet-5-6").RecordedAt.AddDays(1).AddMilliseconds(125);
 
     /// <summary>The first login of a directory can be older than what is kept. The plans since then are still needed.</summary>
     public static async Task DirectoryThatTurnsUpLaterAsync()

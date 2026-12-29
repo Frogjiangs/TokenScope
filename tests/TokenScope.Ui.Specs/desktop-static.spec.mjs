@@ -300,7 +300,8 @@ const specs = [
   }],
   ["native desktop views depend only on the Core read model boundary", () => {
     assert.doesNotMatch(
-      desktopSources,
+      // NativeStrings reads two public label constants. Calls into the resolver remain forbidden.
+      desktopSources.replace(/\bProjectIdentityResolver\.(?:UnknownSource|UnattributedDisplayName)\b/g, ""),
       /TokenScope\.Core\.Storage|TelemetryRepository|ProjectIdentityResolver/,
     );
     assert.match(

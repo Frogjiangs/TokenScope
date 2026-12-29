@@ -541,36 +541,152 @@ internal sealed class ActivePrefixRead : IAsyncDisposable
     private static extern bool GetFileInformationByHandle(
         Microsoft.Win32.SafeHandles.SafeFileHandle handle, out FileInformation info);
 
+    private const int LinuxAtEmptyPath = 0x1000;
+    private const uint LinuxStatxIno = 0x00000100u;
+    private const uint LinuxStatxBtime = 0x00000800u;
+    private const int LinuxEnosys = 38;
+
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Explicit, Size = 256)]
+    private struct LinuxStatx
+    {
+        [System.Runtime.InteropServices.FieldOffset(0x00)] public uint Mask;
+        [System.Runtime.InteropServices.FieldOffset(0x20)] public ulong Inode;
+        [System.Runtime.InteropServices.FieldOffset(0x50)] public long BirthSec;
+        [System.Runtime.InteropServices.FieldOffset(0x58)] public uint BirthNsec;
+        [System.Runtime.InteropServices.FieldOffset(0x88)] public uint DevMajor;
+        [System.Runtime.InteropServices.FieldOffset(0x8c)] public uint DevMinor;
+    }
+
+    [System.Runtime.InteropServices.UnmanagedFunctionPointer(
+        System.Runtime.InteropServices.CallingConvention.Cdecl,
+        SetLastError = true)]
+    private delegate int LinuxStatxDelegate(
+        int dirfd,
+        [System.Runtime.InteropServices.MarshalAs(
+            System.Runtime.InteropServices.UnmanagedType.LPUTF8Str)]
+        string pathname,
+        int flags,
+        uint mask,
+        out LinuxStatx statxbuf);
+
+    private static readonly LinuxStatxDelegate? LinuxStatxCall = ResolveLinuxStatx();
+
+    private static LinuxStatxDelegate? ResolveLinuxStatx()
+    {
+        if (!OperatingSystem.IsLinux()) return null;
+        string[] candidates = ["libc.so.6", "libc.musl-x86_64.so.1", "libc.musl-aarch64.so.1", "libc"];
+        foreach (var libraryName in candidates)
+        {
+            if (!System.Runtime.InteropServices.NativeLibrary.TryLoad(libraryName, out var library))
+                continue;
+            if (System.Runtime.InteropServices.NativeLibrary.TryGetExport(library, "statx", out var symbol))
+                return System.Runtime.InteropServices.Marshal.GetDelegateForFunctionPointer<LinuxStatxDelegate>(symbol);
+            System.Runtime.InteropServices.NativeLibrary.Free(library);
+        }
+
+        var mainProgram = System.Runtime.InteropServices.NativeLibrary.GetMainProgramHandle();
+        return mainProgram != IntPtr.Zero
+            && System.Runtime.InteropServices.NativeLibrary.TryGetExport(mainProgram, "statx", out var mainSymbol)
+            ? System.Runtime.InteropServices.Marshal.GetDelegateForFunctionPointer<LinuxStatxDelegate>(mainSymbol)
+            : null;
+    }
+
+    private static bool TryReadLinuxIdentity(
+        Microsoft.Win32.SafeHandles.SafeFileHandle handle,
+        out string identity)
+    {
+        identity = string.Empty;
+        if (LinuxStatxCall is not { } statx) return false;
+        if (handle.IsInvalid)
+            throw new IOException("Cannot verify the open history file identity.");
+
+        var addedRef = false;
+        try
+        {
+            handle.DangerousAddRef(ref addedRef);
+            var fd = handle.DangerousGetHandle().ToInt32();
+            if (statx(fd, string.Empty, LinuxAtEmptyPath, LinuxStatxIno | LinuxStatxBtime, out var info) != 0)
+            {
+                if (System.Runtime.InteropServices.Marshal.GetLastPInvokeError() == LinuxEnosys)
+                    return false;
+                throw new IOException("Cannot verify the open history file identity.");
+            }
+
+            if ((info.Mask & LinuxStatxIno) == 0)
+                return false;
+
+            // Include birth time only when the filesystem reports an immutable STATX_BTIME.
+            // Without it (for example on tmpfs), File.GetCreationTimeUtc falls back to
+            // min(ctime, mtime), which advances on every append and breaks handle identity.
+            identity = (info.Mask & LinuxStatxBtime) != 0
+                ? $"linux:{info.DevMajor:x8}:{info.DevMinor:x8}:{info.Inode:x16}:{info.BirthSec:x16}:{info.BirthNsec:x8}"
+                : $"linux:{info.DevMajor:x8}:{info.DevMinor:x8}:{info.Inode:x16}";
+            return true;
+        }
+        finally
+        {
+            if (addedRef) handle.DangerousRelease();
+        }
+    }
+
     internal static string ReadIdentity(Microsoft.Win32.SafeHandles.SafeFileHandle handle)
     {
-        var created = File.GetCreationTimeUtc(handle).Ticks;
-        if (!OperatingSystem.IsWindows()) return created.ToString(System.Globalization.CultureInfo.InvariantCulture);
-        if (!GetFileInformationByHandle(handle, out var info))
-            throw new IOException("Cannot verify the open history file identity.");
-        return $"{info.Volume:x8}:{info.IndexHigh:x8}{info.IndexLow:x8}:{created:x16}";
+        ArgumentNullException.ThrowIfNull(handle);
+        if (OperatingSystem.IsWindows())
+        {
+            var created = File.GetCreationTimeUtc(handle).Ticks;
+            if (!GetFileInformationByHandle(handle, out var info))
+                throw new IOException("Cannot verify the open history file identity.");
+            return $"{info.Volume:x8}:{info.IndexHigh:x8}{info.IndexLow:x8}:{created:x16}";
+        }
+
+        if (OperatingSystem.IsLinux() && TryReadLinuxIdentity(handle, out var linuxIdentity))
+            return linuxIdentity;
+
+        return File.GetCreationTimeUtc(handle).Ticks.ToString(System.Globalization.CultureInfo.InvariantCulture);
     }
 
     private readonly FileStream _stream;
     private readonly string _path;
     private readonly long _length;
+    private readonly long _lastWriteTicks;
+    private readonly long? _changeTimeTicks;
     private readonly VerifiedPrefixCache? _verified;
     private readonly string _verifiedKey;
+    private LastReadProof? _lastRead;
     internal string Identity { get; }
     internal long Length => _length;
     internal long End => _stream.Position;
     internal long CurrentLength => _stream.Length;
 
+    private sealed record LastReadProof(
+        long Start,
+        string? PreviousFingerprint,
+        long End,
+        string Proof,
+        byte[]? TailWitness,
+        byte[]? AppendedWitness,
+        SourceGeneration? Generation);
+
     public ActivePrefixRead(string path, VerifiedPrefixCache? verified = null, string lane = "")
     {
         _path = path;
         _verified = verified;
-        _verifiedKey = lane + "\u001f" + path;
+        // Share verified prefixes between the active history and quota-history lanes for the same physical file.
+        var normalizedPath = Path.GetFullPath(path);
+        _verifiedKey = string.IsNullOrEmpty(lane)
+            || string.Equals(lane, "history", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(lane, CodexQuotaHistoryBackfill.ContinuityScope, StringComparison.OrdinalIgnoreCase)
+            ? normalizedPath
+            : lane + "\u001f" + normalizedPath;
         _stream = new FileStream(path, FileMode.Open, FileAccess.Read,
             FileShare.ReadWrite | FileShare.Delete, 1, FileOptions.Asynchronous | FileOptions.RandomAccess);
         try
         {
             _length = _stream.Length;
             Identity = ReadIdentity(_stream.SafeFileHandle);
+            _lastWriteTicks = File.GetLastWriteTimeUtc(_stream.SafeFileHandle).Ticks;
+            _changeTimeTicks = SourceGeneration.TryRead(_stream.SafeFileHandle)?.ChangeTime;
         }
         catch
         {
@@ -604,7 +720,8 @@ internal sealed class ActivePrefixRead : IAsyncDisposable
             result = await SharedJsonlReader.ReadCompleteLinesAsync(_stream, start, count,
                 options.MaxLineBytes, discard, token, captureContinuityProof: true,
                 previousContinuityFingerprint: previous?.Fingerprint,
-                leadingOversizedLineIsNonToken: nonToken);
+                leadingOversizedLineIsNonToken: nonToken,
+                trackPostReadWitness: true);
         }
         catch (IOException) when (previous is not null)
         {
@@ -614,6 +731,17 @@ internal sealed class ActivePrefixRead : IAsyncDisposable
         }
         if (End != start + count || _stream.Length < _length)
             throw new InvalidDataException("invalidated");
+        if (previous is not null && result.ContinuityFingerprint is not null)
+        {
+            _lastRead = new LastReadProof(
+                start,
+                previous.Fingerprint,
+                result.NextOffset,
+                result.ContinuityFingerprint,
+                result.TailWitness,
+                result.AppendedWitness,
+                SourceGeneration.TryRead(_stream.SafeFileHandle));
+        }
         return result;
     }
 
@@ -627,7 +755,7 @@ internal sealed class ActivePrefixRead : IAsyncDisposable
         // The check under the write lock still opens the path again.
         VerifiedPrefix prior = default;
         var canExtend = !forceFull && _verified is not null && SourceContinuityFingerprint.IsVersion2(proof)
-            && _verified.TryGet(_verifiedKey, Identity, out prior)
+            && _verified.TryGet(_verifiedKey, Identity, _length, _lastWriteTicks, _changeTimeTicks, out prior)
             && prior.Witness is not null && prior.Offset >= 0 && prior.Offset <= boundary;
         var together = canExtend && boundary - prior.Offset < TailBytes;
         var (tail, previousTail) = ReadTails(boundary, discard, together ? prior.Offset : null);
@@ -636,7 +764,37 @@ internal sealed class ActivePrefixRead : IAsyncDisposable
         {
             previousTail ??= ReadTails(prior.Offset, discard: true).Current;
             if (previousTail.AsSpan().SequenceEqual(prior.Witness))
-                extends = await ExtendsVerifiedPrefixAsync(boundary, proof, prior, token);
+            {
+                if (_lastRead is { } read
+                    && read.Start == prior.Offset
+                    && string.Equals(read.PreviousFingerprint, prior.Fingerprint, StringComparison.Ordinal)
+                    && read.End == boundary
+                    && string.Equals(read.Proof, proof, StringComparison.Ordinal)
+                    && read.TailWitness is not null
+                    && tail.AsSpan().SequenceEqual(read.TailWitness))
+                {
+                    if (boundary - prior.Offset <= TailBytes)
+                    {
+                        extends = prior.FullProofAt;
+                    }
+                    else if (read.Generation is { } gen && gen == SourceGeneration.TryRead(_stream.SafeFileHandle))
+                    {
+                        extends = prior.FullProofAt;
+                    }
+                    else if (read.AppendedWitness is not null)
+                    {
+                        var currentAppended = SourceContinuityFingerprint.ComputeStreamRangeWitness(
+                            _stream.SafeFileHandle, prior.Offset, boundary - prior.Offset);
+                        if (System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(
+                                currentAppended, read.AppendedWitness))
+                        {
+                            extends = prior.FullProofAt;
+                        }
+                    }
+                }
+
+                extends ??= await ExtendsVerifiedPrefixAsync(boundary, proof, prior, token);
+            }
         }
 
         if (extends is null)
@@ -650,7 +808,16 @@ internal sealed class ActivePrefixRead : IAsyncDisposable
             }
         }
         if (SourceContinuityFingerprint.IsVersion2(proof))
-            _verified?.Record(_verifiedKey, Identity, boundary, proof, tail, extends);
+            _verified?.Record(
+                _verifiedKey,
+                Identity,
+                boundary,
+                proof,
+                tail,
+                extends,
+                observedLength: _length,
+                lastWriteTicks: _lastWriteTicks,
+                changeTimeTicks: _changeTimeTicks);
         return () =>
         {
             if (!ReadTails(boundary, discard).Current.AsSpan().SequenceEqual(tail))

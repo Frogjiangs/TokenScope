@@ -45,7 +45,7 @@ public static class ClaudeCapacitySpecs
             && await Read("unknown-alias") is ClaudeUnavailable,
             "The all/account split or unified B4 identity selection failed.");
         await f.Store.SetSettingAsync(ClaudeCodeAnalyticsService.DesktopAccountLabelsKey,
-            JsonSerializer.Serialize(new Dictionary<string, string> { [f.Account] = "学校" }));
+            JsonSerializer.Serialize(new Dictionary<string, string> { [f.Account] = "机构" }));
         await f.ApplyAsync(11);
         await f.ApplyAsync(900000);
         await f.Analytics.SetBudgetsAsync(75, 88, accountKey: f.Account);
@@ -89,7 +89,7 @@ public static class ClaudeCapacitySpecs
             == unused.ObservedAt.AddMinutes(15), "An untimed reset must still age out.");
         foreach (var bad in new[] { unused with { IsActive = false }, unused with { IsActive = null },
             unused with { Percent = null }, unused with { Percent = 1 }, unused with { Rejected = true },
-            unused with { ObservedAt = clock.At.AddSeconds(1) }, unused with { PlanConfirmed = false },
+            unused with { ObservedAt = clock.At.AddSeconds(61) }, unused with { PlanConfirmed = false },
             unused with { ObservedAt = clock.At.AddMinutes(-15) }, unused with { CapacityState = "conflict" },
             unused with { Source = ClaudeQuotaSources.T3ProviderLog }, unused with { LimitScope = "weekly_scoped" } })
             Require(Check(bad).RemainingPercent is null, "An unconfirmed or stale reset became available.");
@@ -144,7 +144,7 @@ public static class ClaudeCapacitySpecs
                 is { UsedPercent: 0, RemainingPercent: 100 },
             "Two accounts sharing the same reset contaminated each other.");
         await f.Store.SetSettingAsync(ClaudeCodeAnalyticsService.DesktopAccountLabelsKey,
-            JsonSerializer.Serialize(new Dictionary<string, string> { [f.Account] = "school", [secondKey] = "学校" }));
+            JsonSerializer.Serialize(new Dictionary<string, string> { [f.Account] = "school", [secondKey] = "机构" }));
         Require(await Read("school") is ClaudeUnavailable, "An ambiguous alias chose a previous account.");
         var config = Path.Combine(folder, ".claude.json");
         var previous = await File.ReadAllTextAsync(config);

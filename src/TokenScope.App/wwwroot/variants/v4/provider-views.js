@@ -38,14 +38,14 @@ function heading(id, text, status, esc) {
 
 function poolName(pool) {
   if (!pool?.scope) return "池名待方案 B 读数";
-  if (pool.scope === "five_hour") return "5 小时会话池";
-  if (pool.scope === "weekly_all") return "7 天全模型池";
-  if (pool.scope === "weekly_opus") return "7 天 Opus 池";
-  if (pool.scope === "weekly_oauth_apps") return "7 天 OAuth 应用池";
-  if (pool.scope === "weekly_cowork") return "7 天 Cowork 池";
-  if (pool.scope === "weekly_sonnet") return "7 天 Sonnet 池";
-  if (pool.scope === "weekly_fable" || (pool.scope === "weekly_scoped" && families[pool.model] === "fable")) return "7 天 Fable 池";
-  return "模型专属周池";
+  if (pool.scope === "five_hour") return "5 小时额度";
+  if (pool.scope === "weekly_all") return "7 天额度";
+  if (pool.scope === "weekly_opus") return "Opus 7 天额度";
+  if (pool.scope === "weekly_oauth_apps") return "OAuth 应用 7 天额度";
+  if (pool.scope === "weekly_cowork") return "Cowork 7 天额度";
+  if (pool.scope === "weekly_sonnet") return "Sonnet 7 天额度";
+  if (pool.scope === "weekly_fable" || (pool.scope === "weekly_scoped" && families[pool.model] === "fable")) return "Fable 7 天额度";
+  return "专属 7 天额度";
 }
 
 const poolPercent = value => percent(value) ? `<strong class="v4-pool-percent">剩 ${value}%</strong>` : "";
@@ -188,7 +188,7 @@ function anthropicSummary(ctx, stamp, now) {
   const selected = accounts.find(row => row.slot === schemeB.activeAccount);
   const columns = accounts.map(({ slot, account, note }) => accountColumn(ctx, slot, account, note, stamp, now)).join("");
   return [
-    heading("an-r1a", "学校与个人额度", "用量与图表：" + ctx.accountLabels[selected.slot], esc)
+    heading("an-r1a", "机构与个人额度", "用量与图表：" + ctx.accountLabels[selected.slot], esc)
       + `<div class="v4-accounts" data-live>${columns}</div>`,
     ledger(ctx, selected, stamp),
   ];

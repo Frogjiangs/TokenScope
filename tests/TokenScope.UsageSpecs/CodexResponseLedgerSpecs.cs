@@ -562,6 +562,81 @@ public static class CodexResponseLedgerSpecs
     /// Cold-file tiering: the RunAsync loop alternates full and hot sweeps
     /// under the documented rules while SweepOnceAsync stays a full sweep.
     /// </summary>
+    public static async Task CoverageNamesOnlyRealGapsAsync()
+    {
+        var old = DateTime.UtcNow.AddDays(-1);
+        string Long(string type) => Line(6, 6, type, new { text = new string('x', 17 * 1024 * 1024) }) + "\n";
+        foreach (var (type, lost) in new[] { ("compacted", 0), ("response_item", 0), ("turn_context", 1), ("something_new", 1) })
+            await WithTieredLedgerAsync(true, async (sessions, repository, service, _) =>
+            {
+                await WriteRolloutAsync(Path.Combine(sessions, $"rollout-2026-12-01T10-00-00-{ThreadC}.jsonl"),
+                    SingleResponseRollout(ThreadC, "resp_c1", "gpt-x", 31) + Long(type), old);
+                await StepAsync(service, expectedFull: true, "gaps/" + type);
+                var coverage = await service.GetCoverageAsync();
+                Expect(coverage.UnreadFiles.CodexOversizedLines == lost && coverage.Sources.All(x => x.Status == "ok"),
+                    $"gaps/{type}: {coverage.UnreadFiles.CodexOversizedLines} lines called unread, expected {lost}.");
+            });
+
+        // What an earlier version counted is read once more; the responses stay as they are.
+        await WithTieredLedgerAsync(true, async (sessions, repository, service, _) =>
+        {
+            var file = Path.Combine(sessions, $"rollout-2026-12-01T10-00-00-{ThreadC}.jsonl");
+            await WriteRolloutAsync(file, SingleResponseRollout(ThreadC, "resp_c1", "gpt-x", 31) + Long("compacted"), old);
+            await StepAsync(service, expectedFull: true, "gaps/before");
+            var database = Path.GetFullPath(Path.Combine(sessions, "..", "usage.db"));
+            await using var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = database, Pooling = false }.ToString());
+            await db.OpenAsync();
+            async Task<long> Scalar(string sql)
+            {
+                using var cmd = db.CreateCommand();
+                cmd.CommandText = sql;
+                return Convert.ToInt64(await cmd.ExecuteScalarAsync());
+            }
+            var gone = Path.Combine(sessions, "gone.jsonl").Replace("'", "''");
+            await Scalar($"""
+                UPDATE codex_response_ledger_sources SET oversized_lines_skipped = 1;
+                CREATE TEMP TABLE one AS SELECT * FROM codex_response_ledger_sources;
+                UPDATE one SET source_path = '{gone}';
+                INSERT INTO codex_response_ledger_sources SELECT * FROM one;
+                DELETE FROM settings WHERE key LIKE 'response_ledger.oversized%';
+                SELECT 0;
+                """);
+            for (int run = 1; run <= 2; run++)
+            {
+                var again = new CodexResponseLedgerService(repository, [sessions], long.MaxValue) { ColdFileTiering = true };
+                var step = await StepAsync(again, expectedFull: true, "gaps/again");
+                Expect(step.FilesRead == (run == 1 ? 1 : 0) && step.ResponsesInserted == 0, $"gaps/again {run}: {step}.");
+            }
+            Expect(await Scalar("SELECT SUM(oversized_lines_skipped) FROM codex_response_ledger_sources") == 1
+                && await Scalar("SELECT COUNT(*) FROM codex_response_ledger_sources") == 2
+                && await Scalar("SELECT COUNT(*) FROM codex_response_ledger") == 1,
+                "gaps/again: the count was not renewed, the row of a missing file went, or a response came twice.");
+        });
+
+        await WithTieredLedgerAsync(true, async (sessions, _, service, clock) =>
+        {
+            await WriteRolloutAsync(Path.Combine(sessions, $"rollout-2026-12-01T10-00-00-{ThreadC}.jsonl"),
+                SingleResponseRollout(ThreadC, "resp_c1", "gpt-x", 31), old);
+            var zeros = Path.Combine(sessions, $"rollout-2026-12-01T10-00-01-{ThreadD}.jsonl");
+            await WriteRolloutAsync(zeros, new string('\0', 20_000), old);
+            async Task<SourceCoverageEntry> Plain(string label)
+            {
+                await StepAsync(service, expectedFull: true, label);
+                return (await service.GetCoverageAsync()).Sources.Single(x => x.Source == "codex_jsonl");
+            }
+            var blank = await Plain("gaps/zeros");
+            Expect(blank.Status == "ok" && blank.Detail.Contains("1/2") && blank.Detail.Contains("空字节"), $"gaps/zeros: {blank}.");
+            clock.Advance(10_000);
+            blank = await Plain("gaps/zeros again");
+            Expect(blank.Status == "ok", $"gaps/zeros again: {blank}.");
+            // Zero bytes and then text without a newline is a line that is not finished.
+            await WriteRolloutAsync(zeros, new string('\0', 20_000) + "{\"type\"", old.AddMinutes(1));
+            clock.Advance(10_000);
+            var half = await Plain("gaps/half");
+            Expect(half.Status == "partial", $"gaps/half: {half}.");
+        });
+    }
+
     public static async Task ColdFileTieringAsync()
     {
         await FailedReplacementCoverageAsync();
@@ -712,8 +787,8 @@ public static class CodexResponseLedgerSpecs
             Expect(phases["response_ledger.list_files"].Count == 2 &&
                 phases["response_ledger.compare_files"].Count == 2 &&
                 phases["response_ledger.full_file"].Count == 1 &&
-                phases["response_ledger.checkpoints"].Count == 2,
-                "Each full sweep must read checkpoints once. Committed writes supply their own cursors.");
+                phases["response_ledger.checkpoints"].Count == 1,
+                "With tiering off, full sweeps still list and compare files but reuse committed checkpoints.");
             var fileB = Path.Combine(sessions, $"rollout-2026-12-01T10-05-00-{ThreadB}.jsonl");
             await WriteRolloutAsync(fileB, SubagentRollout());
             clock.Advance(500);
@@ -1060,7 +1135,7 @@ public static class CodexResponseLedgerSpecs
             Expect(repeated is { FilesExamined: 1, FilesRead: 0, ResponsesInserted: 0, ResponsesAlreadyPresent: 0, FilesFailed: 0 },
                 $"partial/full-repeat: the completed rollout was read or repeated {repeated}.");
             var reads = service.Metrics.Snapshot().Operations.Single(item => item.Operation == "response_ledger.checkpoints");
-            Expect(reads.Count == 3, "Only the three full sweeps need to reload the progress table.");
+            Expect(reads.Count == 1, "Only the first full sweep needs to load the progress table when no read failed.");
             var rows = await repository.GetCodexResponseUsageAsync(T0.AddDays(-1), T0.AddDays(1));
             Expect(rows.Count == 1 && rows.Any(static row => row.ResponseId == "resp_c1"),
                 "partial/full-repeat: the response was not stored exactly once.");

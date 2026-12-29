@@ -4,6 +4,10 @@
     <TargetFramework>net8.0</TargetFramework>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="..\SpecSelection.cs" Link="SpecSelection.cs" />
     <ProjectReference Include="..\..\src\TokenScope.Core\TokenScope.Core.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="..\..\src\TokenScope.App\Desktop\SingleInstanceIpc.cs" Link="AppLinked\SingleInstanceIpc.cs" />
   </ItemGroup>
 </Project>

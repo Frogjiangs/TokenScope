@@ -29,12 +29,16 @@ function seriesStyle(color) {
   return typeof color === "string" && cssColor.test(color) ? ` style="--series:${color}"` : "";
 }
 
+// The colour of what is left: the ring, and a card that shows the same limit.
+const isLow = (state, value, threshold = 10) => state === "live" && percent(value) && value <= threshold;
+const balanceColor = (state, value) => isLow(state, value) ? "var(--warning)" : state === "live" && percent(value) ? "var(--accent)" : "var(--subtle)";
+
 export function renderBalanceRing({ remainingPercent, usageSharePercent, state = "live", lowThreshold = 10, size = 45 }) {
   const share = usageSharePercent !== undefined;
   const reading = share ? usageSharePercent : remainingPercent;
   const live = drawn(state, reading);
   const mode = live ? state : state === "withdrawn" ? "withdrawn" : "gap";
-  const low = live && !share && reading <= lowThreshold;
+  const low = !share && isLow(state, reading, lowThreshold);
   const label = share ? (live ? "占今日四家已核用量 " + formatPct(reading) : "今日用量占比暂无读数")
     : live ? `${mode === "aged" ? "上次剩余" : "剩余"} ${reading}%${low ? "，余量低" : ""}` : missing(mode);
   const diameter = size === 44 ? 44 : 45;
@@ -69,7 +73,7 @@ export function renderBalanceOverview({
 export function renderHeroModelCard({
   provider, modelId = "", label, seriesClass = "", badgeText = "", primaryLabel, primaryValue,
   primarySub = "", secondaryLabel = "", secondaryValue = "", ringPercent = null,
-  ringState = "live", statusNote = "", statusItems = [], accentVar = "", primaryExact = "",
+  ringState = "live", statusNote = "", statusItems = [], accentVar = "", primaryExact = "", limit = null,
 }) {
   const series = /^(?:model|series)-[\w-]+$/.test(seriesClass) ? seriesClass : modelSeries(modelId || label);
   const dial = ringPercent != null || ringState !== "live"
@@ -81,7 +85,7 @@ export function renderHeroModelCard({
   const note = statusItems.length ? statusItems.map(item =>
     `<span class="ts-hero-item">${escHtml(item.label)} <b aria-label="${escHtml(item.exact)}">${escHtml(item.value)}</b></span>`
   ).join(" ") : escHtml(statusNote);
-  return `<article class="balance-feature ts-hero-card ${escHtml(series)}" data-provider="${escHtml(provider)}" data-model-id="${escHtml(modelId)}"${seriesStyle(accentVar)}>
+  return `<article class="balance-feature ts-hero-card ${escHtml(series)}" data-provider="${escHtml(provider)}" data-model-id="${escHtml(modelId)}"${seriesStyle(limit ? balanceColor(limit.state, limit.remainingPercent) : accentVar)}>
     <h3><i class="model-dot" aria-hidden="true"></i><span>${escHtml(label)}</span>${badgeText ? `<span class="ts-provider-pill">${escHtml(badgeText)}</span>` : ""}</h3>
     <div class="ts-hero-reading">
       <div class="balance-forecast"><span>${escHtml(primaryLabel)}</span>

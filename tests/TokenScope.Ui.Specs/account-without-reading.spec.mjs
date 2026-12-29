@@ -11,8 +11,8 @@ const value = claim => claim.tokens ?? claim.percent;
 const list = claims => claims.map(claim => `\n      ${claim.place} => ${claim.text}`).join("");
 const owned = { personal: /Claude 个人|Fable|总览 Opus$|anthropic personal/, google: /Google|Gemini|下表 google/ };
 // The Opus card speaks for the school account while the personal one has no Tokens, and says so.
-const of = (claims, owner) => claims.filter(c => owned[owner].test(c.place) && !(owner === "personal" && c.text.includes("学校 · ")));
-const others = (claims, owner) => claims.filter(c => !owned[owner].test(c.place) && c.place !== "总览 Opus 学校行");
+const of = (claims, owner) => claims.filter(c => owned[owner].test(c.place) && !(owner === "personal" && c.text.includes("机构 · ")));
+const others = (claims, owner) => claims.filter(c => !owned[owner].test(c.place) && c.place !== "总览 Opus 机构行");
 const numbers = claims => claims.filter(c => value(c) != null);
 
 function none(claims, when) {

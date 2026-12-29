@@ -213,11 +213,6 @@ html[data-ui-variant="v4"] #overview-dashboard,
   & .ts-hero-card .ts-hero-sub { white-space: pre-line; font-size: var(--fs-caption); }
   & .balance-total { line-height: 1.35; gap: 1px 6px; }
   & .ts-hero-status { margin: 3px 0 0; font-size: var(--fs-caption); line-height: 1.35; }
-  & [data-model-id="gemini-4-neon"] .ts-hero-status {
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
 }
 
 #overview-dashboard > #ov-r1a[data-slot-variant-hero="v4"] {
@@ -238,6 +233,11 @@ html[data-ui-variant="v4"] #overview-dashboard,
     font-weight: 500;
     text-underline-offset: 3px;
   }
+  & .v4-price-note { color: var(--muted); font-size: var(--fs-caption); }
+  & .v4-today { color: var(--muted); font-size: var(--fs-caption); }
+  & .v4-today strong { color: var(--text); font-size: var(--fs-body); font-weight: 700; }
+  & .v4-head > .v4-today { margin-inline-start: auto; }
+  & .v4-head > .v4-more ~ .v4-today { margin-inline-start: 0; }
   & :is(.v4-top, .v4-lanes) {
     display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -298,41 +298,38 @@ html[data-ui-variant="v4"] #overview-dashboard,
     gap: var(--v4-gap) 12px;
     min-inline-size: 0;
   }
-  /* Leave room for the existing notes while the first quotes load. Keep the
-     desktop subgrid intact: size containment on a card breaks row alignment. */
+  /* The feet of a row of cards keep their lines from the first frame on, whatever has been converted by then: nothing below
+     moves when a line comes. Keep the desktop subgrid intact: size containment on a card breaks row alignment. */
+  & .v4-matrix {
+    & .ts-hero-card { --foot: 2; }
+    & .ts-hero-card[data-provider="deepseek"] { --foot: 1; }
+    & :is([data-model-id="gpt-6.2-sol"], [data-model-id="claude-fable-5-2"]) { --foot: 3; }
+    /* Between these widths the longer lines break once. */
+    @container v4-hero (920px <= width < 1190px) {
+      & [data-model-id="gpt-6.2-sol"] { --foot: 5; }
+      & [data-model-id="claude-fable-5-2"] { --foot: 4; }
+    }
+    & .ts-hero-status, & .ts-hero-card:not(:has(.ts-hero-status), [data-model-id="claude-opus-5-6"])::after {
+      min-block-size: calc(6px + var(--foot) * 1lh);
+    }
+    & .ts-hero-status { white-space: pre-line; }
+    & .ts-hero-card:not(:has(.ts-hero-status), [data-model-id="claude-opus-5-6"])::after {
+      content: "";
+      margin-block-start: auto;
+      font-size: var(--fs-caption);
+      line-height: 1.35;
+    }
+    /* Without a timestamp row the reserved foot still lines up with the others. */
+    @container v4-hero (width >= 920px) {
+      & .ts-hero-card::after { grid-row: 5; }
+    }
+  }
   & .v4-matrix[data-awaiting-quotes] {
-    & .v4-col-meter { container: pending-meter / inline-size; }
-    & .v4-col:is([data-brand="openai"], [data-brand="google"]) .v4-col-meter:not(:has(.v4-usd-note))::after,
-    & .v4-col[data-brand="openai"] .ts-hero-card:not(:has(.ts-hero-status))::after {
+    & .v4-col[data-brand="google"] .v4-col-meter:not(:has(.v4-usd-note))::after {
       content: "";
       font-size: var(--fs-caption);
       line-height: 1.35;
-      min-block-size: calc(6px + var(--quote-lines, 1) * 1lh);
-    }
-    @container pending-meter (width < 25.5em) {
-      & .v4-col-meter[data-brand="google"]::after { --quote-lines: 2; }
-    }
-    @container pending-meter (width < 21em) {
-      & .v4-col-meter[data-brand="openai"]::after { --quote-lines: 2; }
-    }
-    & .v4-col[data-brand="openai"] .ts-hero-status { min-block-size: calc(6px + var(--quote-lines, 1) * 1lh); }
-    /* When the official reading is also late, there is no timestamp row.
-       The reserved price note must still line up with the other notes. */
-    @container v4-hero (width >= 920px) {
-      & .v4-col[data-brand="openai"] .ts-hero-card::after { grid-row: 5; }
-    }
-    @container v4-hero (width < 920px) {
-      & .v4-col[data-brand="openai"] .ts-hero-card:not(:has(.balance-total))::after {
-        margin-block-start: calc(var(--fs-body) * 1.35);
-      }
-    }
-    /* Model cards occupy one, two or four columns. A reset and the two
-       price formats wrap at different line lengths. */
-    @container v4-hero (width < 26.5em) or (560px <= width < 54em) or (920px <= width < 111em) {
-      & [data-model-id="gpt-6.3-astra"] { --quote-lines: 2; }
-    }
-    @container v4-hero (width < 28.5em) or (560px <= width < 58em) or (920px <= width < 120em) {
-      & [data-model-id="gpt-6.2-sol"] { --quote-lines: 2; }
+      min-block-size: calc(6px + 1lh);
     }
     & [data-model-id="claude-opus-5-6"]:not(:has(.v4-peer-acct))::after {
       content: "";
@@ -340,14 +337,8 @@ html[data-ui-variant="v4"] #overview-dashboard,
       margin-block-start: 8px;
       min-block-size: calc(8px + 1lh);
     }
-    @container v4-hero (920px <= width < 90em) {
-      & [data-model-id="claude-opus-5-6"] {
-        & .balance-total { min-block-size: calc(1lh + 1px + var(--fs-caption) * 1.35); }
-        &:not(:has(.v4-peer-acct))::after { min-block-size: calc(10px + 2lh); }
-      }
-    }
-    @container v4-hero (920px <= width < 76em) {
-      & [data-model-id="claude-opus-5-6"] .balance-forecast > span { min-block-size: 2lh; }
+    @container v4-hero (920px <= width < 1320px) {
+      & [data-model-id="claude-opus-5-6"]:not(:has(.v4-peer-acct))::after { min-block-size: calc(10px + 2lh); }
     }
   }
   & .v4-matrix .balance-feature.ts-hero-card { padding: 10px var(--v4-inset) 8px; }
@@ -365,6 +356,7 @@ html[data-ui-variant="v4"] #overview-dashboard,
     line-height: 1.3;
     color: var(--text);
   }
+  & .v4-col-note { margin-inline-start: 4px; color: var(--muted); font-size: var(--fs-caption); font-weight: 500; }
   & .v4-col[data-brand="openai"] > h3 { color: var(--series-openai, var(--accent)); }
   & .v4-col[data-brand="anthropic"] > h3 { color: var(--series-anthropic, var(--warning)); }
   & .v4-col[data-brand="google"] > h3 { color: var(--series-google, var(--accent-2)); }
@@ -419,6 +411,7 @@ html[data-ui-variant="v4"] #overview-dashboard,
   & .v4-acct-info { display: flex; flex-direction: column; gap: 2px; min-inline-size: 0; }
   & .v4-acct-top { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; }
   & .v4-acct-top strong { font-size: calc(15px * var(--ui-scale)); font-weight: 700; color: var(--text); }
+  & :is(.v4-acct-row[data-spent] strong, .v4-peer-label[data-spent]) { color: var(--sem-critical-text); }
   & .v4-acct-meta { font-size: var(--fs-caption); color: var(--muted); line-height: 1.3; }
   & .v4-col-models {
     display: grid;
@@ -444,10 +437,20 @@ html[data-ui-variant="v4"] #overview-dashboard,
     color: var(--muted);
   }
   & .v4-peer-val strong { color: var(--text); font-weight: 650; }
+  /* What an older estimate was made from stands beside the number, in two lines that are together no higher than it. */
+  & .balance-forecast:has(> .ts-hero-sub) {
+    grid-template-columns: auto minmax(0, 1fr);
+    column-gap: 10px;
+    & > :first-child { grid-column: 1 / -1; }
+    & > .ts-hero-sub { align-self: center; margin: 0; color: var(--muted); font-weight: 500; line-height: 1.25; }
+  }
   /* A timestamp is shorter than two token amounts. At these widths
      keep both presentations on the same two lines. */
   @container v4-hero (920px <= width < 1320px) {
-    & .v4-peer-acct { flex-direction: column; gap: 2px; }
+    & .v4-peer-acct { flex-direction: column; gap: 2px; min-block-size: calc(10px + 2lh); }
+    /* The reset and both amounts of an account stay on one line, beside a scroll bar too. */
+    & .v4-acct-row { gap: 6px; }
+    & .v4-acct-row .balance-dial { inline-size: 32px; block-size: 32px; flex: 0 0 32px; }
   }
   /* A wrapping provider badge or account label must not move one
      column's Token figure off the baseline shared by the other three. */
@@ -475,7 +478,6 @@ html[data-ui-variant="v4"] #overview-dashboard,
   @container v4-hero (width < 920px) {
     & .v4-matrix { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto; }
     & .v4-col, & .v4-col-models { grid-row: auto; grid-template-rows: auto; }
-    & .v4-col[data-brand="deepseek"] { order: -1; }
     & .v4-col-models { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   }
   @container v4-hero (width < 560px) {
@@ -691,9 +693,6 @@ html[data-ui-variant="v4"] #overview-dashboard,
     & .v4-daily .ts-provider-row th { padding-inline-end: 5px; }
   }
 }
-
-html[data-ui-variant="v4"] #overview-dashboard:has(> #ov-r1a[data-slot-variant-hero="v4"] .ts-hero-sub)
-  > #ov-r1b[data-slot-variant-usage="v4"] { align-self: start; }
 
 /* DeepSeek appears only in the usage strip and token flow, never the hero or quota. */
 html[data-theme="colorblind"] #overview-dashboard > :is(#ov-r1b[data-slot-variant-usage="v4"], #ov-r2b[data-slot-variant-flow="v4"]) {

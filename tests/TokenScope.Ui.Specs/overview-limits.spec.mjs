@@ -22,7 +22,7 @@ for (const [name, apart] of [["read five minutes before", 5 * minute], ["read in
     await wait(apart);
     service.observe("personal/weekly_all", "zero");
     const page = await opened(service);
-    assert.equal(at(page, "Claude 个人").text, "个人 0% 7 天周窗 | 重置 12/25 03:00");
+    assert.equal(at(page, "Claude 个人").text, "个人 已用完 7 天额度 | 12/25 03:00 重置");
     await page.show(true);
     await wait(20 * minute);
     await page.show(false);

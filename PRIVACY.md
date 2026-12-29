@@ -1,35 +1,40 @@
 # Privacy
 
-[← README](README.md) · [简体中文](README.zh-CN.md) · [Changelog](CHANGELOG.md) · [Privacy](PRIVACY.md) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md)
+TokenScope is designed as a local-first Codex observability tool. This document describes the intended Public Beta behavior and the data boundary contributors must preserve.
 
-TokenScope collects usage and quota information on your Windows PC. Account labels, project paths and task titles can identify you even when message capture is off.
+## Public Beta default
 
-## What TokenScope reads
+The Public Beta default is metadata-only. TokenScope does not index prompt text or assistant-response bodies by default. A build must not be published as Public Beta until this default has been verified in the packaged artifact.
 
-Depending on the clients installed and the sources available, TokenScope can read the following local data.
+If a compatible build provides an explicit content-indexing option and the user enables it, the additional content remains local. It is sensitive data and should have clear retention and deletion controls.
 
-- Codex session logs and indexes under `CODEX_HOME` or `%USERPROFILE%\.codex`, plus quota readings from the Codex app server.
-- Claude Code transcripts, local account metadata and quota signals from discovered or configured Claude directories.
-- T3 Code records and provider instances, including Antigravity usage and cached quota information.
-- Token counts, model and tool names, working directories, timestamps, session relationships and local process statistics.
-- OpenTelemetry events that you configure a client to send to the local receiver.
+## Data TokenScope reads
 
-TokenScope may parse messages to derive session titles. Full Codex prompt and response indexing is off by default. Enabling message capture adds sensitive text to the local database. Check the active retention settings before enabling it.
+Depending on enabled features and available Codex versions, TokenScope may read:
+
+- Local Codex session JSONL files and session indexes under `CODEX_HOME` or the user's `.codex` directory.
+- Session metadata such as identifiers, timestamps, working directories, model names, tool names, and task relationships.
+- Local token-usage events and cumulative snapshots.
+- Quota and reset snapshots exposed through a supported local Codex surface.
+- Optional OpenTelemetry data sent by Codex to the TokenScope receiver.
+- Local process resource information used for CPU and memory views.
+
+TokenScope should read only what is needed for the enabled feature. Unsupported or ambiguous fields must be reported as unknown instead of being silently reinterpreted.
 
 ## Data TokenScope stores
 
-By default, the desktop app stores its state here. A custom data directory overrides this location.
+TokenScope stores its application state under:
 
 ```text
 %LOCALAPPDATA%\TokenScope
 ```
 
-The directory can contain these files and records.
+This may include:
 
 - `tokenscope.db`, its SQLite sidecar files, and database backups.
 - `settings.json`.
 - `runtime.log` and bounded diagnostic metadata.
-- Source checkpoints, account identifiers, quota history, task titles, usage records and display preferences.
+- Source checkpoints, freshness state, display preferences, and retained aggregates.
 
 Codex source files remain in their original locations. TokenScope does not own or delete them.
 
@@ -37,17 +42,23 @@ Codex source files remain in their original locations. TokenScope does not own o
 
 TokenScope does not operate a project-hosted cloud service, advertising service, analytics account, or remote sync backend.
 
-- The OpenTelemetry receiver is enabled by default at `127.0.0.1:4319`. You can disable it or change its port. Client export requires separate configuration.
-- The full dashboard binds to loopback only. It prefers `127.0.0.1:48271` and selects a free dynamic port if necessary.
-- The browser dashboard uses a runtime-scoped local access token. The token is read from the URL fragment, removed from the address bar and browser history, and kept in session storage for that browser tab.
+- The optional OpenTelemetry receiver binds to `127.0.0.1:4319` by default and is configurable.
+- The full dashboard binds to loopback only. It prefers port `48271` and selects a free dynamic port if necessary.
+- The browser dashboard uses a runtime-scoped local access token.
 
-The dashboard runs locally. Provider clients can contact their services when refreshing account or quota information. Browser storage can retain display preferences.
+No LAN or internet access is required for the local dashboard itself. Operating-system components, package restore, Codex, or links opened by the user may have their own network behavior outside TokenScope.
 
 ## Retention and deletion
 
-Retention varies by record type. To remove local data, exit TokenScope from the tray and stop any separately configured background launcher. Review the active data directory and back up anything you want to keep. Remove `%LOCALAPPDATA%\TokenScope` (or the configured custom data directory), including SQLite sidecars, and review any external backups. Deleting the portable program folder alone leaves the data in place.
+Retention settings may differ by data class and version. The interface should disclose the active policy rather than imply that all rows share one lifetime.
 
-The original client logs remain on disk. Launching TokenScope again can rebuild records from those logs.
+To remove TokenScope data:
+
+1. Exit TokenScope so the database and sidecar files are closed.
+2. Uninstall the application if installed.
+3. If local data was retained by the uninstaller, remove the `%LOCALAPPDATA%\TokenScope` directory manually after reviewing it.
+
+Uninstalling TokenScope must not delete Codex source files. Backups made outside the application directory are the user's responsibility.
 
 ## Accuracy and privacy
 
@@ -55,7 +66,7 @@ The original client logs remain on disk. Launching TokenScope again can rebuild 
 
 ## Sharing diagnostics
 
-Use a synthetic example for public reports. Keep raw logs, session files and databases private. Remove the following from any screenshot or diagnostic excerpt.
+Before sharing a report, screenshot, export, database, or log, remove:
 
 - prompt and response text;
 - credentials and dashboard access tokens;
@@ -63,4 +74,4 @@ Use a synthetic example for public reports. Keep raw logs, session files and dat
 - absolute paths and machine identifiers;
 - any data belonging to another person or organization.
 
-See [Security](SECURITY.md) for private vulnerability reporting.
+Use synthetic fixtures for bug reports whenever possible. See [Security](SECURITY.md) for private vulnerability reporting.

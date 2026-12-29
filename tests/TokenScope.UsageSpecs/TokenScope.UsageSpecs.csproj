@@ -5,6 +5,7 @@
     <DefineConstants Condition="Exists('../../src/TokenScope.Core/Storage/TelemetryRepository.QuotaForecastV2.cs')">$(DefineConstants);QUOTA_FORECAST_V2</DefineConstants>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="..\SpecSelection.cs" Link="SpecSelection.cs" />
     <ProjectReference Include="..\..\src\TokenScope.Core\TokenScope.Core.csproj" />
   </ItemGroup>
 </Project>

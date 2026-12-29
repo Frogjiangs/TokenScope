@@ -19,6 +19,7 @@ internal sealed class NativeCompactWindow : NativeTelemetryWindowBase
 {
     private static readonly ControlTemplate StaticProgressBarTemplate =
         CreateStaticProgressBarTemplate();
+    private static Style? s_darkScrollBarStyle;
     private readonly Action _openFullDashboard;
     private readonly NativeQuickLookPanel _quick = new();
     private readonly Expander _processDetails;
@@ -79,8 +80,11 @@ internal sealed class NativeCompactWindow : NativeTelemetryWindowBase
         {
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            Background = SurfaceBrush,
             Padding = new Thickness(14, 2, 14, 14)
         };
+        scroll.Resources[typeof(System.Windows.Controls.Primitives.ScrollBar)] =
+            s_darkScrollBarStyle ??= CreateDarkScrollBarStyle();
         Grid.SetRow(scroll, 1);
         var stack = new StackPanel();
         var content = new StackPanel();
@@ -615,24 +619,12 @@ internal sealed class NativeCompactWindow : NativeTelemetryWindowBase
 
     private FrameworkElement BuildHeader()
     {
-        var header = new Grid
-        {
-            Margin = new Thickness(15, 0, 10, 0),
-            Background = SurfaceBrush,
-            Cursor = WpfCursors.SizeAll
-        };
+        var header = new Grid();
         header.ColumnDefinitions.Add(new ColumnDefinition());
         header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        header.MouseLeftButtonDown += (_, args) =>
-        {
-            if (args.ButtonState == MouseButtonState.Pressed)
-            {
-                DragMove();
-            }
-        };
 
         var brand = new StackPanel
         {
@@ -723,7 +715,91 @@ internal sealed class NativeCompactWindow : NativeTelemetryWindowBase
         closeButton.Click += (_, _) => Close();
         Grid.SetColumn(closeButton, 4);
         header.Children.Add(closeButton);
-        return header;
+
+        var container = new Border
+        {
+            Background = SurfaceBrush,
+            Padding = new Thickness(15, 0, 10, 0),
+            Cursor = WpfCursors.SizeAll,
+            Child = header
+        };
+        container.MouseLeftButtonDown += (_, args) =>
+        {
+            if (args.ButtonState == MouseButtonState.Pressed
+                && !NativeWindowFrame.IsClientResizeZone(args.GetPosition(this), ActualWidth, ActualHeight))
+            {
+                DragMove();
+            }
+        };
+        return container;
+    }
+
+    private static Style CreateDarkScrollBarStyle()
+    {
+        const string xaml = """
+            <Style xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                   xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                   TargetType="{x:Type ScrollBar}">
+              <Setter Property="Width" Value="8"/>
+              <Setter Property="MinWidth" Value="8"/>
+              <Setter Property="Margin" Value="0,2,6,12"/>
+              <Setter Property="Background" Value="#080C10"/>
+              <Setter Property="Focusable" Value="False"/>
+              <Setter Property="IsTabStop" Value="False"/>
+              <Setter Property="SnapsToDevicePixels" Value="True"/>
+              <Setter Property="Template">
+                <Setter.Value>
+                  <ControlTemplate TargetType="{x:Type ScrollBar}">
+                    <Grid Background="{TemplateBinding Background}" SnapsToDevicePixels="True">
+                      <Track x:Name="PART_Track" IsDirectionReversed="True">
+                        <Track.DecreaseRepeatButton>
+                          <RepeatButton Command="ScrollBar.PageUpCommand" Focusable="False" IsTabStop="False">
+                            <RepeatButton.Template>
+                              <ControlTemplate TargetType="{x:Type RepeatButton}">
+                                <Border Background="Transparent"/>
+                              </ControlTemplate>
+                            </RepeatButton.Template>
+                          </RepeatButton>
+                        </Track.DecreaseRepeatButton>
+                        <Track.Thumb>
+                          <Thumb Focusable="False" IsTabStop="False" MinHeight="28">
+                            <Thumb.Template>
+                              <ControlTemplate TargetType="{x:Type Thumb}">
+                                <Border x:Name="ThumbBar"
+                                        Background="#25303D"
+                                        CornerRadius="3"
+                                        Margin="1,0"/>
+                                <ControlTemplate.Triggers>
+                                  <Trigger Property="IsMouseOver" Value="True">
+                                    <Setter TargetName="ThumbBar" Property="Background" Value="#5B6C7B"/>
+                                  </Trigger>
+                                  <Trigger Property="IsDragging" Value="True">
+                                    <Setter TargetName="ThumbBar" Property="Background" Value="#8B9BAA"/>
+                                  </Trigger>
+                                </ControlTemplate.Triggers>
+                              </ControlTemplate>
+                            </Thumb.Template>
+                          </Thumb>
+                        </Track.Thumb>
+                        <Track.IncreaseRepeatButton>
+                          <RepeatButton Command="ScrollBar.PageDownCommand" Focusable="False" IsTabStop="False">
+                            <RepeatButton.Template>
+                              <ControlTemplate TargetType="{x:Type RepeatButton}">
+                                <Border Background="Transparent"/>
+                              </ControlTemplate>
+                            </RepeatButton.Template>
+                          </RepeatButton>
+                        </Track.IncreaseRepeatButton>
+                      </Track>
+                    </Grid>
+                  </ControlTemplate>
+                </Setter.Value>
+              </Setter>
+            </Style>
+            """;
+        var style = (Style)XamlReader.Parse(xaml);
+        style.Seal();
+        return style;
     }
 
     private WpfProgressBar CreateStaticProgressBar(

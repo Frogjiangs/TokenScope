@@ -13,14 +13,19 @@
 // - A region is rewritten only when its markup changes, and focus returns to
 //   the same control. deactivate() leaves content and scroll position alone.
 import {
-  glanceReason, formatTokens as baseTokens, number as baseNumber,
-  windowLabel as baseWindow, modelSeries as baseSeries,
+  glanceReason, nearDay, formatTokens as baseTokens, number as baseNumber,
+  windowLabel as baseWindow, modelSeries as baseSeries, googleFamily,
 } from "../../t3-dashboard.js";
 import {
   percentText, poolName, poolNames, renderQuotaHistoryChart, renderTokenFlowChart,
 } from "./charts-wiring.js";
 import { countOf } from "../../usage-hold.js";
-import { basisText, claudeFigureId, claudeLimit, leftText, quotaWords, googleFigureId } from "../../quota-figures.js";
+import { unread } from "../../last-parts.js";
+import { basisText, claudeFigureId, claudeGaps, claudeLimit, googleGaps, leftText, listedClaudeScope, partialWhy, quotaWords, googleFigureId, tighterLimit, tighterText, usedSince } from "../../quota-figures.js";
+import {
+  UNIFIED_FORECAST_COPY as copy, basisLabel, formatDualWindowNotice, formatExclusiveNotice,
+  formatForecastUsd, formatRoundUsdInterval, priceTierLabel, tierLabel,
+} from "../../unified-forecast.js";
 
 const SCHEME_ROUTE = "/api/v1/claude/scheme-b";
 const OBSERVATION_ROUTE = "/api/v1/t3/antigravity/observations";
@@ -48,7 +53,7 @@ const AG_REASONS = new Map(Object.entries({
 }));
 
 const ACCOUNTS = Object.freeze([["school", "an-r1a"], ["personal", "an-r1b"]]);
-const ACCOUNT_NAMES = new Map([["school", "学校"], ["personal", "个人"]]);
+const ACCOUNT_NAMES = new Map([["school", "机构"], ["personal", "个人"]]);
 const AN_SLOTS = ["#an-r1a", "#an-r1b", "#an-r2a", "#an-r2b"];
 const GG_SLOTS = ["#gg-r1a", "#gg-r1b", "#gg-r2a", "#gg-r2b"];
 // Spec §4.2 order for the pools below the 7-day all-model ring; anything else follows.
@@ -57,8 +62,6 @@ const SCOPE_ORDER = ["five_hour", "weekly_opus", "weekly_sonnet", "weekly_scoped
 const WEEKLY_ALL = poolName("weekly_all");
 const FIVE_HOUR = poolName("five_hour");
 const DEDICATED = new Set(["weekly_opus", "weekly_sonnet", "weekly_scoped", "weekly_oauth_apps", "weekly_cowork"]);
-// User decision (2026-12-16): Cowork and OAuth pools are never used and stay at 100%, so no account lists them.
-const IGNORED_SCOPES = new Set(["weekly_cowork", "weekly_oauth_apps"]);
 // Source names of providers.js claudeSources.
 const SOURCES = new Map([
   ["t3_provider_log", "T3 事件"], ["t3_seed_csv", "T3 存档"], ["claude_config_cache", "本地快照"],
@@ -72,6 +75,9 @@ const FAMILIES = new Map([
 const MODEL_NAMES = new Map([[NEON, "Gemini 4 Neon"],
   ...["low", "medium", "high", "xhigh"].map((level, i) =>
     [NEON + "-" + level, "Gemini 4 Neon · " + ["Low", "Medium", "High", "xHigh"][i]])]);
+// "Opus 5.6" for claude-opus-5-6; an id of another form stays as it is.
+const modelName = id => MODEL_NAMES.get(id) ?? id.replace(/^claude-([a-z])([a-z]+)-(\d+)(?:-(\d{1,2}))?$/,
+  (_, first, rest, major, minor) => `${first.toUpperCase()}${rest} ${major}${minor ? "." + minor : ""}`);
 const PERIODS = [["today", "今日"], ["yesterday", "昨日"], ["7d", "近 7 天"]];
 
 const finite = Number.isFinite;
@@ -106,7 +112,9 @@ const dateClock = (tz, value) => finite(at(value))
 function nextReset(tz, value, now) {
   const time = at(value);
   if (!finite(time)) return "未报告";
-  return time > now ? dateClock(tz, value) : `${dateClock(tz, value)} 已过`;
+  // An hour from now and next week must not look alike.
+  const near = nearDay(time, tz, now);
+  return near ? `${near}\u00a0${clock(tz, time)}` : time > now ? dateClock(tz, value) : `${dateClock(tz, value)} 已过`;
 }
 // Same-day stamps stay short ("快照 18:04"); a stamp from another day keeps its date on one line.
 const dayKey = (tz, value) => timeFormat(tz, { year: "numeric", month: "2-digit", day: "2-digit" }).format(at(value));
@@ -183,20 +191,95 @@ function ledger(rootEl, write, html) {
   write.seed(find(), html);
 }
 
+// The detailed tables below a view are drawn by another part of the page.
+function tell(rootEl, name, detail) {
+  const EventCtor = rootEl.ownerDocument?.defaultView?.CustomEvent ?? globalThis.CustomEvent;
+  if (typeof rootEl.dispatchEvent === "function" && EventCtor) rootEl.dispatchEvent(new EventCtor(name, { bubbles: true, detail }));
+}
+
 // Initial readiness only (BN-5): later range loading belongs to the chart wiring.
 function settle(rootEl, selectors) {
   for (const selector of selectors) rootEl.querySelector(selector)?.removeAttribute("aria-busy");
 }
 
+// Keep the card and its model list on the same selected reading, including a retained quote.
+function forecastWindow(ctx, figure, name) {
+  const selected = figure && ctx.conversions.unified(figure);
+  let gap = "";
+  if (!figure) gap = copy.no_verified_readings;
+  else if (!selected) gap = ctx.conversions.unifiedFailed?.(figure.provider) ? copy.error : copy.unmatched;
+  else if (selected.state === "t4") gap = selected.reasonText;
+  else if (selected.state === "pool_only") gap = "这个额度没有按模型换算";
+  return { figure, name, selected, gap };
+}
+
+function forecastReading(selected, v) {
+  const { pool } = selected;
+  const stamp = stampFor(v.tz, pool.observedAt, v.now);
+  const left = leftText(pool.remainingPercent);
+  return [selected.previous && copy.previous, left && "余 " + left, stamp && "读数 " + stamp].filter(Boolean).join(" · ");
+}
+
+function forecastValues({ figure, name, selected, gap }, modelId, v) {
+  const t = told(figure, v);
+  const model = selected?.state === "ready" ? selected.modelsById.get(modelId) : null;
+  if (!model || model.confidenceTier === "T4") return {
+    badgeText: selected?.state === "t4" || model?.confidenceTier === "T4" ? tierLabel("T4") : "官方额度",
+    primaryLabel: "官方剩余额度", primaryValue: t.text, primarySub: name,
+    secondaryLabel: t.shown ? "下次重置" : t.note ? "重置前" : "", secondaryValue: t.shown ? t.resets : t.note,
+    statusNote: gap || "这个模型暂无换算",
+  };
+  return {
+    badgeText: tierLabel(model.confidenceTier), primaryLabel: "预计剩余 Token",
+    primaryValue: "约 " + v.tokens(model.leftTokens), primaryExact: `预计剩余 ${v.exact(model.leftTokens)} Token`,
+    primarySub: [name, forecastReading(selected, v)].filter(Boolean).join(" · "),
+    secondaryLabel: "整轮", secondaryValue: "约 " + v.tokens(model.roundTokens),
+    // The badge already says "measured in this round" and "worked out from the shared limit".
+    statusNote: [!["calibrated", "pool_extrapolated"].includes(model.basisCode) && basisLabel(model.basisCode), selected.previous && t.ring === "live" && "当前余 " + t.text,
+      "重置 " + t.resets].filter(Boolean).join(" · "),
+  };
+}
+
+// Text rows sit outside the full-card links. All values come from the selected model itself.
+function forecastRows(windows, v) {
+  const { e } = v;
+  const head = `<table><thead><tr><th scope="col">只用这个模型</th><th scope="col">剩余 Token</th><th scope="col">整轮 Token</th>`
+    + `<th scope="col">折合 API 价<small>剩余 / 整轮（90% 可能的范围）</small></th></tr></thead><tbody>`;
+  const sections = windows.map(({ name, selected, gap }) => {
+    if (!selected) return `<p>${e(name)} · ${e(gap)}</p>`;
+    const { pool } = selected;
+    const caption = [name, tierLabel(pool.poolConfidenceTier), forecastReading(selected, v),
+      "预估截至 " + stampFor(v.tz, selected.asOf, v.now), gap].filter(Boolean).join(" · ");
+    const models = pool.models.map(model => {
+      if (model.confidenceTier === "T4") return `<tr><th scope="row">${e(modelName(model.modelId))}</th><td colspan="3">${e(tierLabel("T4"))}</td></tr>`;
+      const basis = basisLabel(model.basisCode)
+        + (model.basisCode === "calibrated_ratio" ? ` ${model.multiplierBeta}×` : "");
+      const price = model.priceTier === "exact_official" || model.basisCode === model.priceTier ? "" : ` · ${priceTierLabel(model.priceTier)}`;
+      const tokens = n => `<td><span aria-label="${e(`精确 ${v.exact(n)} Token`)}">${e(v.tokens(n))}</span></td>`;
+      return `<tr><th scope="row">${e(modelName(model.modelId))}<small>${e(basis + price)}</small></th>${tokens(model.leftTokens)}${tokens(model.roundTokens)}`
+        + `<td>${e(formatForecastUsd(model.leftUsd))} / ${e(formatForecastUsd(model.roundUsd.value))}`
+        + `<small>${e(formatForecastUsd(model.roundUsd.low90))}–${e(formatForecastUsd(model.roundUsd.high90))}</small></td></tr>`;
+    }).join("");
+    const interval = selected.state === "pool_only" && formatRoundUsdInterval(pool.poolRoundUsd);
+    return `<section data-figure-id="${e(pool.figureId)}"><h4>${e(caption)}</h4>`
+      + (interval ? `<p>${e(copy.interval)} ${e(interval)}</p>` : "")
+      + (models && head + models + "</tbody></table>") + "</section>";
+  }).join("");
+  if (!sections) return "";
+  const notices = [windows.length > 1 && formatDualWindowNotice(),
+    windows.some(row => row.selected?.pool.models.length > 1) && formatExclusiveNotice()].filter(Boolean).join("");
+  return `<div class="v3-forecasts"><h3>换成各个模型</h3>`
+    + (notices ? `<p>${e(notices)}</p>` : "") + sections + "</div>";
+}
+
 // ---------------------------------------------------------------- Anthropic
 
-// School has one valid pool, the 5-hour one: its 7-day pools stay at 100% and are invalid, so it lists none of them.
-function listedPool(account, pool) {
-  if (!pool) return false;
-  if (IGNORED_SCOPES.has(pool.scope)) return false;
-  if (account === "school" && typeof pool.scope === "string" && pool.scope.startsWith("weekly_")) return false;
-  return true;
-}
+// The limit that holds one family beside the one of its account.
+const dedicatedName = family => family + " 专用";
+const rowName = (scope, model) => {
+  const name = poolName(scope, model);
+  return scope === "weekly_scoped" ? name.replace(/^([A-Z][a-z]+) 7 天额度$/, (_, family) => dedicatedName(family)) : name;
+};
 
 const rank = scope => SCOPE_ORDER.includes(scope) ? SCOPE_ORDER.indexOf(scope) : SCOPE_ORDER.length;
 
@@ -211,7 +294,7 @@ function told(figure, v) {
   return { ...words, resets, seen: words.ring === "live" ? `观测\u00a0${stampFor(v.tz, figure.readAt, v.now)}` : "" };
 }
 
-function anthropicBadge(ctx, data, loaded, usable, v) {
+function anthropicBadge(ctx, account, data, loaded, usable, v) {
   if (!loaded) {
     const gap = routeGap(ctx, SCHEME_ROUTE);
     return { tone: gap ? "warning" : "partial", text: gap ?? "读取中" };
@@ -219,33 +302,38 @@ function anthropicBadge(ctx, data, loaded, usable, v) {
   const header = ctx.schemeB?.header;
   if (data.unconfirmed) return { tone: "partial", text: `正在确认账户 · ${stampFor(v.tz, header?.asOf, v.now)} 的读数` };
   if (header?.refreshState === "failed") return { tone: "warning", text: "刷新失败，保留同代上次有效数据" };
-  if (data.state === "ready" && usable) {
-    return { tone: "official", text: `更新于 ${clock(v.tz, header?.asOf)}` };
-  }
-  if (data.state === "partial" && usable) {
+  if (usable) {
     if (data.reasons?.includes("collector_lag") && data.pools?.some(p => p.withdrawalReason === "no_valid_until"))
       return { tone: "partial", text: "正在补采" };
-    return { tone: "partial", text: `部分读数 · ${clock(v.tz, header?.asOf)}` };
+    const gaps = claudeGaps(ctx.figures, account, partialWhy(data.state, data.reasons), reason), time = clock(v.tz, header?.asOf);
+    if (gaps.length) return { tone: "partial", text: `${gaps.join("、")} · ${time}` };
+    // Some plans report no session limit. The card has no row for it, so the head names it, without a warning.
+    const session = ctx.figures.get(claudeFigureId(account, "five_hour"));
+    return { tone: "official", text: `更新于 ${time}${!session || session.state === "none" ? " · 没有 5 小时读数" : ""}` };
   }
   return { tone: "warning", text: reasons(data.reasons, data.state) };
 }
 
-// The account's lead ring: the 7-day all-model pool, or School's 5-hour pool.
+// Confirmed that nothing is left, as on the overview. An old zero stays "上次 0%".
+const spent = figure => figure?.state === "current" && figure.left === 0;
+
+// The account's lead ring: the 7-day all-model pool, or Organization's 5-hour pool.
 function weeklyMeter(ctx, figure, source, why, v, label) {
   const t = told(figure, v);
-  return ctx.cards.renderBalanceOverview({ remainingPercent: t.shown ? figure.left : null, state: t.ring, label: `${label} ${t.text}`,
+  return ctx.cards.renderBalanceOverview({ remainingPercent: t.shown ? figure.left : null, state: t.ring, label: `${label} ${spent(figure) ? "已用完" : t.text}`,
     meta: [t.shown ? "" : t.note, ...(figure ? [source, t.seen] : [why])].filter(Boolean).join(" · "),
     resetsAtLabel: figure ? t.resets : "" });
 }
 
-function poolRow(figure, scope, name, source, i, account, pressed, v) {
+function poolRow(figure, scope, name, source, i, account, pressed, v, shared = null) {
   const { e } = v, t = told(figure, v);
-  const value = t.shown ? `${t.ring === "live" ? "余 " : ""}${t.text} · 已用 ${leftText(100 - figure.left)}` : t.text;
+  const value = spent(figure) ? "已用完" : t.shown ? `${t.ring === "live" ? "余 " : ""}${t.text} · 已用 ${leftText(100 - figure.left)}` : t.text;
   const reset = figure.resetsAt == null ? t.resets : at(figure.resetsAt) > v.now ? t.resets + " 重置" : `${dateClock(v.tz, figure.resetsAt)} 已到重置时刻`;
-  const meta = [t.shown ? "" : t.note, reset, source, t.seen].filter(Boolean).join(" · ");
+  const held = shared && t.ring === "live" && quotaWords(shared, String).ring === "live" && shared.left < figure.left ? `还受共用的 ${leftText(shared.left)} 限制` : "";
+  const meta = [t.shown ? "" : t.note, held, reset, source, t.seen].filter(Boolean).join(" · ");
   // A missing reading keeps an empty track: no fill is drawn for it.
   const fill = t.shown ? `<i style="--v3-fill:${Math.round(clampPct(figure.left) * 10) / 10}%"></i>` : "";
-  return `<button type="button" class="v3-pool-row" data-v3-pool-index="${i}" data-v3-focus="${account}:pool:${i}" data-state="${t.ring}"${t.ring === "live" && figure.left <= 10 ? " data-low" : ""} aria-pressed="${pressed}" aria-controls="an-r2a">`
+  return `<button type="button" class="v3-pool-row" data-v3-pool-index="${i}" data-v3-focus="${account}:pool:${i}" data-state="${t.ring}"${t.ring === "live" && figure.left <= 10 ? " data-low" : ""}${spent(figure) ? " data-spent" : ""} aria-pressed="${pressed}" aria-controls="an-r2a">`
     + `<i class="v3-pool-swatch" data-dash="${dashOf(scope)}" aria-hidden="true"></i>`
     + `<span class="v3-pool-name">${e(name)}</span>`
     + `<span class="v3-pool-bar" aria-hidden="true">${fill}</span>`
@@ -253,33 +341,65 @@ function poolRow(figure, scope, name, source, i, account, pressed, v) {
     + `<span class="v3-pool-meta">${e(meta)}</span></button>`;
 }
 
+// The other limit of the account, if that one leaves less for this model now.
+function tighterNote(ctx, figure, modelId, v) {
+  const unified = ctx.conversions.unifiedEnabled?.(figure?.provider);
+  const least = tighterLimit(ctx.figures, figure, row => {
+    if (unified) {
+      const made = ctx.conversions.unified(row);
+      return made && !made.previous ? made.modelsById?.get(modelId)?.leftTokens : null;
+    }
+    const made = ctx.conversions.of(row);
+    return !made?.same ? null : row.provider === "google" ? made.leftTokens : made.models.find(item => item.modelId === modelId)?.leftTokens;
+  });
+  return tighterText(least, v.tokens);
+}
+
+const withNote = (values, note) => ({ ...values, statusNote: [values.statusNote, note].filter(Boolean).join(" · ") });
+
+// What was used after an old reading has been taken off: the line above the Tokens says so, and no line is added for it.
+function leftLabel(made, v) {
+  const since = usedSince(made, v.tokens);
+  return !since ? "预计剩余 Token" : made.usedUp ? since : `已扣${since}，剩余 Token`;
+}
+
 // The card of a model shows the limit that counts now, by the rule of the overview (claudeLimit).
-function familyCell(ctx, account, family, v) {
+function familyCell(ctx, account, family, v, windows) {
   const { e } = v, { modelId, label } = FAMILIES.get(family);
-  const figure = claudeLimit(ctx.figures, account, family), t = told(figure, v), made = ctx.conversions.of(figure);
-  // Only the limits of the whole account are converted.
-  const own = figure !== claudeLimit(ctx.figures, account);
-  const name = own ? poolName("weekly_scoped", family) : figure ? figure.minutes === 300 ? FIVE_HOUR : WEEKLY_ALL : "";
+  const figure = claudeLimit(ctx.figures, account, family), t = told(figure, v);
+  const made = windows ? null : ctx.conversions.of(figure);
+  const shared = claudeLimit(ctx.figures, account), own = figure !== shared, fable = family === "fable";
+  // Fable has a limit of its own beside the one of the account. The card names the one that counts now, as the row above does.
+  const name = fable ? own ? dedicatedName("Fable") : figure ? accountName(ctx, account) + "共用" + (figure.minutes === 300 ? " 5 小时" : "") : ""
+    : own ? `${label.split(" ")[0]} 7 天额度` : figure ? figure.minutes === 300 ? "5 小时额度" : "7 天额度" : "";
+  const other = !fable ? null : own ? shared
+    : ctx.figures.all().find(row => row.id.startsWith(`claude.${account}.7d.scoped-`) && row.id.includes(family));
+  const lower = ["current", "idle", "last"].includes(other?.state) && figure?.left < other.left;
+  const counts = fable && figure ? `按${lower ? "较低的" : ""}${own ? "专用" : "共用"}额度算` : "";
   const model = made?.models.find(item => item.modelId === modelId);
-  const values = safe(model?.leftTokens) && safe(model.roundTokens) && model.leftTokens <= model.roundTokens ? {
-    badgeText: `${figure.minutes === 300 ? "5 小时" : "周窗"} ${basisText(figure, made, value => stampFor(v.tz, value, v.now))}`,
-    primaryLabel: "预计剩余 Token", primaryValue: "约 " + v.tokens(model.leftTokens), primaryExact: `预计剩余 ${v.exact(model.leftTokens)} Token`,
-    secondaryLabel: "整轮", secondaryValue: "约 " + v.tokens(model.roundTokens), statusNote: `重置 ${t.resets} · 按本池估算`,
+  const reading = windows?.get(figure?.id) ?? forecastWindow(ctx, null, "");
+  const limited = `受${/^[A-Z\d]/.test(name) ? " " : ""}${name}${fable ? "额度" : ""}限制`;
+  const estimate = windows && forecastValues(fable ? { ...reading, name } : reading, modelId, v), tighter = tighterNote(ctx, figure, modelId, v);
+  const values = windows ? estimate.primaryExact ? withNote(withNote(estimate, counts), tighter) : estimate
+    : safe(model?.leftTokens) && safe(model.roundTokens) && model.leftTokens <= model.roundTokens ? {
+    badgeText: `${name}${fable ? "余" : ""} ${basisText(figure, made, value => stampFor(v.tz, value, v.now))}`,
+    primaryLabel: leftLabel(made, v), primaryValue: "约 " + v.tokens(model.leftTokens), primaryExact: `预计剩余 ${v.exact(model.leftTokens)} Token`,
+    secondaryLabel: "整轮", secondaryValue: "约 " + v.tokens(model.roundTokens), statusNote: [`重置 ${t.resets}`, counts || "按这份额度估算", tighter].filter(Boolean).join(" · "),
   } : t.shown ? {
-    badgeText: "官方额度", primaryLabel: "原生剩余额度", primaryValue: t.text, primarySub: `瓶颈 · ${name}`,
+    badgeText: "官方额度", primaryLabel: "剩余额度", primaryValue: t.text, primarySub: limited,
     secondaryLabel: "下次重置", secondaryValue: t.resets,
     statusNote: !own && ctx.heroStatus !== "failed" && ctx.conversions.awaited(figure) ? "Token 换算中" : "",
-  } : { primaryLabel: "原生剩余额度", primaryValue: t.text, primarySub: name && `瓶颈 · ${name}`,
+  } : { primaryLabel: "剩余额度", primaryValue: t.text, primarySub: name && limited,
     secondaryLabel: t.note ? "重置前" : "", secondaryValue: t.note };
   const card = ctx.cards.renderHeroModelCard({
     provider: "anthropic", modelId, label, seriesClass: v.series(modelId), ...values,
   });
   const basis = [`${label} · ${accountName(ctx, account)}`, values.badgeText,
     values.primaryExact || `${values.primaryLabel} ${values.primaryValue}`, values.primarySub,
-    `${values.secondaryLabel} ${values.secondaryValue}`.trim(), values.statusNote, "查看原生额度池"]
+    `${values.secondaryLabel} ${values.secondaryValue}`.trim(), values.statusNote, "查看各账户额度"]
     .filter(Boolean).join(" · ");
   return `<div class="v3-cell" data-v3-card="anthropic:${account}:${family}">${card}`
-    + `<a class="v3-basis" href="#claude-pools" data-v3-focus="${account}:${family}" aria-label="${e(basis)}"></a></div>`;
+    + `<a class="v3-basis" href="#claude-pools" data-v3-account="${account}" data-v3-focus="${account}:${family}" aria-label="${e(basis)}"></a></div>`;
 }
 
 function subagentNote(models, v) {
@@ -296,31 +416,59 @@ function subagentNote(models, v) {
     : `其中子代理至少 ${text}（${models.length - counted} 个模型未报告）`;
 }
 
-function anthropicFoot(account, data, state, v) {
+// What Claude Code used on its own, which the 48 hours have too. The link beside it leads to what it was for.
+function sideNote(models, v) {
+  const own = (models ?? []).filter(item => safe(item?.side));
+  return own.length ? `后台调用 ${v.tokens(own.reduce((sum, item) => sum + item.side, 0))}（${formatForecastUsd(own.reduce((sum, item) => sum + item.sideUsd, 0))}）` : "";
+}
+
+// What the account used since midnight, from the same reading as its 48 hours. A reading of yesterday says nothing about today.
+function usedToday(data, asOf, v) {
+  const readAt = at(data.flow?.at?.(-1)?.to ?? asOf), models = data.models48h ?? [];
+  if (!finite(readAt) || dayKey(v.tz, readAt) !== dayKey(v.tz, v.now)) return null;
+  return models.every(item => safe(item?.today)) ? models.reduce((sum, item) => sum + item.today, 0) : null;
+}
+
+function anthropicFoot(ctx, account, data, state, v) {
   const { e } = v;
   const known = state.usable && safe(data.exact48h);
-  const value = !state.loaded ? "读取中" : known ? v.tokens(data.exact48h) : "未核";
-  const aria = known ? ` aria-label="${e(`精确 ${v.exact(data.exact48h)} Token`)}"` : "";
+  const period = (label, tokens, missing) => `<span class="v3-foot-period">`
+    + `<span class="v3-foot-label">${label}${known && data.partial48h ? coverageSuffix("partial") : ""}</span>`
+    + `<strong class="v3-foot-value"${safe(tokens) ? ` aria-label="${e(`精确 ${v.exact(tokens)} Token`)}"` : ""}>${e(safe(tokens) ? v.tokens(tokens) : missing)}</strong></span>`;
+  const none = !state.loaded ? "读取中" : "未核";
+  // One entry for each part of the 48 hours that is named on its own.
   const note = [
     state.loaded && !state.usable ? state.why : "",
-    state.usable ? subagentNote(data.models48h, v) : "",
+    state.usable ? "近 48 小时" + subagentNote(data.models48h, v) : "",
+    state.usable ? sideNote(data.models48h, v) : "",
   ].filter(Boolean).join(" · ");
+  // Without an account there is no table to go to. The note in its place says why.
+  const link = state.absent ? "" : `<a class="v3-link" href="#claude-recent-title" data-v3-usage="${account}"${state.waits ? ' aria-busy="true"' : ""}>${state.waits ? "正在核对账户" : "各模型用量 ↓"}</a>`;
   return `<footer class="v3-foot" data-v3-foot="${account}">`
-    + `<span class="v3-foot-label">近 48 小时用量${known && data.partial48h ? coverageSuffix("partial") : ""}</span>`
-    + `<span><strong class="v3-foot-value"${aria}>${e(value)}</strong></span>`
-    + `<div class="v3-share"><span>${e(note)}</span><a class="v3-link" href="#claude-recent-title">原生模型分项 ↓</a></div>`
+    + period("今日", known ? usedToday(data, ctx.schemeB?.header?.asOf, v) : null, known ? "等新读数" : none)
+    + period("近 48 小时", known ? data.exact48h : null, none)
+    + `<div class="v3-share"><span>${e(note)}</span>${link}</div>`
     + "</footer>";
 }
 
-function anthropicPillar(ctx, account, id, filter, v) {
+// A published offer that counts for this account now. The estimates on the page already include it.
+function offerNote(ctx, account, v) {
+  const offer = ctx.heroEstimates?.anthropic?.accounts?.find(item => item.slot === account)?.offer;
+  if (!(at(offer?.until) > v.now) || !(offer.factor > 0)) return "";
+  const counts = offer.factor === 2 ? "一半" : ` ${Math.round(100 / offer.factor)}%`;
+  return `<p class="v3-pool-note" data-v3-offer>${v.e(`官方活动：到 ${dateClock(v.tz, offer.until)} 前，用量只算${counts}`)}</p>`;
+}
+
+function anthropicPillar(ctx, account, id, filter, v, asked) {
   const { e } = v;
   const data = ctx.schemeB?.accounts?.find(item => item?.slot === account);
   const loaded = data?.state != null;
   const usable = loaded && Boolean(data.scopeKey) && (data.state === "ready" || data.state === "partial");
   const why = !loaded ? (routeGap(ctx, SCHEME_ROUTE) ?? "正在读取本机原生额度快照") : usable ? "" : reasons(data.reasons, data.state);
-  const state = { loaded, usable, why };
+  const state = { loaded, usable, why, waits: asked === account,
+    absent: data?.state === "missing" && !unread(ctx.store?.header?.(SCHEME_ROUTE)) };
   const name = accountName(ctx, account);
-  const badge = anthropicBadge(ctx, data, loaded, usable, v);
+  const badge = anthropicBadge(ctx, account, data, loaded, usable, v);
   const head = `<h2 id="${id}-h">${e(name)} · Anthropic</h2><span class="source-badge ${badge.tone}">${e(badge.text)}</span>`;
 
   // The figures say which pools there are. The packet of this page adds where each was read.
@@ -328,28 +476,33 @@ function anthropicPillar(ctx, account, id, filter, v) {
   const scopeOf = figure => figure.minutes === 300 ? "five_hour" : figure.id === claudeFigureId(account, "weekly_all") ? "weekly_all"
     : "weekly_" + figure.id.split(".").at(-1).split("-")[0];
   const pools = ctx.figures.all().filter(figure => figure.provider === "anthropic" && figure.slot === account)
-    .map(figure => ({ figure, scope: scopeOf(figure) })).filter(pool => listedPool(account, pool));
+    .map(figure => ({ figure, scope: scopeOf(figure) })).filter(pool => listedClaudeScope(account, pool.scope));
   const facts = figure => data?.pools?.find(pool => claudeFigureId(account, pool.scope, pool.model) === figure?.id);
   const source = figure => sourceName(facts(figure)?.source);
-  // School leads with its one valid pool, the 5-hour one, and still lists it below: that row is its account filter.
+  // Organization leads with its one valid pool, the 5-hour one, and still lists it below: that row is its account filter.
   const rest = pools.filter(pool => school || pool.figure.id !== leadId).sort((a, b) => rank(a.scope) - rank(b.scope) || compare(a.scope, b.scope));
   const leadName = poolName(leadScope);
   const meters = `<div class="v3-meters" data-v3-meters="1">${weeklyMeter(ctx, ctx.figures.get(leadId), source(ctx.figures.get(leadId)),
     why || `本户快照没有${school ? " " : ""}${leadName}读数`, v, leadName)}</div>`;
 
   const pressed = filter === account;
-  const rows = rest.map(({ figure, scope }, i) => poolRow(figure, scope, poolName(scope, facts(figure)?.model), source(figure), i, account, pressed, v)).join("");
-  const empty = !usable ? why : school ? `本户快照没有 ${FIVE_HOUR}读数` : `除${WEEKLY_ALL}外没有其他原生池读数`;
-  const list = `<div class="v3-pools" role="group" aria-label="${e(`${name}原生额度池 · 点按池条在额度图中只看${name}，再点恢复全部`)}">`
-    + (rows || `<p class="v3-pool-note">${e(empty)}</p>`) + "</div>";
+  const rows = rest.map(({ figure, scope }, i) => poolRow(figure, scope, rowName(scope, facts(figure)?.model ?? figure.id), source(figure), i, account, pressed, v,
+    scope === "weekly_scoped" ? claudeLimit(ctx.figures, account) : null)).join("");
+  const empty = !usable ? why : school ? `本户快照没有 ${FIVE_HOUR}读数` : `除${WEEKLY_ALL}外没有其他额度读数`;
+  // The two cards share four rows. A fifth part would push the foot under the models.
+  const list = `<div class="v3-pools" role="group" aria-label="${e(`${name}各份额度 · 点按一条在额度图中只看${name}，再点恢复全部`)}">`
+    + offerNote(ctx, account, v) + (rows || `<p class="v3-pool-note">${e(empty)}</p>`) + "</div>";
 
-  // School shows Fable only when its snapshot carries a Fable bottleneck row.
+  // Organization shows Fable only when its snapshot carries a Fable bottleneck row.
   const families = account === "school" && !(usable && data.bottlenecks?.some?.(item => item?.family === "fable"))
     ? ["opus"] : ["opus", "fable"];
-  const cells = families.map(family => familyCell(ctx, account, family, v)).join("");
+  const windows = ctx.conversions.unifiedEnabled?.("anthropic") ? new Map(pools.map(({ figure, scope }) =>
+    [figure.id, forecastWindow(ctx, figure, poolName(scope, facts(figure)?.model ?? figure.id))])) : null;
+  const cells = families.map(family => familyCell(ctx, account, family, v, windows)).join("");
   const cards = `<div class="v3-cards balance-spotlight" data-v3-cards="an-${account}" data-count="${families.length}">${cells}</div>`;
+  const estimates = windows ? `<div class="v3-forecast-group">${cards}${forecastRows([...windows.values()], v)}</div>` : cards;
 
-  return { head, body: meters + list + cards + anthropicFoot(account, data, state, v) };
+  return { head, body: meters + list + estimates + anthropicFoot(ctx, account, data, state, v) };
 }
 
 function anthropicLedger(ctx, v) {
@@ -357,7 +510,10 @@ function anthropicLedger(ctx, v) {
   const rest = [["未归属", ctx.schemeB?.unassigned48h], ["其他账户", ctx.schemeB?.otherAssigned48h]]
     .filter(([, tokens]) => safe(tokens) && tokens > 0).map(([name, tokens]) => `${name} ${v.tokens(tokens)} Token`).join("、");
   const extra = rest && `近 48 小时全机${rest} 另列。`;
-  return `<h2>Claude 用量明细</h2><p>${v.e(extra)}</p>`;
+  // The count of all accounts is the one of the overview. An older one is shown with its time.
+  const all = countOf(ctx.panel, "anthropic", "today", value => stampFor(v.tz, value, v.now));
+  const together = all ? `<span class="v3-all-today" aria-label="${v.e([`所有账号今日共 精确 ${v.exact(all.exact)} Token`, all.note].filter(Boolean).join("，"))}">所有账号今日共 <b>${v.e(v.tokens(all.exact))}</b> Token${all.note ? v.e(" · " + all.note) : ""}</span>` : "";
+  return `<h2>Claude 用量明细</h2><p>${[together, v.e(extra)].filter(Boolean).join(" · ")}</p>`;
 }
 
 export function createAnthropicVariantView(rootEl, ctx) {
@@ -366,14 +522,40 @@ export function createAnthropicVariantView(rootEl, ctx) {
   let disposed = false, ready = false;
   const find = selector => rootEl.querySelector(selector);
   const filter = () => find("#an-r2a")?.dataset?.v3Filter ?? "all";
+  let asked = null;
+  const accountKey = slot => ctx.store?.header?.(SCHEME_ROUTE)?.logins?.find(login => login.slot === slot)?.accountKey;
+
+  // The tables below belong to one account at a time, and the link brings those of its own card. The ledger may not know
+  // that account yet. Then the page stays where it is until it does. `settled` answers whether it should go there now:
+  // not if the link does that itself, nor after the page was scrolled.
+  function openTables(slot, target, event) {
+    const page = rootEl.ownerDocument?.defaultView, from = page?.scrollY;
+    let found = false;
+    const card = { slot, target, account: accountKey(slot),
+      settled(there) {
+        found = there;
+        if (asked !== card) return false;
+        asked = null;
+        if (disposed) return false;
+        paint();
+        return there && page?.scrollY === from;
+      } };
+    tell(rootEl, "tokenscope:claude-account", card);
+    if (found) return;
+    event.preventDefault?.();
+    asked = card;
+    paint();
+  }
 
   function paint() {
     const v = paintContext(ctx);
     const current = filter();
+    // The card itself may learn which account it is while it waits. The next answer of the ledger is matched with that.
+    if (asked) asked.account ??= accountKey(asked.slot);
     for (const [account, id] of ACCOUNTS) {
       const slotEl = find("#" + id);
       if (!slotEl) continue;
-      const pillar = anthropicPillar(ctx, account, id, current, v);
+      const pillar = anthropicPillar(ctx, account, id, current, v, asked?.slot);
       write(slotEl.querySelector(".card-head"), pillar.head);
       write(slotEl.querySelector(".glance-body"), pillar.body);
     }
@@ -408,6 +590,10 @@ export function createAnthropicVariantView(rootEl, ctx) {
   function onClick(event) {
     if (disposed) return;
     const target = event.target;
+    for (const name of ["data-v3-usage", "data-v3-account"]) {
+      const link = target?.closest?.(`[${name}]`);
+      if (link) return openTables(link.getAttribute(name), link.getAttribute("href"), event);
+    }
     const row = target?.closest?.(".v3-pool-row");
     if (row && rootEl.contains(row)) {
       const account = find("#an-r1a")?.contains(row) ? "school" : find("#an-r1b")?.contains(row) ? "personal" : null;
@@ -490,7 +676,8 @@ function pickPeriod(rows, key) {
 function modelCell(ctx, item, v) {
   const { e } = v;
   const model = item.model ?? "";
-  const label = MODEL_NAMES.get(model) ?? (model || "未知模型");
+  // Antigravity writes a call that compacts the context without a model. Its Tokens count; whose they are is not guessed.
+  const label = MODEL_NAMES.get(model) ?? (model || "未记录模型名");
   const known = safe(item.exact);
   const why = reasons(item.reasons, model ? "no_coverage" : "model_unknown");
   const card = ctx.cards.renderHeroModelCard({
@@ -498,33 +685,60 @@ function modelCell(ctx, item, v) {
     primaryLabel: "已用 Token", primaryValue: known ? v.tokens(item.exact) : "未核",
     primarySub: known ? "" : why,
     secondaryLabel: "精确", secondaryValue: known ? `${v.exact(item.exact)} Token` : "未核",
+    statusNote: model ? "" : "来源没写模型名，多为自动压缩上下文",
   });
-  const basis = `${label} · 近 48 小时已核 ${known ? `${v.exact(item.exact)} Token` : `未核 · ${why}`} · Antigravity 调用记录，没有的会话用 T3 轮次 · 查看模型明细`;
+  const basis = `${label} · 近 48 小时已核 ${known ? `${v.exact(item.exact)} Token` : `未核 · ${why}`}${model ? "" : " · 来源没写模型名，多为自动压缩上下文"} · Antigravity 调用记录，没有的会话用 T3 轮次 · 查看模型明细`;
   return `<div class="v3-cell" data-v3-card="google:-:${e(model || "unknown")}">${card}`
-    + `<a class="v3-basis" href="#t3-model-title" data-v3-focus="google:model:${e(model || "unknown")}" aria-label="${e(basis)}"></a></div>`;
+    + `<a class="v3-basis" href="#t3-model-title" data-v3-model="${e(model)}" data-v3-focus="google:model:${e(model || "unknown")}" aria-label="${e(basis)}"></a></div>`;
+}
+
+// Public forecast slots and observation instance keys are different namespaces.
+// Group by the figure's own slot, without assigning a price to a local instance.
+function googleForecasts(ctx, v) {
+  const slots = new Map();
+  for (const figure of ctx.figures.all()) {
+    if (figure.provider !== "google" || figure.slot !== "gemini") continue;
+    const match = /^(google(?:-\d+)?)\.gemini\.(7d|5h)$/.exec(figure.id);
+    if (!match) continue;
+    const [, slot, kind] = match;
+    if (!slots.has(slot)) slots.set(slot, new Map());
+    slots.get(slot).set(kind, forecastWindow(ctx, figure, kind === "7d" ? "7 天" : "5 小时"));
+  }
+  if (!slots.size) return '<p class="v3-gg-inst">尚无可核对的 Gemini 窗口读数</p>';
+  return [...slots].sort(([a], [b]) => a.localeCompare(b, "en", { numeric: true })).map(([slot, byKind]) => {
+    const windows = [byKind.get("7d"), byKind.get("5h")].filter(Boolean);
+    const cards = windows.map(row => `<div class="v3-estimate">${ctx.cards.renderHeroModelCard({
+      provider: "google", modelId: NEON, label: `Gemini 4 Neon · ${row.name}`, seriesClass: v.series(NEON),
+      ...withNote(forecastValues({ ...row, name: "" }, NEON, v), tighterNote(ctx, row.figure, NEON, v)),
+    })}</div>`).join("");
+    return `<section class="v3-forecast-group"><h3 class="v3-gg-inst">额度预估${slots.size > 1 ? ` · 实例 ${v.e(slot.split("-")[1] ?? "1")}` : ""}</h3>`
+      + `<div class="v3-cards balance-spotlight v3-window-cards">${cards}</div>${forecastRows(windows, v)}</section>`;
+  }).join("");
 }
 
 // Both limits of the Gemini group, with the words and the Tokens of the overview.
 function geminiEstimates(ctx, v) {
+  if (ctx.conversions.unifiedEnabled?.("google")) return googleForecasts(ctx, v);
   let converted = false;
-  const cards = [["7d", "7 天", "model-6"], ["5h", "5 小时", "model-4"]].map(([kind, label, series]) => {
+  const cards = [["7d", "7 天"], ["5h", "5 小时"]].map(([kind, label]) => {
     const figure = ctx.figures.get("google.gemini." + kind), t = told(figure, v), made = ctx.conversions.of(figure);
     if (!figure || figure.state === "none") return "";
     const ready = safe(made?.leftTokens) && safe(made.roundTokens) && made.leftTokens <= made.roundTokens;
     converted ||= ready;
     return `<div class="v3-estimate">${ctx.cards.renderHeroModelCard({
-      provider: "google", label: "Gemini · " + label, seriesClass: series,
+      provider: "google", label: "Gemini · " + label, seriesClass: v.series(NEON), limit: { state: t.ring, remainingPercent: figure.left },
       ...(ready ? {
-        badgeText: basisText(figure, made, value => stampFor(v.tz, value, v.now)), primaryLabel: "预计剩余 Token",
+        badgeText: basisText(figure, made, value => stampFor(v.tz, value, v.now)), primaryLabel: leftLabel(made, v),
         primaryValue: "约 " + v.tokens(made.leftTokens), primaryExact: `预计剩余 ${v.exact(made.leftTokens)} Token`,
-        secondaryLabel: "整轮", secondaryValue: "约 " + v.tokens(made.roundTokens),
+        secondaryLabel: "整轮", secondaryValue: "约 " + v.tokens(made.roundTokens), statusNote: tighterNote(ctx, figure, NEON, v),
       } : t.shown ? {
         badgeText: "官方", primaryLabel: "额度剩余", primaryValue: t.text, secondaryLabel: "重置", secondaryValue: t.resets,
         statusNote: ctx.heroStatus !== "failed" && ctx.conversions.awaited(figure) ? "Token 换算中" : "",
       } : { badgeText: "官方", primaryLabel: "额度剩余", primaryValue: t.text, secondaryLabel: t.note ? "重置前" : "", secondaryValue: t.note }),
     })}</div>`;
   }).join("");
-  return cards && `<div class="v3-cards balance-spotlight v3-window-cards${converted ? " v3-gg-estimates" : ""}">${cards}</div>`;
+  return cards && `<div class="v3-cards balance-spotlight v3-window-cards${converted ? " v3-gg-estimates" : ""}">${cards}</div>`
+    + (cards.split('class="v3-estimate"').length > 2 ? '<p class="v3-pool-note">7 天和 5 小时两项限制同时适用</p>' : "");
 }
 
 function googleModels(ctx, v) {
@@ -565,9 +779,12 @@ function googleModels(ctx, v) {
   return { head, body: cards + geminiEstimates(ctx, v) + foot };
 }
 
-function poolCell(ctx, pool, i, v, figure) {
+// `source` is what T3 calls the pool, for one that shares its name with another.
+function poolCell(ctx, { pool, index: i, figure, family, source, rank }, v) {
   const { e, tz, now } = v;
-  const name = pool.groupName ?? pool.poolName ?? "Gemini 额度池", windowText = v.window(pool.windowSeconds);
+  const windowText = v.window(pool.windowSeconds);
+  const name = family ? `${family} · ${windowText}` : pool.groupName ?? pool.poolName ?? "Gemini 额度";
+  const beside = family ? "" : windowText, origin = family && source ? "来源写作 " + (pool.poolName ?? pool.groupName) : "";
   const t = told(figure, v), point = lastPoint(pool), edge = edgeText(latestEdge(pool.transitions), tz);
   // A pool that is read no more has no figure, only its last point.
   const historical = figure ? [t.text, t.note].filter(Boolean).join(" · ")
@@ -576,16 +793,18 @@ function poolCell(ctx, pool, i, v, figure) {
   const read = t.ring === "live" ? readStamp(tz, figure.readAt, now) : "";
   const detail = [pool.poolName !== name ? pool.poolName : "", figure ? edge : "", figure && t.shown ? "" : historical,
     "下次重置 " + reset, read].filter(Boolean).join(" · ");
-  const basis = [name, windowText, t.shown ? `剩余 ${t.text}` : "", detail, "查看额度明细"].filter(Boolean).join(" · ");
+  const basis = [name, family ? "" : windowText, origin, t.shown ? `剩余 ${t.text}` : "", detail, "查看额度明细"].filter(Boolean).join(" · ");
   const resetText = reset === "未报告" ? "重置时间未知" : t.note && t.shown ? reset : "重置 " + reset;
   // Reset and the pool's own reading share one line; a missing reading leaves only the reset.
   const timeText = read ? e(resetText) + '<span class="v3-time-split"> · </span><span>' + e(read) + '</span>' : e(resetText);
+  // Among the former readings one line says all of it: the percentage, its time and the reset.
+  const line = figure && t.shown ? [t.text, resetText].join(" · ") : historical;
   return `<div class="v3-cell" data-v3-card="google:-:pool:${i}">
-    <a class="v3-pool-link" href="#t3-limits" data-v3-focus="google:pool:${i}" aria-label="${e(basis)}">
-      <span class="v3-window-label"><b>${e(name)}</b><small>${e(windowText)}</small></span>
-      ${t.shown ? `<span class="v3-window-value">${ctx.cards.renderBalanceRing({ state: t.ring, remainingPercent: figure.left, size: 38 })}<strong>${e(t.text)}</strong><span>${t.ring === "live" ? "剩余" : ""}</span></span>
+    <a class="v3-pool-link" href="#t3-limits" data-v3-focus="google:pool:${i}"${origin ? ` data-origin="${e(origin)}"` : ""} aria-label="${e(basis)}">
+      <span class="v3-window-label"><b>${e(name)}</b>${beside ? `<small>${e(beside)}</small>` : ""}</span>
+      ${t.shown && rank < 2 ? `<span class="v3-window-value">${ctx.cards.renderBalanceRing({ state: t.ring, remainingPercent: figure.left, size: 38 })}<strong>${e(t.text)}</strong><span>${t.ring === "live" ? "剩余" : ""}</span></span>
         <span class="v3-window-time">${timeText}</span>`
-        : `<span class="v3-window-time" data-state="${t.ring}" aria-label="${e(detail)}">${e(historical)}</span>`}
+        : `<span class="v3-window-time" data-state="${t.ring}" aria-label="${e(detail)}">${e(line)}</span>`}
     </a></div>`;
 }
 
@@ -616,13 +835,14 @@ function googlePools(ctx, v, refresh) {
     text = gap ?? "读取中";
   } else {
     // header.asOf is when this snapshot was generated, not when any pool balance was last checked.
-    text = `快照 ${stampFor(tz, header.asOf, now) ?? clock(tz, header.asOf)}`;
+    const gaps = googleGaps(ctx.figures, partialWhy(header.coverage, header.reasons), reason);
+    text = [...gaps, (gaps.length ? "快照 " : "更新于 ") + (stampFor(tz, header.asOf, now) ?? clock(tz, header.asOf))].join(" · ");
     if (header.refreshState === "failed") {
       tone = "warning";
       text = `更新失败 · ${text}`;
     } else {
-      tone = header.coverage === "complete" && !ctx.agObs.unconfirmed ? "official" : "partial";
-      text = (ctx.agObs.unconfirmed ? "正在确认账户 · " : "") + text + coverageSuffix(header.coverage);
+      tone = !gaps.length && !ctx.agObs.unconfirmed ? "official" : "partial";
+      text = (ctx.agObs.unconfirmed ? "正在确认账户 · " : "") + text;
     }
   }
   if (refresh.note) {
@@ -634,7 +854,9 @@ function googlePools(ctx, v, refresh) {
     : "";
   const head = `<h2 id="gg-r1b-h">Antigravity 额度池</h2>${button}<span class="source-badge ${tone}">${e(text)}</span>`;
 
-  let cells = "";
+  const unbound = ctx.conversions.unifiedEnabled?.("google") && (instances.length > 1
+    || ctx.figures.all().some(figure => figure.provider === "google" && figure.id.startsWith("google-")));
+  let cells = unbound ? '<p class="v3-gg-inst">不能确认哪个实例对应哪份预估，下面只列各实例的官方读数。</p>' : "";
   let n = 0;
   for (const [i, instance] of instances.entries()) {
     if (instances.length > 1) cells += `<p class="v3-gg-inst">${e(`实例 ${i + 1} · ${instanceText(instance)}`)}</p>`;
@@ -643,21 +865,41 @@ function googlePools(ctx, v, refresh) {
     // keyboard focus from one pool to a different one.
     // The former name of a pool has the same figure. The one that was read last carries it.
     const read = pool => at(lastPoint(pool)?.checkedAt) || 0;
-    const account = googleAccount(ctx, instances, instance);
-    const rows = instance.pools.map(pool => ({ pool, figure: account < 0 ? null : ctx.figures.get(googleFigureId(account, pool)), index: n++ }));
+    const account = unbound ? -1 : googleAccount(ctx, instances, instance);
+    const rows = instance.pools.map(pool => {
+      let figure = account < 0 ? null : ctx.figures.get(googleFigureId(account, pool));
+      if (unbound) {
+        const point = lastPoint(pool);
+        if (leftText(point?.remainingPercent) && finite(at(point.checkedAt))) {
+          figure = { left: point.remainingPercent, readAt: point.checkedAt, resetsAt: point.resetAt,
+            state: at(point.resetAt) <= now ? "reset" : "last" };
+        }
+      }
+      return { pool, figure, index: n++ };
+    });
     for (const row of rows) {
       if (row.figure && rows.some(other => other !== row && other.figure === row.figure && read(other.pool) > read(row.pool))) row.past = true;
     }
     for (const row of rows) {
       if (row.past) row.figure = null;
-      row.rank = !row.figure || row.figure.state === "none" ? 2 : row.pool.groupName === "Gemini Models" ? 0 : 1;
+      row.family = googleFamily(row.pool, instance.pools);
+      row.name = JSON.stringify([row.family ?? row.pool.groupName ?? row.pool.poolName, row.pool.windowSeconds]);
+    }
+    for (const row of rows) {
+      // An old reading leaves its place to a later one of the same limit. That one may be old itself, or its round over:
+      // the places must not change each time T3 is silent for a while.
+      row.source = rows.some(other => other.name === row.name && ["current", "idle", "last", "reset"].includes(other.figure?.state)
+        && at(other.figure.readAt) > (at(row.figure?.readAt) || read(row.pool)));
+      row.rank = !row.figure || row.figure.state === "none" || row.source && ["last", "reset"].includes(row.figure.state) ? 2
+        : row.family === "Gemini" ? 0 : 1;
     }
     rows.sort((a, b) => a.rank - b.rank);
-    const render = row => poolCell(ctx, row.pool, row.index, v, row.figure);
+    const render = row => poolCell(ctx, row, v);
     cells += rows.filter(row => row.rank < 2).map(render).join("");
-    const past = rows.filter(row => row.rank === 2);
+    // One that has no reading says nothing.
+    const past = rows.filter(row => row.rank === 2 && (row.figure && row.figure.state !== "none" || finite(lastPoint(row.pool)?.remainingPercent)));
     if (past.length) {
-      cells += `<section class="v3-past-pools"><h3>历史与缺测 · ${past.length}</h3>${past.map(render).join("")}</section>`;
+      cells += `<section class="v3-past-pools"><h3>以前的读数 · ${past.length}</h3>${past.map(render).join("")}</section>`;
     }
   }
   if (!instances.length) {
@@ -676,7 +918,7 @@ function refreshProblem(results) {
 }
 
 function googleLedger() {
-  return "<h2>Google 用量明细 · 其中 T3 记录到的</h2><p>只有 T3 主代理的轮次，不是总数；近 48 小时的合计在上方</p>";
+  return "<h2>Google 用量明细 · T3 记录到的</h2><p>只有 T3 主代理的轮次，不是总数；近 48 小时的合计在上方</p>";
 }
 
 export function createGoogleVariantView(rootEl, ctx) {
@@ -696,6 +938,9 @@ export function createGoogleVariantView(rootEl, ctx) {
     const r1a = find("#gg-r1a");
     write(r1a?.querySelector(".card-head"), models.head);
     write(r1a?.querySelector(".glance-body"), models.body);
+    // The table of T3 further down names the same totals beside its own part.
+    tell(rootEl, "tokenscope:google-models", { asOf: ctx.panel?.header?.asOf ?? null, models: (ctx.panel?.models ?? [])
+      .filter(row => row?.provider === "google" && safe(row.exact)).map(row => [row.model ?? "", row.exact]) });
     const pools = googlePools(ctx, v, refresh);
     const r1b = find("#gg-r1b");
     write(r1b?.querySelector(".card-head"), pools.head);
@@ -724,7 +969,10 @@ export function createGoogleVariantView(rootEl, ctx) {
   }
 
   function onClick(event) {
-    if (disposed || refresh.pending) return;
+    if (disposed) return;
+    const model = event.target?.closest?.("[data-v3-model]");
+    if (model) return tell(rootEl, "tokenscope:google-model", { model: model.getAttribute("data-v3-model") });
+    if (refresh.pending) return;
     const button = event.target?.closest?.("button.v3-refresh");
     if (!button || !rootEl.contains(button) || typeof ctx.store?.revalidate !== "function") return;
     refresh.pending = true;

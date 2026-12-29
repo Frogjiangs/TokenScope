@@ -188,7 +188,7 @@ foreach ($requiredReadmeContract in @(
         throw "Portable README is missing the CLI contract: $requiredReadmeContract"
     }
 }
-if ($portableReadmeText -notmatch '(?m)^-[^\r\n]*0 [^\r\n]*1 [^\r\n]*2 [^\r\n]*64 [^\r\n]*$') {
+if ($portableReadmeText -notmatch '(?m)^-[^\r\n]*0 [^\r\n]*1 [^\r\n]*2 [^\r\n]*64 [^\r\n]*\r?$') {
     throw "Portable README is missing the ordered 0/1/2/64 exit-code contract."
 }
 

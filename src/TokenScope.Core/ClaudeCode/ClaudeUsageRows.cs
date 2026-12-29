@@ -5,10 +5,14 @@ namespace TokenScope.Core.ClaudeCode;
 /// <summary>
 /// The responses a Claude answer is added up from, by time. Either they were read for this answer
 /// (<see cref="LoadedClaudeRows"/>), or they are kept in memory (<see cref="KeptClaudeRows"/>). Both give the same
-/// numbers to the last digit, and list what they group in the order it first appears.
+/// numbers to the last digit, and list what they group in the order it first appears. <see cref="ClaudeRowsWithSide"/>
+/// puts the side calls on top of either.
 /// </summary>
 internal abstract class ClaudeUsageRows
 {
+    /// <summary>These without the side calls.</summary>
+    public virtual ClaudeUsageRows Responses => this;
+
     /// <summary>From one instant on and before another one, or up to and including it.</summary>
     public abstract ClaudeUsageRows Between(DateTimeOffset from, DateTimeOffset? to = null, bool through = false);
 
@@ -415,5 +419,141 @@ internal sealed class KeptClaudeRows : ClaudeUsageRows
         }
         return new(count, new(first, TimeSpan.Zero), new(last, TimeSpan.Zero), tokens, cost,
             order.Select(model => (names[model], used[model].Tokens, used[model].Cost)).ToArray());
+    }
+}
+
+/// <summary>
+/// The responses together with what side calls used. Those are no responses: they add Tokens and cost, but no messages and
+/// no conversations. A call of an unknown moment is in every amount, but in no slice of time.
+/// </summary>
+internal sealed class ClaudeRowsWithSide : ClaudeUsageRows
+{
+    /// <summary>What a side call is counted under where responses are told apart by their evidence.</summary>
+    internal const string Evidence = "side-call";
+
+    private readonly ClaudeUsageRows _rows;
+    private readonly ArraySegment<ClaudeSideRow> _side;
+    private readonly IReadOnlyDictionary<string, string> _accountKeys;
+
+    private ClaudeRowsWithSide(ClaudeUsageRows rows, ArraySegment<ClaudeSideRow> side, IReadOnlyDictionary<string, string> accountKeys) =>
+        (_rows, _side, _accountKeys) = (rows, side, accountKeys);
+
+    public override ClaudeUsageRows Responses => _rows;
+
+    /// <param name="side">By time.</param>
+    public static ClaudeUsageRows Of(ClaudeUsageRows rows, ArraySegment<ClaudeSideRow> side, IReadOnlyDictionary<string, string> accountKeys) =>
+        side.Count == 0 ? rows : new ClaudeRowsWithSide(rows, side, accountKeys);
+
+    private string Key(ClaudeSideRow row) => ClaudeCodeAnalyticsService.ApiAccountKey(row.Account, _accountKeys);
+
+    public override ClaudeUsageRows Between(DateTimeOffset from, DateTimeOffset? to = null, bool through = false) =>
+        Of(_rows.Between(from, to, through), ClaudeSideRows.Between(_side, from,
+            to is not { } end ? DateTimeOffset.MaxValue : through ? end.AddTicks(1) : end), _accountKeys);
+
+    public override ClaudeUsageRows Of(string? account) => account is null ? this
+        : Of(_rows.Of(account), _side.Where(row => Key(row) == account).ToArray(), _accountKeys);
+
+    public override IReadOnlyList<(string Key, ClaudeUsageRows Rows)> ByAccount() =>
+        _rows.ByAccount().Select(static group => group.Key).Concat(_side.Select(Key)).Distinct(StringComparer.Ordinal)
+            .Select(key => (key, Of(key))).ToArray();
+
+    // Both lists by name, in the order of the first one.
+    private static T[] Together<T, TOther>(IReadOnlyList<T> rows, Func<T, string> name, IEnumerable<IGrouping<string, TOther>> side,
+        Func<string, T> none, Func<T, IGrouping<string, TOther>, T> add)
+    {
+        var left = side.ToDictionary(static group => group.Key, StringComparer.Ordinal);
+        var known = rows.Select(row => left.Remove(name(row), out var more) ? add(row, more) : row).ToList();
+        known.AddRange(left.Values.Select(more => add(none(more.Key), more)));
+        return [.. known];
+    }
+
+    private static readonly ClaudeUsageTotals NoTotals = new(0, 0, 0, 0, 0, 0, 0, 0m);
+    private static readonly ClaudeExactTotals NoExact = new(0, 0, 0, 0, 0, 0, 0, 0);
+
+    internal static ClaudeUsageTotals Add(ClaudeUsageTotals totals, IEnumerable<ClaudeSideRow> side)
+    {
+        var used = side.Aggregate(default(ClaudeSideTokens), static (sum, row) => sum + row.Tokens);
+        return totals with
+        {
+            InputTokens = totals.InputTokens + used.Input, OutputTokens = totals.OutputTokens + used.Output,
+            CacheWriteTokens = totals.CacheWriteTokens + used.Write5m + used.Write1h, CacheReadTokens = totals.CacheReadTokens + used.CacheRead,
+            TotalTokens = totals.TotalTokens + used.Total, CostUsd = totals.CostUsd + used.Usd
+        };
+    }
+
+    private static ClaudeExactTotals Add(ClaudeExactTotals totals, IEnumerable<ClaudeSideRow> side)
+    {
+        var used = side.Aggregate(default(ClaudeSideTokens), static (sum, row) => sum + row.Tokens);
+        return totals with
+        {
+            InputTokens = totals.InputTokens + used.Input, OutputTokens = totals.OutputTokens + used.Output,
+            CacheWrite5mTokens = totals.CacheWrite5mTokens + used.Write5m, CacheWrite1hTokens = totals.CacheWrite1hTokens + used.Write1h,
+            CacheReadTokens = totals.CacheReadTokens + used.CacheRead
+        };
+    }
+
+    public override ClaudeUsageTotals Totals() => Add(_rows.Totals(), _side);
+
+    public override IReadOnlyList<(string Model, ClaudeUsageTotals Totals)> ByModel() =>
+        Together(_rows.ByModel(), static row => row.Model, _side.GroupBy(static row => row.Model),
+            static model => (Model: model, Totals: NoTotals), static (row, side) => row with { Totals = Add(row.Totals, side) });
+
+    public override IReadOnlyList<(string Evidence, ClaudeUsageTotals Totals)> ByEvidence() =>
+        [.. _rows.ByEvidence(), (Evidence, Add(NoTotals, _side))];
+
+    public override ClaudeExactTotals? Exact() => Add(_rows.Exact() ?? NoExact, _side);
+
+    public override IReadOnlyList<(string Model, ClaudeExactTotals Totals)> ExactByModel() =>
+        Together(_rows.ExactByModel(), static row => row.Model, _side.GroupBy(static row => row.Model),
+            static model => (Model: model, Totals: NoExact), static (row, side) => row with { Totals = Add(row.Totals, side) });
+
+    public override IReadOnlyList<(string Model, long Tokens, decimal? Cost, int Slots)> Pace(TimeSpan slot)
+    {
+        var slots = Series(slot).ToDictionary(static row => row.Model, static row => row.Slots.Count, StringComparer.Ordinal);
+        return Together(_rows.Pace(slot), static row => row.Model, _side.GroupBy(static row => row.Model),
+            static model => (Model: model, Tokens: 0L, Cost: (decimal?)0m, Slots: 1), (row, side) => row with
+            {
+                Tokens = row.Tokens + side.Sum(static x => x.Tokens.Total), Cost = row.Cost + side.Sum(static x => x.Tokens.Usd),
+                Slots = Math.Max(1, slots.GetValueOrDefault(row.Model))
+            });
+    }
+
+    public override IReadOnlyList<(string Model, long Tokens, decimal Cost, IReadOnlyList<(long Slot, long Tokens, decimal Cost, long Messages)> Slots)>
+        Series(TimeSpan slot) =>
+        Together(_rows.Series(slot), static row => row.Model, _side.Where(static row => row.Timed).GroupBy(static row => row.Model),
+            static model => (Model: model, Tokens: 0L, Cost: 0m, Slots: (IReadOnlyList<(long Slot, long Tokens, decimal Cost, long Messages)>)[]),
+            (row, side) => row with
+            {
+                Tokens = row.Tokens + side.Sum(static x => x.Tokens.Total), Cost = row.Cost + side.Sum(static x => x.Tokens.Usd),
+                Slots = row.Slots.Concat(side.Select(x => (Slot: x.At.UtcTicks / slot.Ticks, Tokens: x.Tokens.Total, Cost: x.Tokens.Usd, Messages: 0L)))
+                    .GroupBy(static part => part.Slot).OrderBy(static part => part.Key)
+                    .Select(static part => (Slot: part.Key, Tokens: part.Sum(static x => x.Tokens), Cost: part.Sum(static x => x.Cost),
+                        Messages: part.Sum(static x => x.Messages))).ToArray()
+            });
+
+    // A side call opens a window of the quota as a response does.
+    public override IEnumerable<DateTimeOffset> Times()
+    {
+        var next = 0;
+        foreach (var at in _rows.Times())
+        {
+            for (; next < _side.Count && _side[next].At <= at; next++) if (_side[next].Timed) yield return _side[next].At;
+            yield return at;
+        }
+        for (; next < _side.Count; next++) if (_side[next].Timed) yield return _side[next].At;
+    }
+
+    public override ClaudeSpend Spend()
+    {
+        var spent = _rows.Spend();
+        var (first, last) = (_side[0].At, _side[^1].At);
+        return new(spent.Messages, spent.Messages > 0 && spent.First < first ? spent.First : first,
+            spent.Messages > 0 && spent.Last > last ? spent.Last : last,
+            spent.Tokens + _side.Sum(static row => row.Tokens.Total), spent.Cost + _side.Sum(static row => row.Tokens.Usd),
+            Together(spent.Models, static row => row.Model, _side.GroupBy(static row => row.Model),
+                static model => (Model: model, Tokens: 0L, Cost: 0m), static (row, side) => row with
+                {
+                    Tokens = row.Tokens + side.Sum(static x => x.Tokens.Total), Cost = row.Cost + side.Sum(static x => x.Tokens.Usd)
+                }));
     }
 }

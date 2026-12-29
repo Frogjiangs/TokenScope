@@ -8,9 +8,10 @@ using TokenScope.Core.ClaudeCode;
 internal static class ClaudeRecordedUsageSpecs
 {
     // The last reference for prices. Nothing priced by it was known before.
-    private static readonly DateTimeOffset Priced = ClaudeModelPricing.ReferenceFor("claude-opus-5-6").RecordedAt;
+    // The newest price these histories use. What was asked before it was recorded is never answered from memory.
+    private static readonly DateTimeOffset Priced = ClaudeModelPricing.ReferenceFor("claude-sonnet-5-6").RecordedAt;
     // Shortly before that, and two nights with nothing special about them.
-    private static readonly DateTimeOffset[] Starts = [Priced.AddMinutes(-25), new(2026, 12, 23, 4, 0, 0, 250, TimeSpan.Zero), new(2027, 3, 14, 6, 30, 0, 999, TimeSpan.Zero)];
+    private static readonly DateTimeOffset[] Starts = [Priced.AddMinutes(-25), Priced.AddDays(2).AddMilliseconds(250), new(2027, 3, 14, 6, 30, 0, 999, TimeSpan.Zero)];
     private static readonly string[] Models =
         ["claude-opus-5-6", "claude-opus-5-6", "claude-opus-5-5", "claude-sonnet-5-6", "claude-fable-5-2", "some-model", "deepseek-v4.1-flash"];
 

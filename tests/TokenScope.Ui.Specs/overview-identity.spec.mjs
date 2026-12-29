@@ -9,10 +9,10 @@ import { METERS, Page, Service, minute, readOverview, readPools, readStrip, read
 const places = page => new Map(readOverview(page.overview()).map(claim => [claim.place, claim]));
 const number = claim => claim.tokens ?? claim.percent;
 const list = claims => [...claims.values()].map(claim => `\n      ${claim.place} => ${claim.text}`).join("");
-const owned = { openai: /OpenAI|GPT/, personal: /Claude 个人|Fable|总览 Opus$/, school: /Claude 学校|Opus 学校行/, google: /Google|Gemini/ };
+const owned = { openai: /OpenAI|GPT/, personal: /Claude 个人|Fable|总览 Opus$/, school: /Claude 机构|Opus 机构行/, google: /Google|Gemini/ };
 // The Opus card speaks for the school account while the personal one has no Tokens, and says so.
 const ofOwner = (claims, owner) => new Map([...claims].filter(([place, claim]) => owned[owner].test(place)
-  && !(owner === "personal" && claim.text.includes("学校 · "))));
+  && !(owner === "personal" && claim.text.includes("机构 · "))));
 const without = (claims, owner) => new Map([...claims].filter(([place]) => !owned[owner].test(place)));
 
 // Every number stays the number it was. One that is named as the last one says from when it is.
@@ -132,7 +132,7 @@ for (const owner of Object.keys(meterOf)) {
     const { service, page, claims } = await looked();
     const others = without(claims, owner);
     // The other Claude account takes the place of this one on the Opus card when its own line is gone.
-    if (owner === "personal") others.delete("总览 Opus 学校行");
+    if (owner === "personal") others.delete("总览 Opus 机构行");
     service.switchTo(owner, "b");
     for (const meter of metersOf(owner)) service.observe(meter, "use", 37);
     await wait(3000);

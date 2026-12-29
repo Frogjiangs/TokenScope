@@ -12,60 +12,139 @@ public sealed partial class ClaudeQuotaSignalStore
 
         /// <param name="Charges">The key of the charge, by the number of the response.</param>
         /// <param name="Main">By conversation: its main responses in the order of time, each as it was stored last.</param>
+        /// <param name="Messages">Optional unified per-charge metadata (short session hash, web searches, first-seen receipt) built in the same observation pass.</param>
         internal sealed record Meter(List<ClaudeUsageFact> Calls, List<ClaudeDecisionFact> Decisions,
-            Dictionary<long, string> Charges, Dictionary<string, List<ClaudeUsageFact>> Main);
+            Dictionary<long, string> Charges, Dictionary<string, List<ClaudeUsageFact>> Main)
+        {
+            public Dictionary<string, TokenScope.Core.Forecast.Adapters.ClaudeMessageInfo>? Messages { get; init; }
+        }
+
+        private readonly record struct SegmentRow(
+            long RowId,
+            string? RootPath,
+            string? SessionId,
+            string OwnerAccount,
+            string? OwnerOrganization,
+            string StartsAtRaw,
+            long Seq,
+            DateTimeOffset RecordedAt);
+
+        private readonly record struct RawOwnerSourceRow(
+            long MessageRowId,
+            string ObservedAtRaw,
+            string SourcePath,
+            string? ParentPath,
+            long OwnerSeq,
+            string? OwnerAccount,
+            string? OwnerOrganization,
+            string? SessionId,
+            DateTimeOffset FirstSeenAt);
+
+        private sealed record OwnerLookupData(
+            Dictionary<string, (DateTimeOffset FirstSeen, string Instance)> Roots,
+            Dictionary<(string Path, long Seq), SegmentRow> DirectSegments,
+            Dictionary<string, List<SegmentRow>> SegmentsByPath,
+            List<RawOwnerSourceRow> Sources);
+
+        private readonly record struct RawObservationRow(
+            long MessageRowId,
+            DateTimeOffset ObservedAt,
+            string Model,
+            string? Speed,
+            bool IsSidechain,
+            string SessionId,
+            long InputTokens,
+            long OutputTokens,
+            long CacheWrite5mTokens,
+            long CacheWrite1hTokens,
+            long CacheReadTokens,
+            string FirstSeenRaw,
+            DateTimeOffset FirstSeenAt,
+            bool Legacy,
+            long ObsRowId,
+            long WebSearches);
+
+        private readonly record struct DecisionData(
+            Dictionary<long, ClaudeDecisionFact> Receipts,
+            Dictionary<long, string> Charges,
+            List<ClaudeDecisionFact> Decisions);
 
         internal async Task<(List<ClaudeUsageFact>, List<ClaudeDecisionFact>, List<ClaudeSideFact>)> MeterAsync(
             bool live, CancellationToken token)
         {
-            var (calls, decisions, _, main) = await ResponsesAsync(token);
+            var meter = await ResponsesAsync(token);
             var side = await SideAsync(live, token);
-            return (calls, decisions, side.ConvertAll(call => Estimated(call.Fact, main.GetValueOrDefault(call.Session))));
+            return (meter.Calls, meter.Decisions, side.ConvertAll(call => Estimated(call.Fact, meter.Main.GetValueOrDefault(call.Session))));
         }
 
-        internal async Task<Meter> ResponsesAsync(CancellationToken token)
+        internal async Task<Meter> ResponsesAsync(CancellationToken token, bool includeMessages = false)
+        {
+            var decisionData = await ReadDecisionsAsync(token);
+            var owners = only is null
+                ? ResolveOwnerProofs(await ReadOwnerLookupDataAsync(token), decisionData.Receipts)
+                : await ReadOwnerProofsFilteredAsync(decisionData.Receipts, token);
+            var rawObs = await ReadRawObservationsAsync(token);
+            return FinalizeResponses(decisionData, owners, rawObs, includeMessages);
+        }
+
+        internal async Task<Meter> ResponsesParallelAsync(
+            NativeRead ownersReader,
+            NativeRead observationsReader,
+            bool includeMessages,
+            CancellationToken token)
+        {
+            var decisionsTask = Task.Run(() => ReadDecisionsAsync(token), token);
+            var ownersTask = Task.Run(() => ownersReader.ReadOwnerLookupDataAsync(token), token);
+            var obsTask = Task.Run(() => observationsReader.ReadRawObservationsAsync(token), token);
+            await Task.WhenAll(decisionsTask, ownersTask, obsTask);
+            var decisionData = await decisionsTask;
+            var owners = ResolveOwnerProofs(await ownersTask, decisionData.Receipts);
+            return FinalizeResponses(decisionData, owners, await obsTask, includeMessages);
+        }
+
+        private async Task<DecisionData> ReadDecisionsAsync(CancellationToken token)
         {
             var receipts = new Dictionary<long, ClaudeDecisionFact>();
             var charges = new Dictionary<long, string>();
             var decisions = new List<ClaudeDecisionFact>();
-            await using (var command = Query($"""
+            await using var command = Query($"""
                 SELECT m.rowid,m.message_key,d.decision_id,d.account,d.evidence,d.rules,d.decided_at
                 FROM cc_messages m LEFT JOIN cc_attribution_decisions d
                   ON d.message_key=m.message_key AND d.decided_at <= $k
                 WHERE {_period}
                   AND {TokenScope.Core.Analytics.DeepSeekUsage.ClaudeOnly("m.model")};
-                """))
-            await using (var row = await command.ExecuteReaderAsync(token))
+                """);
+            await using var row = await command.ExecuteReaderAsync(token);
+            while (await row.ReadAsync(token))
             {
-                while (await row.ReadAsync(token))
+                var id = row.GetInt64(0);
+                if (!charges.TryGetValue(id, out var key))
                 {
-                    var id = row.GetInt64(0);
-                    if (!charges.TryGetValue(id, out var key))
-                    {
-                        key = ClaudeQuotaSignalKeys.Digest("claude-charge:" + row.GetString(1));
-                        charges[id] = key;
-                    }
-                    if (row.IsDBNull(2)) continue;
-                    var recordedAt = Time(row, 6);
-                    var decision = new ClaudeDecisionFact(key, row.GetInt64(2),
-                        identities.Resolve(ClaudeIdentityKind.Account, NullableString(row, 3)),
-                        row.GetString(4), row.GetString(5), recordedAt, recordedAt);
-                    decisions.Add(decision);
-                    if (!receipts.TryGetValue(id, out var prior) || prior.Revision < decision.Revision)
-                        receipts[id] = decision;
+                    key = ClaudeQuotaSignalKeys.Digest("claude-charge:" + row.GetString(1));
+                    charges[id] = key;
                 }
+                if (row.IsDBNull(2)) continue;
+                var recordedAt = Time(row, 6);
+                var decision = new ClaudeDecisionFact(key, row.GetInt64(2),
+                    identities.Resolve(ClaudeIdentityKind.Account, NullableString(row, 3)),
+                    row.GetString(4), row.GetString(5), recordedAt, recordedAt);
+                decisions.Add(decision);
+                if (!receipts.TryGetValue(id, out var prior) || prior.Revision < decision.Revision)
+                    receipts[id] = decision;
             }
+            return new(receipts, charges, decisions);
+        }
 
-            var owners = await ReadOwnerProofsAsync(receipts, token);
-            var calls = new List<ClaudeUsageFact>();
-            var main = new Dictionary<string, List<ClaudeUsageFact>>(StringComparer.Ordinal);
+        private async Task<List<RawObservationRow>> ReadRawObservationsAsync(CancellationToken token)
+        {
+            var rows = new List<RawObservationRow>();
             // Only rows actually accepted by the native ledger can revise a
             // charge. Before the flag, a retained original and the tuple still
             // in the ledger are witnesses. Unrelated copies are not revisions.
-            await using (var command = Query($"""
+            await using var command = Query($"""
                 SELECT m.rowid,m.observed_at,m.model,m.speed,m.is_sidechain,m.session_id,
                        o.input_tokens,o.output_tokens,o.cache_write_5m_tokens,o.cache_write_1h_tokens,
-                       o.cache_read_tokens,o.first_seen_at,o.accepted,o.rowid
+                       o.cache_read_tokens,o.first_seen_at,o.accepted,o.rowid,o.web_search_requests
                 FROM cc_messages m JOIN cc_message_observations o USING(message_key)
                 WHERE {_period} AND o.first_seen_at <= $k AND
                       {TokenScope.Core.Analytics.DeepSeekUsage.ClaudeOnly("m.model")} AND
@@ -79,53 +158,279 @@ public sealed partial class ClaudeQuotaSignalStore
                         o.cache_write_1h_tokens=m.cache_write_1h_tokens AND
                         o.cache_read_tokens=m.cache_read_tokens AND o.web_search_requests=m.web_search_requests))))
                 ORDER BY m.observed_at,m.rowid,o.first_seen_at,o.rowid;
-                """))
-            await using (var row = await command.ExecuteReaderAsync(token))
+                """);
+            await using var row = await command.ExecuteReaderAsync(token);
+            while (await row.ReadAsync(token))
             {
-                var sessions = new Dictionary<string, string>(StringComparer.Ordinal);
-                long? last = null;
-                while (await row.ReadAsync(token))
-                {
-                    var id = row.GetInt64(0);
-                    var legacy = row.IsDBNull(12);
-                    var parts = new ClaudeTokenParts(row.GetInt64(6), row.GetInt64(7), row.GetInt64(8),
-                        row.GetInt64(9), row.GetInt64(10));
-                    if (legacy && last == id && calls[^1].Parts == parts) continue;
-                    var owner = owners.GetValueOrDefault(id);
-                    var call = new ClaudeUsageFact(charges[id], Time(row, 1), Time(row, 11),
-                        ClaudeModelPricing.NormalizeModel(row.GetString(2)),
-                        NullableString(row, 3)?.ToLowerInvariant() ?? "unknown",
-                        parts, row.GetBoolean(4))
-                    {
-                        ChargeRevision = legacy ? null : row.GetInt64(13),
-                        AccountKey = receipts.GetValueOrDefault(id)?.AccountKey,
-                        OrgKey = owner?.Org, Instance = owner?.Instance,
-                        OwnerKey = owner?.Key, OwnerRecordedAt = owner?.RecordedAt,
-                        ProofVisibleAt = owner?.VisibleAt
-                        // Speed and a session-level overage event prove neither
-                        // this response's payment route nor its settlement clock.
-                    };
-                    calls.Add(call);
-                    if (!call.Subagent)
-                    {
-                        var session = row.GetString(5);
-                        if (!sessions.TryGetValue(session, out var shortKey))
-                            sessions[session] = shortKey = ClaudeQuotaSignalKeys.ShortHash(session)!;
-                        if (!main.TryGetValue(shortKey, out var list)) main[shortKey] = list = [];
-                        if (last == id) list[^1] = call;
-                        else list.Add(call);
-                    }
-                    last = id;
-                }
+                var firstSeenRaw = row.GetString(11);
+                rows.Add(new RawObservationRow(
+                    row.GetInt64(0),
+                    Time(row, 1),
+                    row.GetString(2),
+                    NullableString(row, 3),
+                    row.GetBoolean(4),
+                    row.GetString(5),
+                    row.GetInt64(6),
+                    row.GetInt64(7),
+                    row.GetInt64(8),
+                    row.GetInt64(9),
+                    row.GetInt64(10),
+                    firstSeenRaw,
+                    ClaudeQuotaSignalKeys.ParseTime(firstSeenRaw),
+                    row.IsDBNull(12),
+                    row.GetInt64(13),
+                    row.GetInt64(14)));
             }
-            return new(calls, decisions, charges, main);
+            return rows;
         }
 
-        private async Task<Dictionary<long, OwnerProof?>> ReadOwnerProofsAsync(
+        private static Meter FinalizeResponses(
+            DecisionData decisionData,
+            Dictionary<long, OwnerProof?> owners,
+            List<RawObservationRow> rawObs,
+            bool includeMessages)
+        {
+            var calls = new List<ClaudeUsageFact>(rawObs.Count);
+            var main = new Dictionary<string, List<ClaudeUsageFact>>(StringComparer.Ordinal);
+            var sessions = new Dictionary<string, string?>(StringComparer.Ordinal);
+            var messages = includeMessages
+                ? new Dictionary<string, TokenScope.Core.Forecast.Adapters.ClaudeMessageInfo>(StringComparer.Ordinal)
+                : null;
+            var msgWinner = includeMessages
+                ? new Dictionary<long, (bool Accepted, string FirstSeenRaw, long ObsRowId)>()
+                : null;
+
+            long? last = null;
+            for (int i = 0; i < rawObs.Count; i++)
+            {
+                var r = rawObs[i];
+                var id = r.MessageRowId;
+                var chargeKey = decisionData.Charges[id];
+
+                if (includeMessages)
+                {
+                    if (!sessions.TryGetValue(r.SessionId, out var shortKeyForMsg))
+                        sessions[r.SessionId] = shortKeyForMsg = ClaudeQuotaSignalKeys.ShortHash(r.SessionId);
+                    if (shortKeyForMsg is not null)
+                    {
+                        bool accepted = !r.Legacy;
+                        bool replace = !msgWinner!.TryGetValue(id, out var prev);
+                        if (!replace)
+                        {
+                            // Exact parity with SQL:
+                            // ORDER BY CASE WHEN a.accepted=1 THEN a.rowid END DESC, a.first_seen_at DESC, a.rowid DESC
+                            if (accepted != prev.Accepted)
+                                replace = accepted;
+                            else if (accepted)
+                                replace = r.ObsRowId > prev.ObsRowId;
+                            else
+                            {
+                                int cmp = string.CompareOrdinal(r.FirstSeenRaw, prev.FirstSeenRaw);
+                                replace = cmp > 0 || (cmp == 0 && r.ObsRowId > prev.ObsRowId);
+                            }
+                        }
+                        if (replace)
+                        {
+                            msgWinner[id] = (accepted, r.FirstSeenRaw, r.ObsRowId);
+                            messages![chargeKey] = new TokenScope.Core.Forecast.Adapters.ClaudeMessageInfo(
+                                shortKeyForMsg, r.WebSearches, r.FirstSeenAt);
+                        }
+                    }
+                }
+
+                var parts = new ClaudeTokenParts(r.InputTokens, r.OutputTokens, r.CacheWrite5mTokens,
+                    r.CacheWrite1hTokens, r.CacheReadTokens);
+                if (r.Legacy && last == id && calls[^1].Parts == parts) continue;
+                var owner = owners.GetValueOrDefault(id);
+                var call = new ClaudeUsageFact(chargeKey, r.ObservedAt, r.FirstSeenAt,
+                    ClaudeModelPricing.NormalizeModel(r.Model),
+                    r.Speed?.ToLowerInvariant() ?? "unknown",
+                    parts, r.IsSidechain)
+                {
+                    ChargeRevision = r.Legacy ? null : r.ObsRowId,
+                    AccountKey = decisionData.Receipts.GetValueOrDefault(id)?.AccountKey,
+                    OrgKey = owner?.Org, Instance = owner?.Instance,
+                    OwnerKey = owner?.Key, OwnerRecordedAt = owner?.RecordedAt,
+                    ProofVisibleAt = owner?.VisibleAt
+                    // Speed and a session-level overage event prove neither
+                    // this response's payment route nor its settlement clock.
+                };
+                calls.Add(call);
+                if (!call.Subagent)
+                {
+                    if (!sessions.TryGetValue(r.SessionId, out var shortKey))
+                        sessions[r.SessionId] = shortKey = ClaudeQuotaSignalKeys.ShortHash(r.SessionId);
+                    if (!main.TryGetValue(shortKey!, out var list)) main[shortKey!] = list = [];
+                    if (last == id) list[^1] = call;
+                    else list.Add(call);
+                }
+                last = id;
+            }
+            return new(calls, decisionData.Decisions, decisionData.Charges, main) { Messages = messages };
+        }
+
+        private async Task<OwnerLookupData> ReadOwnerLookupDataAsync(CancellationToken token)
+        {
+            var roots = new Dictionary<string, (DateTimeOffset FirstSeen, string Instance)>(StringComparer.Ordinal);
+            await using (var cmd = Query("SELECT root_path, first_seen_at, instance_ids FROM cc_instance_roots WHERE first_seen_at <= $k;"))
+            await using (var row = await cmd.ExecuteReaderAsync(token))
+            {
+                while (await row.ReadAsync(token))
+                {
+                    if (Instance(NullableString(row, 2)) is { } instance)
+                        roots[row.GetString(0)] = (Time(row, 1), instance);
+                }
+            }
+
+            var directSegments = new Dictionary<(string Path, long Seq), SegmentRow>();
+            var segmentsByPath = new Dictionary<string, List<SegmentRow>>(StringComparer.Ordinal);
+            await using (var cmd = Query("""
+                SELECT rowid, path, seq, root_path, session_id, owner_account, owner_organization, starts_at, recorded_at
+                FROM cc_owner_segments
+                WHERE recorded_at <= $k AND starts_at IS NOT NULL;
+                """))
+            await using (var row = await cmd.ExecuteReaderAsync(token))
+            {
+                while (await row.ReadAsync(token))
+                {
+                    var path = row.GetString(1);
+                    var seq = row.GetInt64(2);
+                    var seg = new SegmentRow(
+                        row.GetInt64(0),
+                        NullableString(row, 3),
+                        NullableString(row, 4),
+                        row.GetString(5),
+                        NullableString(row, 6),
+                        row.GetString(7),
+                        seq,
+                        Time(row, 8));
+                    directSegments[(path, seq)] = seg;
+                    if (!segmentsByPath.TryGetValue(path, out var list))
+                        segmentsByPath[path] = list = [];
+                    list.Add(seg);
+                }
+            }
+            foreach (var list in segmentsByPath.Values)
+            {
+                if (list.Count > 1)
+                {
+                    list.Sort(static (a, b) =>
+                    {
+                        int cmp = string.CompareOrdinal(a.StartsAtRaw, b.StartsAtRaw);
+                        return cmp != 0 ? cmp : a.Seq.CompareTo(b.Seq);
+                    });
+                }
+            }
+
+            var sources = new List<RawOwnerSourceRow>();
+            await using (var cmd = Query($"""
+                SELECT m.rowid, m.observed_at, s.source_path, s.parent_path, s.owner_seq,
+                       s.owner_account, s.owner_organization, s.session_id, s.first_seen_at
+                FROM cc_messages m
+                JOIN cc_message_sources s USING(message_key)
+                WHERE {_period} AND s.first_seen_at <= $k AND s.owner_conflict = 0 AND s.owner_rejected = 0
+                  AND {TokenScope.Core.Analytics.DeepSeekUsage.ClaudeOnly("m.model")};
+                """))
+            await using (var row = await cmd.ExecuteReaderAsync(token))
+            {
+                while (await row.ReadAsync(token))
+                {
+                    sources.Add(new RawOwnerSourceRow(
+                        row.GetInt64(0),
+                        row.GetString(1),
+                        row.GetString(2),
+                        NullableString(row, 3),
+                        row.GetInt64(4),
+                        NullableString(row, 5),
+                        NullableString(row, 6),
+                        NullableString(row, 7),
+                        Time(row, 8)));
+                }
+            }
+
+            return new OwnerLookupData(roots, directSegments, segmentsByPath, sources);
+        }
+
+        private Dictionary<long, OwnerProof?> ResolveOwnerProofs(
+            OwnerLookupData data,
+            IReadOnlyDictionary<long, ClaudeDecisionFact> receipts)
+        {
+            var result = new Dictionary<long, OwnerProof?>();
+            for (int i = 0; i < data.Sources.Count; i++)
+            {
+                var s = data.Sources[i];
+                var id = s.MessageRowId;
+                var basis = s.OwnerAccount is null
+                    ? ClaudeCodeStore.EvidenceSessionOwnerParent
+                    : ClaudeCodeStore.EvidenceSessionOwner;
+                if (!receipts.TryGetValue(id, out var d) || d.AccountKey is null || d.Evidence != basis)
+                    continue;
+
+                SegmentRow seg;
+                if (s.OwnerAccount is not null)
+                {
+                    if (!data.DirectSegments.TryGetValue((s.SourcePath, s.OwnerSeq), out seg))
+                        continue;
+                    if (!string.Equals(seg.OwnerAccount, s.OwnerAccount, StringComparison.Ordinal)
+                        || seg.OwnerOrganization is null
+                        || s.OwnerOrganization is null
+                        || !string.Equals(seg.OwnerOrganization, s.OwnerOrganization, StringComparison.Ordinal)
+                        || string.CompareOrdinal(seg.StartsAtRaw, s.ObservedAtRaw) > 0)
+                        continue;
+                    // Exact inline equivalent of NOT EXISTS (cc_replayed_sources) under owner_conflict=0 AND owner_rejected=0
+                    // on PK (message_key, source_path): only cc_cross_session_copies can match when owner_account IS NOT NULL.
+                    if (!string.IsNullOrEmpty(s.SessionId) && !string.IsNullOrEmpty(seg.SessionId)
+                        && !string.Equals(s.SessionId, seg.SessionId, StringComparison.OrdinalIgnoreCase))
+                        continue;
+                }
+                else
+                {
+                    if (s.ParentPath is null || !data.SegmentsByPath.TryGetValue(s.ParentPath, out var list))
+                        continue;
+                    int lo = 0, hi = list.Count;
+                    while (lo < hi)
+                    {
+                        int mid = lo + ((hi - lo) >> 1);
+                        if (string.CompareOrdinal(list[mid].StartsAtRaw, s.ObservedAtRaw) <= 0)
+                            lo = mid + 1;
+                        else
+                            hi = mid;
+                    }
+                    int idx = lo - 1;
+                    if (idx < 0) continue;
+                    seg = list[idx];
+                }
+
+                if (seg.RootPath is null || !data.Roots.TryGetValue(seg.RootPath, out var root))
+                    continue;
+                if (identities.Resolve(ClaudeIdentityKind.Account, seg.OwnerAccount) != d.AccountKey
+                    || identities.Resolve(ClaudeIdentityKind.Organization, seg.OwnerOrganization) is not { } org)
+                    continue;
+
+                var proof = new OwnerProof("owner-" + seg.RowId, d.AccountKey, org, root.Instance, basis,
+                    seg.RecordedAt, Max(seg.RecordedAt, Max(s.FirstSeenAt, root.FirstSeen)));
+                if (result.TryGetValue(id, out var previous))
+                {
+                    if (previous is null) continue;
+                    if (previous.Org != org || previous.Instance != root.Instance)
+                    {
+                        result[id] = null;
+                        continue;
+                    }
+                    if (previous.VisibleAt <= proof.VisibleAt) continue;
+                }
+                result[id] = proof;
+            }
+            return result;
+        }
+
+        private async Task<Dictionary<long, OwnerProof?>> ReadOwnerProofsFilteredAsync(
             IReadOnlyDictionary<long, ClaudeDecisionFact> receipts, CancellationToken token)
         {
-            // A direct owner is positional. A child may use only the segment
-            // active in its actual parent file when the response was observed.
+            // Filtered incremental path (only is not null): avoids scanning all segments,
+            // while still replacing the redundant cc_replayed_sources view subquery with the
+            // exact inline cross-session copy check (owner_conflict=0 AND owner_rejected=0 guarantees
+            // the second branch of cc_replayed_sources can never match PK (message_key, source_path)).
             await using var command = Query($"""
                 SELECT m.rowid,o.rowid,o.owner_account,o.owner_organization,o.recorded_at,s.first_seen_at,
                        r.first_seen_at,r.instance_ids,s.owner_account IS NULL
@@ -141,8 +446,8 @@ public sealed partial class ClaudeQuotaSignalStore
                 JOIN cc_instance_roots r ON r.root_path=o.root_path
                 WHERE {_period} AND s.first_seen_at<=$k AND s.owner_conflict=0 AND s.owner_rejected=0
                   AND {TokenScope.Core.Analytics.DeepSeekUsage.ClaudeOnly("m.model")}
-                  AND NOT EXISTS (SELECT 1 FROM cc_replayed_sources copy
-                                  WHERE copy.message_key=s.message_key AND copy.source_path=s.source_path)
+                  AND NOT COALESCE(s.owner_account IS NOT NULL
+                           AND NULLIF(s.session_id, '') <> NULLIF(o.session_id, '') COLLATE NOCASE, 0)
                   AND o.starts_at<=m.observed_at AND o.recorded_at<=$k AND r.first_seen_at<=$k;
                 """);
             var result = new Dictionary<long, OwnerProof?>();

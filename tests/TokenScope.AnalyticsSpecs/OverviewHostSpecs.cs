@@ -401,7 +401,7 @@ internal static class OverviewHostSpecs
             return await read(at, days, token);
         };
         var mismatches = new List<string>();
-        async Task<(string School, string Personal, string Scope)> ReadAsync(string instance, string who, int used, int minutesAgo)
+        async Task<(string Organization, string Personal, string Scope)> ReadAsync(string instance, string who, int used, int minutesAgo)
         {
             var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             Volatile.Write(ref gate, release.Task);
@@ -463,9 +463,9 @@ internal static class OverviewHostSpecs
         var first = await ReadAsync("home", "first", 80, 9);
         var moved = await ReadAsync("home-b", "first", 81, 6);
         var changed = await ReadAsync("home-b", "second", 55, 3);
-        Check(first.School != first.Personal && first.School == moved.School && first.School == changed.School
+        Check(first.Organization != first.Personal && first.Organization == moved.Organization && first.Organization == changed.Organization
             && first.Scope != moved.Scope && first.Personal == moved.Personal && changed.Personal != moved.Personal
-            && changed.Personal != changed.School, "History references confused a move with a change of login.");
+            && changed.Personal != changed.Organization, "History references confused a move with a change of login.");
         Check(mismatches.Count == 0, "Opted-in Scheme B historyRef: " + string.Join(", ", mismatches));
     }
 

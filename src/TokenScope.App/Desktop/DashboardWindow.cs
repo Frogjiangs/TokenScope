@@ -50,7 +50,7 @@ public sealed class DashboardWindow : Window
         };
         _loading = new TextBlock
         {
-            Text = "TokenScope 正在连接本地数据源…",
+            Text = NativeStrings.T("TokenScope 正在连接本地数据源…"),
             Foreground = System.Windows.Media.Brushes.White,
             FontFamily = new System.Windows.Media.FontFamily("Segoe UI"),
             FontSize = 16,
@@ -105,7 +105,7 @@ public sealed class DashboardWindow : Window
                 _navigationReady.TrySetResult(eventArgs.IsSuccess);
                 if (!eventArgs.IsSuccess)
                 {
-                    _loading.Text = "页面加载失败：" + eventArgs.WebErrorStatus;
+                    _loading.Text = NativeStrings.T("页面加载失败：") + eventArgs.WebErrorStatus;
                 }
             };
             _browser.Source = _host.GetDashboardUri(_view);
@@ -113,7 +113,7 @@ public sealed class DashboardWindow : Window
         catch (Exception exception)
         {
             _navigationReady.TrySetResult(false);
-            _loading.Text = "WebView2 初始化失败：" + exception.Message;
+            _loading.Text = NativeStrings.T("WebView2 初始化失败：") + exception.Message;
         }
     }
 

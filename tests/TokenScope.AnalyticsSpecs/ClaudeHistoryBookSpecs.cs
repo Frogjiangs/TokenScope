@@ -10,7 +10,7 @@ using static TokenScope.Core.ClaudeCode.ClaudeQuotaScopes;
 internal static class ClaudeHistoryBookSpecs
 {
     private static readonly DateTimeOffset Start = new(2026, 12, 18, 21, 7, 0, 120, TimeSpan.Zero);
-    private const string School = "aaaaaaaaaa", Personal = "bbbbbbbbbb";
+    private const string Organization = "aaaaaaaaaa", Personal = "bbbbbbbbbb";
     private static readonly string[] Orgs = ["1111111111", "2222222222"];
 
     public static async Task RandomLedgerAsync()
@@ -136,9 +136,9 @@ internal static class ClaudeHistoryBookSpecs
         await connection.OpenAsync();
         await using var transaction = connection.BeginTransaction(deferred: true);
         var (from, to) = (ledger.Now.AddDays(-days), ledger.Now);
-        var full = await ClaudeQuotaSignalStore.ReadHistoriesAsync(connection, transaction, School, Personal, from, to, limit, ledger.Decisions, default);
-        var kept = await ledger.Store.ReadHistoryAsync(connection, transaction, School, Personal, from, to, limit, ledger.Decisions, default);
-        foreach (var account in new[] { School, Personal })
+        var full = await ClaudeQuotaSignalStore.ReadHistoriesAsync(connection, transaction, Organization, Personal, from, to, limit, ledger.Decisions, default);
+        var kept = await ledger.Store.ReadHistoryAsync(connection, transaction, Organization, Personal, from, to, limit, ledger.Decisions, default);
+        foreach (var account in new[] { Organization, Personal })
             foreach (var identity in new[] { new ClaudeAccountIdentityMap("verified", account, Orgs[0], "max", "tier-1"), new ClaudeAccountIdentityMap("unlinked") })
             {
                 var expected = PreviousHistory(full[account], "scope-" + account, identity, limit - 1);
@@ -250,15 +250,15 @@ internal static class ClaudeHistoryBookSpecs
 
             (string?, string?) Owner() => random.Next(8) switch
             {
-                0 => (null, null), 1 => ("cccccccccc", Orgs[0]), 2 => (School, null),
-                < 6 => (School, Orgs[random.Next(9) == 0 ? 1 : 0]), _ => (Personal, Orgs[1])
+                0 => (null, null), 1 => ("cccccccccc", Orgs[0]), 2 => (Organization, null),
+                < 6 => (Organization, Orgs[random.Next(9) == 0 ? 1 : 0]), _ => (Personal, Orgs[1])
             };
         }
 
         public void SwapOwners()
         {
             foreach (var (key, (account, org)) in _owners.ToArray())
-                _owners[key] = (account == School ? Personal : account == Personal ? School : account, org);
+                _owners[key] = (account == Organization ? Personal : account == Personal ? Organization : account, org);
             Publish();
         }
 

@@ -92,6 +92,19 @@ internal sealed class ClaudeSchemeBService(ISnapshotRevisionTracker tracker,
             [ClaudeSchemeBAccount.Missing("school", "missing_account"), ClaudeSchemeBAccount.Missing("personal", "missing_account")],
             null, null);
 
+    internal static string CreateReadOnlyConnectionString(string databasePath) =>
+        new SqliteConnectionStringBuilder
+        {
+            DataSource = Path.GetFullPath(databasePath),
+            Mode = SqliteOpenMode.ReadOnly
+        }.ToString();
+
+    internal static void ClearIdleConnectionPool(string databasePath)
+    {
+        using var poolMarker = new SqliteConnection(CreateReadOnlyConnectionString(databasePath));
+        SqliteConnection.ClearPool(poolMarker);
+    }
+
     internal static async Task<ClaudeSchemeBSnapshot> ProjectAsync(ClaudeCodeStore? ledger,
         ClaudeCodeCollectorStatus? native, ClaudeQuotaSignalCollector? signals, DateTimeOffset at,
         CancellationToken token, int? overviewDays = null, bool includeHistory = true)
@@ -112,10 +125,9 @@ internal sealed class ClaudeSchemeBService(ISnapshotRevisionTracker tracker,
         var through = !caughtUp ? null
             : withinIdleCadence && native!.LastScanAt < at ? at
             : native!.LastScanAt;
-        await using var db = new SqliteConnection(new SqliteConnectionStringBuilder
-            { DataSource = path, Mode = SqliteOpenMode.ReadOnly }.ToString());
+        await using var db = new SqliteConnection(CreateReadOnlyConnectionString(path));
         await db.OpenAsync(token);
-        await SqliteSession.ConfigureAsync(db, token);
+        await SqliteSession.ConfigureReadOnlyAsync(db, token);
         await using var tx = db.BeginTransaction(deferred: true);
         await using var command = db.CreateCommand();
         command.Transaction = tx;
@@ -135,8 +147,10 @@ internal sealed class ClaudeSchemeBService(ISnapshotRevisionTracker tracker,
         var personal = resolver.Resolve("personal");
         var withLedger = overviewDays is null && tables.Contains("cc_write_evidence_v1")
             && tables.Contains("cc_message_attribution");
+        // From here on every question about the messages is answered as of a moment ago, see ClaudeSideLedger.
+        var side = (withLedger && ledger is not null ? await ledger.Side.ReadAsync(token) : ClaudeSideRows.Empty).Between(at.AddHours(-48), at);
         var rest = withLedger ? await ClaudeCodeStore.ReadSchemeBRestAsync(db, tx, at,
-            school.Account16, personal.Account16, through >= at, token)
+            school.Account16, personal.Account16, through >= at, token, side)
             : new ClaudeCodeStore.SchemeBRest(null, null, ["ledger_unavailable"], []);
         var limit = overviewDays.HasValue ? 50_000 : 2000;
         // The hero calibration never consumes chart history.
@@ -162,7 +176,7 @@ internal sealed class ClaudeSchemeBService(ISnapshotRevisionTracker tracker,
                 .OrderBy(x => x.Instance, StringComparer.Ordinal);
             var scope = Opaque(new { full, identity.OrgKey, identity.Plan, identity.Tier, instances });
             var usage = withLedger ? await ClaudeCodeStore.ReadSchemeBUsageAsync(db, tx, at, account.Account16!,
-                through, rest.Invalid, token) : new ClaudeCodeStore.SchemeBUsage([], [], null, false, ["ledger_unavailable"]);
+                through, rest.Invalid, token, side: side) : new ClaudeCodeStore.SchemeBUsage([], [], null, false, ["ledger_unavailable"]);
             HashSet<string> gaps = [.. usage.Reasons];
             if (!live) gaps.Add("collector_lag");
             var group = index.Accounts.SingleOrDefault(x => x.Matches(full));
@@ -262,7 +276,7 @@ internal sealed class ClaudeSchemeBService(ISnapshotRevisionTracker tracker,
     internal static ClaudeBottleneck[] Bottlenecks(ClaudeSchemeBPool[] pools)
     {
         // B2 Coordinator Ruling:
-        // 1. Inactive pools (`state == "inactive"`, e.g. School weekly_all with is_active=false)
+        // 1. Inactive pools (`state == "inactive"`, e.g. Organization weekly_all with is_active=false)
         //    are NOT active bottlenecks for model families; they stay visible in `pools[]`.
         // 2. Surface-only pools (`weekly_oauth_apps`, `weekly_cowork`) do not constrain
         //    general model families and are excluded from family bottleneck computation.

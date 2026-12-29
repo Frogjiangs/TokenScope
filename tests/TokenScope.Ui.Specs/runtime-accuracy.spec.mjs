@@ -42,6 +42,8 @@ const endpointFile = path.join(temporaryRoot, "endpoint.txt");
 const parentPath = rolloutPath(sessionsRoot, "00-00-00", parentId);
 const ordinaryPath = rolloutPath(sessionsRoot, "00-00-01", ordinaryId);
 const childPath = rolloutPath(sessionsRoot, "00-00-02", childId);
+// Absolute on every system: C:\workspace\... on Windows, /workspace/... elsewhere. Nothing is created there.
+const projectPath = path.join(path.parse(os.tmpdir()).root, "workspace", "alpha-project");
 
 let childProcess;
 let childOutput = "";
@@ -334,18 +336,28 @@ try {
     "Root task count included the child fork.",
   );
   assert.equal(overview.codex.childSessionCount, 1);
-  assert.equal(
-    overview.codex.totalIndexedTokens,
-    100,
-    "The primary token total fell back to cumulative session snapshots.",
-  );
+  // The live projection in /overview does not read the ledger.
+  assert.equal(overview.codex.totalIndexedTokens, null);
+  assert.equal(overview.codex.exactDeltaTokensToday, null);
   assert.equal(
     overview.codex.cumulativeSnapshotTokens,
     1_420,
     "The diagnostic cumulative snapshot total was not preserved separately.",
   );
-  assert.equal(overview.codex.exactDeltaTokensToday, 100);
   assert.equal(sumHistory(overview.recentHistory), 100);
+
+  // The OpenAI page reads these totals from the asynchronously refreshed overview packet.
+  await poll(
+    "OpenAI usage after the fork and rewrite",
+    async () => {
+      const { views } = await getJson("/api/v1/overview/bootstrap");
+      const exact = period => views.openai.usage.find(row => row.period === period)?.exact;
+      assert.equal(exact("all"), 100, "All-time usage included untrusted or copied tokens.");
+      assert.equal(exact("today"), 100, "Today's usage lost the trusted monitored delta.");
+      return true;
+    },
+    3_000,
+  );
 
   const processExit = await waitForExit(childProcess, 8_000);
   assert.equal(
@@ -372,13 +384,21 @@ try {
 } finally {
   let ownedProcessStillAlive = false;
   try {
-    if (childProcess?.exitCode === null && childProcess.pid) {
+    if (childProcess?.pid && !hasExited(childProcess)) {
       childProcess.kill();
       await waitForExit(childProcess, 2_000).catch(() => undefined);
     }
-    if (childProcess?.pid) {
-      ownedProcessStillAlive = isProcessAlive(childProcess.pid);
+    // On Linux the CLI goes on after SIGTERM until its --duration is over. Left like that, the check
+    // below would hide what really failed.
+    if (childProcess?.pid && !hasExited(childProcess)) {
+      childProcess.kill("SIGKILL");
+      await waitForExit(childProcess, 2_000).catch(() => undefined);
     }
+    ownedProcessStillAlive = Boolean(
+      childProcess?.pid
+      && !hasExited(childProcess)
+      && isProcessAlive(childProcess.pid),
+    );
   } finally {
     await rm(temporaryRoot, {
       recursive: true,
@@ -415,7 +435,7 @@ function sessionMetaLine(sessionId, observedAt) {
     type: "session_meta",
     payload: {
       id: sessionId,
-      cwd: "C:\\workspace\\alpha-project",
+      cwd: projectPath,
       cli_version: "1.2.3",
     },
   });
@@ -430,7 +450,7 @@ function forkMetaLine(sessionId, parentSessionId, observedAt) {
       session_id: parentSessionId,
       forked_from_id: parentSessionId,
       parent_thread_id: parentSessionId,
-      cwd: "C:\\workspace\\alpha-project",
+      cwd: projectPath,
       cli_version: "1.2.3",
     },
   });
@@ -488,7 +508,7 @@ async function poll(
     if (
       requireLiveChild
       && childProcess
-      && childProcess.exitCode !== null
+      && hasExited(childProcess)
     ) {
       throw new Error(
         `TokenScope CLI exited before ${description}. ${childOutput}`,
@@ -508,8 +528,12 @@ async function poll(
   );
 }
 
+function hasExited(processHandle) {
+  return processHandle.exitCode !== null || processHandle.signalCode !== null;
+}
+
 function waitForExit(processHandle, timeoutMilliseconds) {
-  if (processHandle.exitCode !== null) {
+  if (hasExited(processHandle)) {
     return Promise.resolve({
       code: processHandle.exitCode,
       signal: processHandle.signalCode,
@@ -527,7 +551,7 @@ function waitForExit(processHandle, timeoutMilliseconds) {
       reject(new Error("Timed out waiting for the owned CLI process to exit."));
     }, timeoutMilliseconds);
     processHandle.once("exit", onExit);
-    if (processHandle.exitCode !== null) {
+    if (hasExited(processHandle)) {
       onExit(processHandle.exitCode, processHandle.signalCode);
     }
   });

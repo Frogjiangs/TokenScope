@@ -55,7 +55,7 @@ function page(t, start = noon, tz = "Etc/UTC", midnight = noon - day / 2) {
   }
   function badge(text) {
     assert.equal(status.textContent, text);
-    assert.equal(status.className, "source-badge " + (text === "本地精确" ? "exact" : "partial"));
+    assert.equal(status.className, "source-badge " + (text === "本机记录" ? "exact" : "partial"));
     if (text.includes("更新")) assert.ok(note.textContent.startsWith(text + "。"), note.textContent);
   }
   return { send, badge, cells, note, store, card, tick: ms => t.mock.timers.tick(ms), exactOnly() {
@@ -67,7 +67,7 @@ function page(t, start = noon, tz = "Etc/UTC", midnight = noon - day / 2) {
 test("an expired packet with no OpenAI readings cannot renew any of their times", async t => {
   const p = page(t);
   await p.send(full);
-  p.badge("本地精确");
+  p.badge("本机记录");
   p.tick(2 * minute);
   await p.send(missing, { bootId: "B2" });
   p.tick(usageLifetime - 1);
@@ -128,7 +128,7 @@ test("a different zone cannot postpone expiry or redate a whole minute of readin
   p.tick(minute);
   await p.send(missing, {}, "Asia/Shanghai");
   p.card.activate();
-  p.badge("本地精确");
+  p.badge("本机记录");
   assert.equal(p.cells[5].small.textContent, "截至 12:00 · +估 5");
   p.tick(usageLifetime - minute + 20);
   p.badge("12:00 的用量 · 更新中");
@@ -192,7 +192,7 @@ test("no known count has no time, and a new verified zero clears the old reading
   p.badge("12:01 的用量 · 更新中");
   p.tick(minute);
   await p.send({ exact: Array(6).fill(0), estimate: Array(6).fill(0) });
-  p.badge("本地精确");
+  p.badge("本机记录");
   assert.ok(p.cells.every(c => c.strong.textContent === "0"));
   p.tick(usageLifetime + 20);
   p.badge("12:03 的用量 · 更新中");

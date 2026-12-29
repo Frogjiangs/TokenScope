@@ -48,7 +48,7 @@ test("Claude signs in to an account without any reading after its session has en
   await wait(5 * hour);
   service.rebuild();
   await page.boot();
-  assert.match(cards()[0].text, /周窗/, "the session has ended:" + list());
+  assert.match(cards()[0].text, /7 天额度/, "the session has ended:" + list());
   service.switchTo("personal", "b");
   await page.boot();
   service.rebuild();

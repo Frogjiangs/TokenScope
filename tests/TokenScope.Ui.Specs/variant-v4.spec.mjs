@@ -401,9 +401,9 @@ test("quota gap and zero remain distinct; 5h, weekly, and dedicated pool strokes
   assert.equal(weekly.dash, "10 3 2 3");
   assert.equal(dedicated.dash, "2 4");
   assert.deepEqual(quota.querySelectorAll(".line-path").map(path => path.style.strokeDasharray), [undefined, "10 3 2 3", "2 4"]);
-  assert.match(solid.label, /Anthropic · 学校 · 5 小时会话池/);
-  assert.match(weekly.label, /7 天全模型池/);
-  assert.match(dedicated.label, /7 天 Opus 池/);
+  assert.match(solid.label, /Anthropic · 机构 · 5 小时额度/);
+  assert.match(weekly.label, /7 天额度/);
+  assert.match(dedicated.label, /Opus 7 天额度/);
   assert.match(quota.querySelector(".glance-caption").textContent, /历史截断 · 最新 2,000 条/);
   assert.deepEqual(solid.points.find(p => p.at === at(-29)), { at: at(-29), remainingPercent: null, isGap: true });
   assert.deepEqual(solid.points.find(p => p.at === at(-28)), { at: at(-28), remainingPercent: 0 });
@@ -412,7 +412,7 @@ test("quota gap and zero remain distinct; 5h, weekly, and dedicated pool strokes
   ctx.schemeB.activeAccount = "personal";
   handles[0].activate();
   assert.equal(calls.at(-1).series[0].points.length, 0);
-  assert.doesNotMatch(quota.textContent, /学校/);
+  assert.doesNotMatch(quota.textContent, /机构/);
 });
 
 for (const [prefix, provider, poolKey] of [["ov", "openai", "primary"], ["gg", "google", "gg-pool"]]) {
@@ -483,14 +483,14 @@ test("OpenAI local history splits at reported and old tagged resets without clai
   const { slots: [quota] } = pair("ov");
   const [observed, verified] = calls[0].series;
   assert.deepEqual(observed.points.filter(p => p.isReset).map(p => p.at), []);
-  assert.match(quota.querySelector(".v4-legend").textContent, /OpenAI · 本机记录（账户未核实） · 5 小时池/);
+  assert.match(quota.querySelector(".v4-legend").textContent, /OpenAI · 本机记录（账户未核实） · 5 小时额度/);
   assert.equal(observed.localObservations, true);
   const readings = observed.points.filter(p => !p.isGap);
   assert.deepEqual(readings.map(p => [p.at, p.remainingPercent]), local.points.map(p => [p.at, 100 - p.usedPercent]));
   assert.equal(readings[2].resetAt, end + 90 * minute);
   assert.equal(quota.querySelector('[data-source="local"]').getAttribute("d").match(/M/g).length, 5);
   assert.equal(quota.querySelectorAll(".ts-bridge-path").length, 0);
-  assert.equal(verified.label, "OpenAI · 5 小时池");
+  assert.equal(verified.label, "OpenAI · 5 小时额度");
   assert.deepEqual(verified.points.filter(p => p.isReset).map(p => p.at), [at(-180), at(-60)]);
   assert.deepEqual(quota.querySelectorAll(".quota-reset-marker").map(m => m.getAttribute("aria-label")),
     Array(2).fill(verified.label + " · 重置"));
@@ -534,7 +534,7 @@ test("the reset tag of an old packet counts only where it meant a reset, and one
 });
 
 test("an OpenAI pool is named and dashed by the length of its window, by its key only where a packet has no length", t => {
-  const weekly = ["OpenAI · 周池", "10 3 2 3"], short = ["OpenAI · 5 小时池", undefined];
+  const weekly = ["OpenAI · 7 天额度", "10 3 2 3"], short = ["OpenAI · 5 小时额度", undefined];
   const main = ["OpenAI · 主额度池", undefined], other = ["OpenAI · 副额度池", undefined];
   const cases = [
     ["primary", { windowSeconds: 604800 }, weekly], ["primary", { windowSeconds: 18000 }, short],
@@ -672,10 +672,10 @@ test("a quota line is named by the pool published with its points before anythin
   ];
   pair("ov");
   assert.deepEqual(calls[0].series.slice(0, 6).map(line => [line.label, line.dash, line.color]), [
-    ["Anthropic · 个人 · 7 天全模型池", "10 3 2 3", "var(--v4-anthropic-personal)"],
-    ["Anthropic · 学校 · 7 天 Opus 池", "2 4", "var(--series-anthropic)"],
-    ["Anthropic · 学校 · 7 天 Fable 池", "2 4", "var(--series-anthropic)"],
-    ["Anthropic · 学校 · 5 小时会话池", undefined, "var(--series-anthropic)"],
+    ["Anthropic · 个人 · 7 天额度", "10 3 2 3", "var(--v4-anthropic-personal)"],
+    ["Anthropic · 机构 · Opus 7 天额度", "2 4", "var(--series-anthropic)"],
+    ["Anthropic · 机构 · Fable 7 天额度", "2 4", "var(--series-anthropic)"],
+    ["Anthropic · 机构 · 5 小时额度", undefined, "var(--series-anthropic)"],
     ["Google · 同包组", "10 3 2 3", "var(--series-google)"],
     ["Google · 旧组", undefined, "var(--series-google)"],
   ]);
@@ -779,7 +779,7 @@ test("Google prefers in-window W4 history, falls back to separately anchored nat
   assert.equal(calls[1].endMs, end + 10 * minute);
   assert.equal(calls[1].series[0].granularity, "hour");
   assert.equal(flow.querySelector(".line-path").getAttribute("data-granularity"), "hour");
-  assert.match(flow.textContent, /60 分钟桶/);
+  assert.match(flow.textContent, /每点 60 分钟/);
 
   ctx.panel.history = [{ ...ctx.panel.history[1], points: [{ at: at(-30), usedPercent: null }] }];
   handles[0].dispose();
@@ -808,7 +808,7 @@ test("unanchored samples do not fabricate windows, and mismatched buckets show e
 
 function cardContext(ctx) {
   const { format } = new Intl.NumberFormat("en-US");
-  Object.assign(ctx, { cards, accountLabels: { school: "学校", personal: "个人" }, format: {
+  Object.assign(ctx, { cards, accountLabels: { school: "机构", personal: "个人" }, format: {
     number: format, formatTokens: format, modelSeries: () => "model-1", windowLabel: () => "5 小时",
   } });
   ctx.schemeB.accounts.forEach(account => { account.pools = []; });
@@ -938,7 +938,7 @@ test("same-account Fable metadata names both cards and legends; every other pool
   const pool = (poolKey, scope, remainingPercent, more) => ({
     poolKey, scope, remainingPercent, state: "active", source: "native", ...currentWindow(), ...more,
   });
-  const labels = ["7 天全模型池", "7 天 OAuth 应用池", "7 天 Cowork 池", "7 天 Sonnet 池"];
+  const labels = ["7 天额度", "OAuth 应用 7 天额度", "Cowork 7 天额度", "Sonnet 7 天额度"];
   personal.pools = [
     pool("session", "five_hour", 70),
     pool("custom", "weekly_scoped", 41, { model: "claude-fable-5-2" }),
@@ -969,7 +969,7 @@ test("same-account Fable metadata names both cards and legends; every other pool
   const personalColumn = an.querySelectorAll(".v4-account")[1];
   {
     const fable = personalColumn.querySelector('[data-model-id="claude-fable-5-2"]');
-    assert.equal(fable.querySelector(".balance-forecast").querySelector("span").textContent, "7 天 Fable 池 · 剩余");
+    assert.equal(fable.querySelector(".balance-forecast").querySelector("span").textContent, "Fable 7 天额度 · 剩余");
     assert.equal(fable.querySelector(".balance-primary").textContent, "41%");
   }
   const extra = personalColumn.querySelector(".v4-pools").querySelectorAll(".ts-balance-overview");
@@ -985,11 +985,11 @@ test("same-account Fable metadata names both cards and legends; every other pool
   assert.match(status, /原生比例 · 未换算 Token；缺订阅扣量权重；无绝对容量刻度/);
   const providerLegend = an.querySelector("#an-r2a").querySelector(".v4-legend");
   const keys = providerLegend.querySelectorAll(".ts-chart-key").map(key => key.textContent);
-  assert.deepEqual(keys, ["5 小时会话池", "7 天 Fable 池", ...labels].map(name => "Anthropic · 个人 · " + name));
+  assert.deepEqual(keys, ["5 小时额度", "Fable 7 天额度", ...labels].map(name => "Anthropic · 个人 · " + name));
   const [overview] = pair("ov").slots;
   const [left, right] = overview.querySelector(".v4-legend").querySelectorAll(".ts-chart-key");
-  assert.equal(left.textContent, "Anthropic · 学校 · 模型专属周池");
-  assert.equal(right.textContent, "Anthropic · 个人 · 7 天 Fable 池");
+  assert.equal(left.textContent, "Anthropic · 机构 · 专属 7 天额度");
+  assert.equal(right.textContent, "Anthropic · 个人 · Fable 7 天额度");
   assert.equal(left.querySelector("i").style.color, "var(--series-anthropic)");
   assert.equal(right.querySelector("i").style.color, "var(--v4-anthropic-personal)");
   assert.equal(providerLegend.querySelector("i").style.color, "var(--v4-anthropic-personal)");
@@ -1095,9 +1095,9 @@ function heroMatrix(t, estimates, { rows, before = [], usage = [] } = {}) {
   t.after(() => handle.dispose());
   const column = brand => hero.querySelector(`.v4-col[data-brand="${brand}"]`);
   return {
-    hero, column, note: brand => column(brand).querySelector(".v4-usd-note")?.textContent,
+    hero, column, note: brand => column(brand).querySelector(".v4-usd-note")?.textContent.replaceAll("\u00a0", " ").replaceAll("\u2060", ""),
     statuses: brand => column(brand).querySelectorAll(".ts-hero-card")
-      .map(card => card.querySelector(".ts-hero-status").textContent),
+      .map(card => card.querySelector(".ts-hero-status").textContent.replaceAll("\u00a0", " ").replaceAll("\u2060", "")),
   };
 }
 
@@ -1114,7 +1114,7 @@ test("a conflict names itself with the last reading behind it and no Tokens, whi
   assert.doesNotMatch(disputed.textContent, /官方剩余|1,234,567|\$112/);
   assert.equal(disputed.querySelector(".ts-balance-ring").getAttribute("data-state"), "gap");
   const newer = render({ ...row, observedAt: at(-1), remainingPercent: 0 });
-  assert.match(newer.textContent, /官方剩余 0%.*20:59 读数/s);
+  assert.match(newer.textContent, /已用完.*20:59 读数/s);
   assert.equal(newer.querySelector(".ts-balance-ring").getAttribute("data-state"), "live");
   assert.doesNotMatch(newer.textContent, /1,234,567|来源不一致/);
 });
@@ -1126,13 +1126,92 @@ test("the price of an earlier reading stands under its own percentage and time, 
   const row = (minute, remainingPercent) => ({ provider: "anthropic", slot: "school", scopeKey: "s", poolKey: "five",
     pool: { slot: "school", scope: "five_hour" }, state: "active", basis: "native", observedAt: at(minute), resetAt: at(60), remainingPercent });
   const card = (minute, left) => heroMatrix(t, { anthropic: { accounts: [quote] } }, { rows: [row(minute, left)] }).column("anthropic").textContent;
-  assert.match(card(-1, 39), /学校 39%/);
-  assert.match(card(-1, 39), /40% · 20:55.*1,234,567/s);
+  assert.match(card(-1, 39), /机构 39%/);
+  assert.match(card(-1, 39), /1,234,567\s+上次估算\s+20:55 按 40%/);
   assert.match(card(-1, 40), /40%.*1,234,567/s, "the same percentage read again is worth the same");
-  assert.doesNotMatch(card(-1, 40), /40% · 20:55/);
+  assert.doesNotMatch(card(-1, 40), /上次估算/);
   assert.match(card(-5, 40), /40%.*1,234,567/s);
-  assert.doesNotMatch(card(-5, 40), /40% · 20:55/);
+  assert.doesNotMatch(card(-5, 40), /上次估算/);
   assert.doesNotMatch(card(-6, 39), /1,234,567/, "made from a reading that this page has not got");
+});
+
+function threeSuppliers(t) {
+  t.mock.method(Date, "now", () => end);
+  const model = (modelId, leftTokens, roundTokens) => ({ modelId, leftTokens, roundTokens, apiRefLeftUsd: 1, apiRefRoundUsd: 2 });
+  const quote = (minute, remainingPercent, n) => ({ observedAt: at(minute), resetsAt: at(300), remainingPercent,
+    apiRefLeftUsd: 1700 + n, apiRefRoundUsd: 5600 + n });
+  const reply = (minute, percent, n) => ({
+    openai: { ...quote(minute, percent, n), windowLabel: "7 天主窗", models: ["gpt-6.3-astra", "gpt-6.2-sol"].map(id => model(id, 1000 + n, 7000 + n)) },
+    anthropic: { accounts: [{ ...quote(minute, percent, n), slot: "personal", windowScope: "weekly_all", windowLabel: "7 天周窗",
+      models: ["claude-opus-5-6", "claude-fable-5-2"].map(id => model(id, 1000 + n, 7000 + n)) }] },
+    google: { windows: ["weekly", "5h"].map(windowKind => ({ ...quote(minute, percent, n), windowKind, leftTokens: 1000 + n, roundTokens: 7000 + n })) },
+  });
+  const row = (provider, rest) => ({ provider, scopeKey: "s", state: "active", basis: "native", observedAt: at(-1), resetAt: at(300), remainingPercent: 32, ...rest });
+  const rows = [row("openai", { scopeKey: "current", poolKey: "primary" }),
+    row("anthropic", { slot: "personal", poolKey: "w", pool: { slot: "personal", scope: "weekly_all" } }),
+    row("google", { poolKey: "w", pool: { groupName: "Gemini Models", windowSeconds: 604800 } }),
+    row("google", { poolKey: "h", pool: { groupName: "Gemini Models", windowSeconds: 18000 } })];
+  const cardsOf = estimates => {
+    const { hero, column } = heroMatrix(t, estimates, { rows });
+    const row = column("anthropic").querySelector(".v4-acct-meta").textContent.replaceAll("\u00a0", " ").replaceAll("\u2060", "");
+    return { row, column, cards: hero.querySelectorAll(".ts-hero-card").filter(card => card.dataset.provider !== "deepseek").map(card => ({
+      left: card.querySelector(".balance-primary").textContent, round: card.querySelector(".balance-full").textContent,
+      beside: card.querySelector(".ts-hero-sub")?.textContent ?? "" })) };
+  };
+  return { reply, cardsOf };
+}
+
+test("an older estimate says so beside each number, and the new one replaces what is left, the round and the basis at once", t => {
+  const { reply, cardsOf } = threeSuppliers(t);
+  const before = cardsOf(reply(-60, 33, 1)), after = cardsOf(reply(-1, 32, 2));
+  assert.equal(before.cards.length, 6);
+  for (const card of before.cards) assert.deepEqual(card, { left: "约 1,001", round: "约 7,001", beside: "上次估算\n20:00 按 33%" });
+  for (const card of after.cards) assert.deepEqual(card, { left: "约 1,002", round: "约 7,002", beside: "" });
+  assert.match(before.row, / · 上次余 \$1,701 \/ \$5,601$/);
+  assert.match(after.row, / · 余 \$1,702 \/ 整轮 \$5,602$/);
+});
+
+test("cards that draw on one limit cannot be read as amounts to add up", t => {
+  const { reply, cardsOf } = threeSuppliers(t);
+  const { column } = cardsOf(reply(-1, 32, 2));
+  const labels = brand => column(brand).querySelectorAll(".balance-forecast").map(node => node.querySelector("span").textContent);
+  assert.deepEqual(labels("openai"), ["只用 Astra 时剩余 Token", "只用 Sol 时剩余 Token"]);
+  assert.deepEqual(labels("anthropic"), ["只用 Opus 时剩余 Token", "只用 Fable 时剩余 Token"]);
+  assert.deepEqual(labels("google"), ["只看 7 天额度时剩余 Token", "只看 5 小时额度时剩余 Token"]);
+  assert.deepEqual(["openai", "anthropic", "google"].map(brand => column(brand).querySelector(".v4-col-note").textContent),
+    ["两个模型共用一份额度", "Opus、Fable 共用个人额度", "两份额度同时生效"]);
+});
+
+test("a limit that is confirmed to be used up says so with its reset; an old zero and an unused limit do not", t => {
+  t.mock.method(Date, "now", () => end);
+  const quote = { slot: "school", observedAt: at(-1), resetsAt: at(60), remainingPercent: 0, windowScope: "five_hour", windowLabel: "5 小时",
+    apiRefLeftUsd: 0, apiRefRoundUsd: 193, models: [{ modelId: "claude-opus-5-6", leftTokens: 0, roundTokens: 2345 }] };
+  const mine = { ...quote, slot: "personal", windowScope: "weekly_all", remainingPercent: 30, models: [{ modelId: "claude-opus-5-6", leftTokens: 300, roundTokens: 1000 }] };
+  const row = (slot, scope, rest) => ({ provider: "anthropic", slot, scopeKey: slot, poolKey: scope, pool: { slot, scope }, state: "active", basis: "native",
+    observedAt: at(-1), resetAt: at(60), remainingPercent: 30, ...rest });
+  const draw = school => {
+    const column = heroMatrix(t, { anthropic: { accounts: [quote, mine] } }, { rows: [row("personal", "weekly_all"), row("school", "five_hour", school)] }).column("anthropic");
+    const line = column.querySelectorAll(".v4-acct-row")[1], peer = column.querySelector(".v4-peer-acct");
+    return { spent: line.getAttribute("data-spent") != null, text: [line, peer].map(node => node.textContent.replaceAll("\u00a0", " ").replaceAll("\u2060", "").replace(/\s+/g, " ").trim()) };
+  };
+  assert.deepEqual(draw({ remainingPercent: 0 }), { spent: true,
+    text: ["机构 已用完 5 小时额度 今天 22:00 重置 · 整轮 $193", "机构 · 已用完 · 今天 22:00 重置 整轮 2,345"] });
+  const old = draw({ remainingPercent: 0, observedAt: at(-40) });
+  assert.equal(old.spent, false);
+  assert.match(old.text[0], /^机构 上次 0% · 20:20/);
+  assert.equal(draw({ remainingPercent: 100 }).spent, false);
+});
+
+test("the corner of the Fable card names the limit that counts, the shared one or its own, by what is left of each", t => {
+  t.mock.method(Date, "now", () => end);
+  const row = (scope, remainingPercent, model) => ({ provider: "anthropic", slot: "personal", scopeKey: "p", poolKey: scope, pool: { slot: "personal", scope, model },
+    state: "active", basis: "native", observedAt: at(-1), resetAt: at(300), remainingPercent });
+  const corner = (shared, own, change) => heroMatrix(t, {}, { rows: [row("weekly_all", shared), { ...row("weekly_scoped", own, "claude-fable-5-2"), ...change }] }).column("anthropic")
+    .querySelectorAll(".ts-hero-card")[1].querySelector(".ts-provider-pill").textContent;
+  assert.equal(corner(30, 99.3), "个人共用 · 7 天额度 30%");
+  assert.equal(corner(60, 12), "Fable 专用 · 7 天额度 12%");
+  assert.equal(corner(60, 0), "Fable 专用 · 7 天额度 已用完");
+  assert.equal(corner(60, 0, { observedAt: at(-40) }), "Fable 专用 · 7 天额度", "an old reading stands with its time in the card, not here as one of now");
 });
 
 test("the live store preserves an explicitly inactive week when the session has no reset time", async t => {
@@ -1152,13 +1231,14 @@ test("the live store preserves an explicitly inactive week when the session has 
   assert.equal((await store.request(path)).status, "accepted");
   const { nativeQuota } = readVariantData(store, "UTC").panel;
   const week = nativeQuota.find(r => r.pool?.scope === "weekly_all");
-  assert.equal(week.state, "withdrawn");
+  assert.equal(week.state, "inactive");
+  assert.equal(week.remainingPercent, null);
   assert.ok(week.reasons.includes("inactive"));
   const quote = { slot: "school", observedAt: at(-5), resetsAt: at(60), remainingPercent: 3,
     windowScope: "five_hour", models: [] };
   const card = heroMatrix(t, { anthropic: { accounts: [quote] } }, { rows: nativeQuota }).column("anthropic");
-  assert.match(card.textContent, /学校 100%/);
-  assert.doesNotMatch(card.textContent, /学校 3%/);
+  assert.match(card.textContent, /机构 100%/);
+  assert.doesNotMatch(card.textContent, /机构 3%/);
 });
 
 test("a current exhausted shared week beats a simultaneous five-hour quote, even when a model was priced", t => {
@@ -1173,7 +1253,7 @@ test("a current exhausted shared week beats a simultaneous five-hour quote, even
     remainingPercent: 0, usedPercent: 100, resetAt: at(200) };
   const view = changes => heroMatrix(t, { anthropic: { accounts: [quote] } },
     { rows: [row, { ...week, ...changes }] }).column("anthropic").textContent;
-  assert.match(view({}), /个人 0%/);
+  assert.match(view({}), /个人 已用完/);
   assert.doesNotMatch(view({}), /个人 60%|1,234,567/);
   assert.match(view({ remainingPercent: 100, usedPercent: 0, observedAt: at(0) }), /个人 60%/);
   assert.match(view({ state: "inactive" }), /个人 60%/);
@@ -1196,7 +1276,7 @@ test("a verified unused Claude pool supersedes an exhausted quote without borrow
   const week = { ...native, observedAt: at(-2), usedPercent: 100, remainingPercent: 0, resetAt: at(60) };
   const both = state => heroMatrix(t, {}, { rows: [short, { ...week, state }] })
     .column("anthropic").textContent;
-  assert.match(both("active"), /个人 0%/);
+  assert.match(both("active"), /个人 已用完/);
   assert.doesNotMatch(both("stale"), /个人 100%/);
   assert.match(both("inactive"), /个人 100%/);
   for (const row of [{ remainingPercent: 75 }, { state: "conflict" }, { state: "inactive" }, { pool: { slot: "personal", scope: "weekly_scoped" } }]) {
@@ -1206,7 +1286,7 @@ test("a verified unused Claude pool supersedes an exhausted quote without borrow
 
 test("a Claude reading that is no longer current is dated the same way in its account and on its card, with its window", t => {
   t.mock.method(Date, "now", () => end);
-  for (const [scope, label] of [["five_hour", "5 小时"], ["weekly_all", "7 天周窗"]]) for (const left of [0, 80]) {
+  for (const [scope, label] of [["five_hour", "5 小时额度"], ["weekly_all", "7 天额度"]]) for (const left of [0, 80]) {
     const row = { provider: "anthropic", slot: "personal", scopeKey: "p", poolKey: scope, pool: { slot: "personal", scope }, state: "active",
       observedAt: at(-85), resetAt: at(60), remainingPercent: left };
     const account = heroMatrix(t, {}, { rows: [row] }).column("anthropic");
@@ -1234,17 +1314,18 @@ test("withdrawals retire only the corresponding provider, account and window", t
   const { column } = heroMatrix(t, { anthropic, google }, { before: all, rows: all.map(row => lost.includes(row)
     ? { ...row, state: "disconnected", observedAt: at(-1), remainingPercent: null } : row) });
   assert.match(column("anthropic").textContent, /个人 上次 72% · 20:56/);
-  assert.match(column("anthropic").textContent, /学校 61%/);
+  assert.match(column("anthropic").textContent, /机构 61%/);
   assert.match(column("google").textContent, /上次 72% · 20:56.*1,234,567/s);
-  assert.match(column("google").textContent, /5 小时 87%/);
+  assert.match(column("google").textContent, /5 小时额度 87%/);
+  assert.match(column("google").textContent, /7 天额度 · 5 小时额度 87%/, "the headline has the old number and its time already");
   assert.match(column("google").textContent, /654,321/);
   const restored = heroMatrix(t, { anthropic, google }, { before: all, rows: all.map(row => lost.includes(row)
     ? { ...row, observedAt: at(0), remainingPercent: 0 } : row) }).column;
-  assert.match(restored("anthropic").textContent, /个人 0%/);
-  assert.match(restored("google").textContent, /周窗 0%/);
+  assert.match(restored("anthropic").textContent, /个人 已用完/);
+  assert.match(restored("google").textContent, /已用完.*7 天额度/s);
 });
 
-test("hero matrix keeps OpenAI per-model USD separate in the header and on each model card", t => {
+test("hero matrix keeps OpenAI per-model USD on each model card and nowhere else", t => {
   t.mock.method(Date, "now", () => end);
   const model = (modelId, apiRefLeftUsd, apiRefRoundUsd, weightRatio) => ({
     modelId, leftTokens: 1000, roundTokens: 2000, apiRefLeftUsd, apiRefRoundUsd, weightRatio });
@@ -1252,17 +1333,19 @@ test("hero matrix keeps OpenAI per-model USD separate in the header and on each 
     apiRefLeftUsd: 1377, apiRefRoundUsd: 2295,
     models: [model("gpt-6.3-astra", 1377, 2295, 1), model("gpt-6.2-sol", 572, 954, 2.41)] };
   const split = heroMatrix(t, { openai });
-  assert.equal(split.note("openai"), "整轮 API 等值 · Astra $2,295 / Sol $954");
+  assert.equal(split.note("openai"), undefined, "the dollars stand on the model cards alone");
   assert.deepEqual(split.statuses("openai"), [
-    "下次重置 12/14 02:00 · 估算（余 $1,377 / 整轮 $2,295）",
-    "下次重置 12/14 02:00 · 约 2.41× 扣量（余 $572 / 整轮 $954）",
+    "下次重置 明天 02:00\n余 $1,377 / 整轮 $2,295",
+    "下次重置 明天 02:00\n余 $572 / 整轮 $954\n同等 API 金额，扣额度约为 Astra 的 2.41 倍",
   ]);
+  assert.equal(split.hero.textContent.match(/按 API 价折算/g).length, 1, "what the dollars are is said once for the whole card");
   assert.doesNotMatch(split.hero.textContent, /\$3,249/, "per-model allowances are never summed");
+  assert.doesNotMatch(split.hero.textContent, /(余|轮) \$|整轮\u00a0/u, "a line never ends between a word and its amount");
   openai.models[1] = model("gpt-6.2-sol", 1300, 2200, 1);
-  assert.equal(heroMatrix(t, { openai }).note("openai"), "预估 API 等价 余 $1,377 / 整轮 $2,295");
+  assert.equal(heroMatrix(t, { openai }).note("openai"), undefined);
 });
 
-test("hero matrix shows Gemini 4 Neon API-equivalent USD in the Google header and on both window cards", t => {
+test("hero matrix shows Gemini 4 Neon API-equivalent USD on both window cards, not in the header", t => {
   t.mock.method(Date, "now", () => end);
   const win = (windowKind, windowLabel, apiRefLeftUsd, apiRefRoundUsd) => ({
     windowKind, windowLabel, poolLabel: "Gemini", remainingPercent: 76, observedAt: at(0), resetsAt: at(300),
@@ -1270,12 +1353,21 @@ test("hero matrix shows Gemini 4 Neon API-equivalent USD in the Google header an
   const { note, statuses } = heroMatrix(t, { google: {
     windows: [win("5h", "5 小时", 395, 440), win("weekly", "周窗", 1525, 2008)] } },
     { usage: [{ period: "48h", parts: [{ provider: "google", exact: 4321, coverage: "complete" }] }] });
-  assert.equal(note("google"), "预估 API 等价 余 $1,525 / 整轮 $2,008 · 近 48 小时已用 4,321");
+  assert.equal(note("google"), "近 48 小时已用 4,321");
   assert.deepEqual(statuses("google"), [
-    "下次重置 12/14 02:00 · 余 $1,525 / 整轮 $2,008",
-    "下次重置 12/14 02:00 · 余 $395 / 整轮 $440",
+    "下次重置 明天 02:00\n余 $1,525 / 整轮 $2,008",
+    "下次重置 明天 02:00\n余 $395 / 整轮 $440",
   ]);
   assert.equal(heroMatrix(t, {}).note("google"), undefined, "no empty USD note without a reading");
+});
+
+test("the title line has the total of today that the usage strip has, with its time if it is older", t => {
+  t.mock.method(Date, "now", () => end);
+  const line = usage => heroMatrix(t, {}, { usage }).hero.querySelector(".v4-today")?.textContent;
+  assert.equal(line([{ period: "today", exact: 4321, parts: [] }]), "今日 4,321 Token");
+  assert.equal(line([{ period: "today", exact: 0, parts: [] }]), "今日 0 Token", "a real zero is a count");
+  assert.equal(line([{ period: "today", exact: 4321, readAt: at(-65), parts: [] }]), "今日 4,321 Token · 19:55 的读数");
+  assert.equal(line([{ period: "today", exact: null, parts: [] }, { period: "yesterday", exact: 9, parts: [] }]), undefined);
 });
 
 function periodData(period, exact, parts) {
@@ -1422,9 +1514,9 @@ test("V4 source parity: no native tooltip, hidden content, fabricated zero, synt
     }
   }
   return t.test("W1/W2/W3 vocabulary is identical", () => {
-    const vocabulary = ["5 小时会话池", "7 天全模型池", "7 天 Opus 池", "7 天 Fable 池",
-      "7 天 OAuth 应用池", "7 天 Cowork 池", "7 天 Sonnet 池",
-      "模型专属周池", "池名待方案 B 读数", "实例 "];
+    const vocabulary = ["5 小时额度", "7 天额度", "Opus 7 天额度", "Fable 7 天额度",
+      "OAuth 应用 7 天额度", "Cowork 7 天额度", "Sonnet 7 天额度",
+      "专属 7 天额度", "池名待方案 B 读数", "实例 "];
     const chartSource = read("charts-wiring.js");
     for (const word of vocabulary) assert.ok(chartSource.includes(word), "charts: " + word);
     for (const file of ["provider-views.js"]) {
@@ -1606,10 +1698,10 @@ test("a remounted v4 chart follows the selected pool and instant through refresh
   const key = key => fire(frame(slot), "keydown", { key });
   key("Home");
   key("ArrowUp");
-  assert.match(frame(slot).getAttribute("aria-valuetext"), /20:20.*周池 75%/);
+  assert.match(frame(slot).getAttribute("aria-valuetext"), /20:20.*7 天额度 75%/);
   redraw(26);
   assert.equal(doc.activeElement, frame(slot));
-  assert.match(frame(slot).getAttribute("aria-valuetext"), /20:20.*周池 74%.*5 小时池 90%/);
+  assert.match(frame(slot).getAttribute("aria-valuetext"), /20:20.*7 天额度 74%.*5 小时额度 90%/);
   assert.match(frame(peer).getAttribute("aria-valuetext"), /20:20/);
   key("Escape");
   for (const usage of [27, 28]) {

@@ -109,9 +109,9 @@ internal static class ReferenceOverviewProjector
                 // DeepSeek has no independent native account ledger. An empty
                 // client with missing route coverage cannot attest to zero usage.
                 if (deepSeek is null && exact is null && nativeExact == 0 && !reasons.Contains("overflow")) exact = 0;
-                // The OpenCode sessions are known only through T3. Until it has been read once since the start, the
-                // other routes alone would look like the whole.
-                if (deepSeek is not null && ReferenceEquals(t3, OverviewT3.Missing)) exact = null;
+                // The OpenCode sessions are known only through T3. Until it has been read once since the start, what the
+                // other routes have counted is a part, and that they have counted nothing says nothing.
+                if (deepSeek is not null && !(exact > 0) && ReferenceEquals(t3, OverviewT3.Missing)) exact = null;
                 var known = pending.Value(!hasPending, reasons);
                 var delta = estimates ? estimated.Value(true, reasons) : null;
                 if (provider == "openai" && !estimates) reasons.Add("estimate_unavailable");
@@ -218,24 +218,44 @@ internal static class ReferenceOverviewProjector
         bool complete, bool estimates)
     {
         int seconds = query.BucketSeconds;
-        var start = at.AddHours(-query.Hours);
         long width = seconds * TimeSpan.TicksPerSecond;
+        var start = new DateTimeOffset(at.AddHours(-query.Hours).UtcTicks / width * width, TimeSpan.Zero);
+        // Codex was observed wherever two uses lie no more than fifteen minutes apart, and at each of them.
+        var uses = provider != "openai" ? [] : facts.Where(f => f.Kind == Kind.Native && f.At >= start.AddMinutes(-15))
+            .Select(f => f.At.ToUnixTimeSeconds()).Order().ToArray();
+        long slice = Math.Max(Math.Min(seconds, 300), seconds / 12);
+        // A point still running is no gap for its silence so far. These facts have no broken source chain.
+        bool Observed(long from, long to)
+        {
+            var (seen, lost) = (false, false);
+            if (at.ToUnixTimeMilliseconds() < to * 1000) return true;
+            for (var time = from; time < to; time += slice)
+            {
+                var next = Array.BinarySearch(uses, time);
+                if (next < 0) next = ~next;
+                if (next < uses.Length && uses[next] < time + slice) seen = true;
+                else if (next > 0 && next < uses.Length && uses[next] - uses[next - 1] <= 900) seen = true;
+                else lost = true;
+            }
+            return seen || !lost;
+        }
         var groups = facts.Where(f => f.At >= start).SelectMany(f => Place(f, start, width, provider == "google"))
             .ToLookup(x => x.Index, x => x.Fact);
         var reasons = new HashSet<string>();
         if (!complete) reasons.Add("coverage_unknown");
         if (provider == "openai" && !estimates) reasons.Add("estimate_unavailable");
-        var buckets = Enumerable.Range(0, query.Hours * 3600 / seconds).Select(i =>
+        var buckets = Enumerable.Range(0, (int)((at.UtcTicks - 1 - start.UtcTicks) / width) + 1).Select(i =>
         {
             var from = start.AddTicks(width * i);
             var rows = groups[i];
             bool pending = rows.Any(r => r.Kind == Kind.Pending);
+            var observed = provider != "openai" || Observed(from.ToUnixTimeSeconds(), from.ToUnixTimeSeconds() + seconds);
             // No native ledger can overlap a pending Google turn: its bucket stays a known
             // lower bound marked partial instead of a hole in the live curve.
-            var exact = Sum(rows, Kind.Native, complete && (!pending || provider == "google"), reasons, Kind.Independent);
+            var exact = Sum(rows, Kind.Native, complete && observed && (!pending || provider == "google"), reasons, Kind.Independent);
             var delta = estimates ? Sum(rows, Kind.Estimate, true, reasons) : null;
-            return new OverviewBucket(from, from.AddSeconds(seconds), exact, delta,
-                exact is null ? "no_coverage" : pending ? "partial" : null);
+            return new OverviewBucket(from, from.AddSeconds(seconds) < at ? from.AddSeconds(seconds) : at, exact, delta,
+                exact is null ? "no_coverage" : pending || !observed ? "partial" : null);
         }).ToArray();
         return new(provider, seconds, buckets, [.. reasons]);
     }

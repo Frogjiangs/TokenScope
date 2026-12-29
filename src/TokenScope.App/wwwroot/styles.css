@@ -835,6 +835,15 @@ body.layout-interacting {
 .history-chart .gap-marker.long rect { opacity: .12; }
 .history-chart .gap-marker.long line { stroke-width: 1.8; stroke-dasharray: 2 3; }
 .history-chart .area-path { stroke: none; }
+/* A bucket that is still running: hollow, and dashed up to it. The plot is stretched, so the ring is two round strokes. */
+.history-running path {
+  fill: none; stroke: var(--accent); stroke-width: 2; stroke-dasharray: 3 4;
+  vector-effect: non-scaling-stroke;
+}
+.history-running circle {
+  r: .1px; fill: none; stroke: var(--accent); stroke-width: 10px; vector-effect: non-scaling-stroke;
+}
+.history-running circle:last-child { stroke: var(--card-solid); stroke-width: 6px; }
 .token-flow-unknown-tail rect {
   fill: color-mix(in srgb, var(--stale) 12%, transparent);
   stroke: none;
@@ -1041,7 +1050,7 @@ body.layout-interacting {
 .subagent-entry { list-style: none; padding: 8px 0; border-bottom: 1px solid var(--line); }
 .subagent-entry strong, .subagent-entry b { color: var(--text); font-weight: 600; }
 .subagent-entry small { display: block; color: var(--subtle); font-size: inherit; }
-.subagent-entry .subagent-reason { color: var(--warning); }
+.subagent-entry .subagent-reason { color: var(--sem-warn-text); }
 .subagent-pages { gap: 6px; align-items: center; margin-top: 8px; }
 .subagent-pages button:disabled { cursor: default; color: var(--subtle); background: transparent; }
 .usage-rank-row { grid-template-columns: minmax(0, 1fr) auto; }
@@ -1198,6 +1207,13 @@ tbody tr:hover td { background: rgba(var(--accent-rgb), .025); }
 }
 .project-cell strong { max-width: 230px; }
 .identity-badges { display: flex !important; align-items: center; gap: 4px; }
+.session-model { white-space: nowrap; }
+/* In a narrow window the names give way, so that the Tokens of a task are seen without scrolling. */
+@container (min-width: 481px) and (max-width: 900px) {
+  #sessions .session-title-cell :is(strong, small, .session-title-row) { max-width: 200px; }
+  #sessions .project-cell :is(strong, small, .project-title-row) { max-width: 160px !important; }
+  #sessions .identity-badges { flex-wrap: wrap; }
+}
 .identity-badge {
   display: inline-block; max-width: 130px; padding: 1px 5px;
   overflow: hidden; border: 1px solid var(--line); border-radius: 5px;
@@ -3098,7 +3114,7 @@ small, label, button, th, .eyebrow { font-size: var(--fs-caption); }
   [data-card-id="sessions"] tbody td:nth-child(2)::before { content: "任务名称"; }
   [data-card-id="sessions"] tbody td:nth-child(3)::before { content: "项目"; }
   [data-card-id="sessions"] tbody td:nth-child(4)::before { content: "模型"; }
-  [data-card-id="sessions"] tbody td:nth-child(5)::before { content: "真实监测增量"; }
+  [data-card-id="sessions"] tbody td:nth-child(5)::before { content: "Token 用量"; }
   [data-card-id="sessions"] tbody td:nth-child(6)::before { content: "上下文占用"; }
   [data-card-id="sessions"] tbody td:nth-child(7)::before { content: "最近活动"; }
   [data-card-id="sessions"] tbody td:nth-child(8)::before { content: "数据完整性"; }
@@ -3255,6 +3271,8 @@ i.model-dot { display: inline-block; vertical-align: .06em; width: 8px; height: 
 .dashboard-grid .card-head, .card .card-tools { flex-wrap: wrap; }
 .card-head { margin-bottom: var(--space-4); align-items: center; }
 .usage-summary-periods small:empty { margin: 0; }
+/* The subagents of today come later than the count. Their line is kept free. */
+.usage-summary-periods [data-usage-period="today"] small { min-height: 1lh; margin-top: 4px; }
 .usage-summary-periods small { white-space: normal; overflow: visible; overflow-wrap: anywhere; }
 .usage-summary-periods strong { line-height: 1.2; }
 .usage-summary-periods > div { padding: 10px var(--space-3); }

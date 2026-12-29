@@ -368,9 +368,7 @@ public sealed class SourceDoctorService
             return "partial";
         }
 
-        return optionalSources.All(
-            static diagnostic =>
-                IsNeutralOptionalState(diagnostic.State))
+        return optionalSources.All(IsNeutralOptionalState)
             ? "neutral"
             : "healthy";
     }
@@ -392,6 +390,7 @@ public sealed class SourceDoctorService
                 or "codex-session-title-index"
                 or "codex-session-title-coverage"
                 or "codex-history-backfill" => false,
+            _ when IsHarnessSource(sourceId) => false,
             // Preserve the conservative behavior for unknown diagnostics while
             // explicitly exempting the known optional sources above.
             _ => true
@@ -422,11 +421,16 @@ public sealed class SourceDoctorService
             StringComparison.OrdinalIgnoreCase);
     }
 
-    private static bool IsNeutralOptionalState(string state)
+    private static bool IsHarnessSource(string sourceId) =>
+        sourceId.StartsWith("harness:", StringComparison.OrdinalIgnoreCase)
+        || sourceId.StartsWith("otel:", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsNeutralOptionalState(SourceDiagnostic diagnostic)
     {
-        return state.ToLowerInvariant() switch
+        return diagnostic.State.ToLowerInvariant() switch
         {
             "disabled" or "listening" or "waiting" => true,
+            "not_installed" or "installed_idle" => IsHarnessSource(diagnostic.SourceId),
             _ => false
         };
     }

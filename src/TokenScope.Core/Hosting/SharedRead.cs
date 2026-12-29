@@ -12,6 +12,7 @@ internal sealed class SharedRead<TStamp, TResult>
     {
         // Set when the read opens its snapshot. Until then it can still serve any caller.
         public TStamp? Stamp;
+        public long Generation;
         public Task<TResult> Task = null!;
     }
 
@@ -24,12 +25,16 @@ internal sealed class SharedRead<TStamp, TResult>
     /// <param name="read">The shared work. It only ever sees <paramref name="lifetime"/>.</param>
     /// <param name="lifetime">Ends the work when the host stops.</param>
     /// <param name="caller">Ends this caller's wait and nothing else.</param>
+    /// <param name="generation">Optional generation barrier preventing callers from joining queued flights of an older generation.</param>
+    /// <param name="onFlightStarted">Optional callback invoked after this caller starts/queues a new flight.</param>
     public async Task<TResult> JoinAsync(
         Func<TStamp, bool> covers,
         Func<TStamp> stamp,
         Func<TStamp, CancellationToken, Task<TResult>> read,
         CancellationToken lifetime,
-        CancellationToken caller)
+        CancellationToken caller,
+        long generation = 0,
+        Action? onFlightStarted = null)
     {
         for (var attempt = 0; ; attempt++)
         {
@@ -38,14 +43,19 @@ internal sealed class SharedRead<TStamp, TResult>
             var started = false;
             lock (_gate)
             {
-                if (_open is not { } open || open.Stamp is { } taken && !covers(taken))
+                if (_open is not { } open
+                    || open.Generation != generation
+                    || open.Stamp is { } taken && !covers(taken))
                 {
-                    open = Start(stamp, read, lifetime);
+                    open = Start(stamp, read, lifetime, generation);
                     _open = open;
                     started = true;
                 }
                 flight = open;
             }
+
+            if (started)
+                onFlightStarted?.Invoke();
 
             try
             {
@@ -72,9 +82,10 @@ internal sealed class SharedRead<TStamp, TResult>
     private Flight Start(
         Func<TStamp> stamp,
         Func<TStamp, CancellationToken, Task<TResult>> read,
-        CancellationToken lifetime)
+        CancellationToken lifetime,
+        long generation)
     {
-        var flight = new Flight();
+        var flight = new Flight { Generation = generation };
         flight.Task = Task.Run(() => RunAsync(flight, stamp, read, lifetime), CancellationToken.None);
         // Every caller may be gone by the time it fails; the next one simply starts another read.
         _ = flight.Task.ContinueWith(

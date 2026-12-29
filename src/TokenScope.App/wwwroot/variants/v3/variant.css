@@ -155,20 +155,18 @@ html[data-ui-variant="v3"] body[data-view="full"] #overview-dashboard > .glance-
 :is(#overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"], #anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"]) .v3-cell > .balance-feature { flex: 1 1 auto; display: flex; flex-direction: column; min-block-size: 0; min-inline-size: 0; }
 :is(#overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"], #anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"]) .v3-cell > .balance-feature > .ts-hero-reading { margin-block: 9px 6px; }
 :is(#overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"], #anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"]) .v3-cell > .balance-feature > .balance-total { margin-block-start: auto; }
-/* Value and its ⌄ form one group: the text may wrap inside it, the chevron never drops to a line of its own. */
+/* Value and its ↓ form one group: the text may wrap inside it, the arrow never drops to a line of its own. It says that the
+   card leads further down the page; ⌄ is for what opens in its place. */
 :is(#overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"], #anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"]) .v3-cell .balance-primary { display: inline-flex; flex-wrap: nowrap; align-items: center; max-inline-size: 100%; }
 :is(#overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"], #anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"]) .v3-cell .balance-primary::after {
-  content: "";
+  content: "↓" / "";
   flex: none;
-  display: inline-block;
-  inline-size: 5px;
-  block-size: 5px;
-  margin: 0 2px 4px 8px;
-  border: solid var(--subtle);
-  border-width: 0 1.5px 1.5px 0;
-  transform: rotate(45deg);
-  vertical-align: middle;
-}/* The whole card is the "查看依据" link; its accessible name carries the exact integers. */
+  margin-inline: 6px 2px;
+  color: var(--subtle);
+  font-size: var(--fs-body);
+  font-weight: 500;
+}
+/* The whole card is the "查看依据" link; its accessible name carries the exact integers. */
 :is(#overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"], #anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"]) .v3-cell > .v3-basis { position: absolute; inset: 0; z-index: 1; border-radius: 12px; }
 :is(#overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"], #anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"]) .v3-cell > .v3-basis:focus-visible { outline: 2px solid var(--v3-focus); outline-offset: 2px; }
 :is(#overview-dashboard > #ov-r1a[data-slot-variant-hero="v3"], #anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"]) .v3-cell:has(> .v3-basis:is(:hover, :focus-visible)) > .balance-feature {
@@ -365,6 +363,12 @@ body[data-view="full"] #anthropic-view[data-slot-variant-anthropic="v3"] > [data
     linear-gradient(90deg, var(--v3-acct), color-mix(in srgb, var(--v3-acct) 0%, transparent)) top / 100% var(--v3-cap) no-repeat,
     linear-gradient(145deg, var(--card), color-mix(in srgb, var(--card-solid) 80%, transparent));
 }
+/* Today and the last 48 hours of one account, side by side on the line that the 48 hours had for themselves. */
+#anthropic-view[data-slot-variant-anthropic="v3"] .v3-foot { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+#anthropic-view[data-slot-variant-anthropic="v3"] .v3-foot-period { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 var(--space-2); min-inline-size: 0; }
+#anthropic-view[data-slot-variant-anthropic="v3"] > :is(#an-r1a, #an-r1b) > .card-head { flex-wrap: wrap; gap: 4px var(--space-3); }
+#anthropic-view[data-slot-variant-anthropic="v3"] .v3-all-today { margin-inline-end: auto; color: var(--muted); font-size: var(--fs-caption); white-space: nowrap; font-variant-numeric: tabular-nums; }
+#anthropic-view[data-slot-variant-anthropic="v3"] .v3-all-today b { color: var(--text); font-size: var(--fs-body); font-weight: 650; }
 #anthropic-view[data-slot-variant-anthropic="v3"] .v3-cards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--v3-card-gap); grid-auto-rows: 1fr; }
 #anthropic-view[data-slot-variant-anthropic="v3"] .v3-cards > .v3-cell:last-child:nth-child(odd) { grid-column: 1 / -1; }
 #anthropic-view[data-slot-variant-anthropic="v3"] .v3-pools { display: grid; gap: 4px; align-content: start; min-inline-size: 0; container: v3pools / inline-size; }
@@ -405,6 +409,8 @@ body[data-view="full"] #anthropic-view[data-slot-variant-anthropic="v3"] > [data
   background: var(--accent);
 }
 #anthropic-view[data-slot-variant-anthropic="v3"] .v3-pool-row[data-low] .v3-pool-bar > i { background: var(--warning); }
+#anthropic-view[data-slot-variant-anthropic="v3"] .v3-pool-row[data-spent] .v3-pool-val { color: var(--sem-critical-text); }
+#anthropic-view[data-slot-variant-anthropic="v3"] .v3-pool-row[data-spent] .v3-pool-bar { background: color-mix(in srgb, var(--sem-critical-text) 22%, transparent); }
 #anthropic-view[data-slot-variant-anthropic="v3"] .v3-pool-row[data-state="aged"] .v3-pool-bar > i { background: var(--subtle); }
 #anthropic-view[data-slot-variant-anthropic="v3"] .v3-pool-row:is([data-state="withdrawn"], [data-state="gap"]) .v3-pool-bar { background: var(--sem-unknown-pattern), var(--line); }
 #anthropic-view[data-slot-variant-anthropic="v3"] .v3-pool-val { grid-area: val; font-size: var(--fs-num-sm); font-weight: 650; font-variant-numeric: tabular-nums; text-align: end; }
@@ -471,10 +477,23 @@ body[data-view="full"] #google-view[data-slot-variant-google="v3"] > .v3-ledger 
 }
 #google-view[data-slot-variant-google="v3"] .v3-pool-link:focus-visible { outline: 2px solid var(--v3-focus); outline-offset: 2px; }
 #google-view[data-slot-variant-google="v3"] .v3-window-label { display: flex; align-items: baseline; gap: 3px 8px; flex-wrap: wrap; }
+/* What T3 calls the pool, for a hover and for the keyboard. */
+#google-view[data-slot-variant-google="v3"] .v3-pool-link[data-origin]:is(:hover, :focus-visible)::after {
+  content: attr(data-origin); position: absolute; inset-inline: 0 auto; inset-block-end: calc(100% + 2px); z-index: 5; padding: 3px 8px;
+  border: 1px solid var(--line-strong); border-radius: 8px; background: var(--card-solid); color: var(--text); font-size: var(--fs-caption); pointer-events: none;
+}
 #google-view[data-slot-variant-google="v3"] .v3-window-label b { font-size: var(--fs-body); font-weight: 650; overflow-wrap: anywhere; }
 #google-view[data-slot-variant-google="v3"] .v3-window-label small { margin-inline-start: auto; font-size: var(--fs-caption); color: var(--muted); }
 #google-view[data-slot-variant-google="v3"] .v3-window-value { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
 #google-view[data-slot-variant-google="v3"] .v3-window-value strong { font-size: var(--fs-num-lg); font-weight: 690; line-height: 1.15; }
+/* An old reading brings its time along. It stays on the line of its ring and does not outshout the current ones. */
+#google-view[data-slot-variant-google="v3"] .v3-window-value:has(> .ts-balance-ring[data-state="aged"]) { flex-wrap: nowrap; }
+#google-view[data-slot-variant-google="v3"] .v3-window-value > .ts-balance-ring[data-state="aged"] { flex: none; }
+#google-view[data-slot-variant-google="v3"] .v3-window-value > .ts-balance-ring[data-state="aged"] + strong {
+  min-inline-size: 0; font-size: var(--fs-num-sm); font-weight: 650; line-height: 1.3; color: var(--muted);
+}
+/* Without a percentage the words follow the name; otherwise the middle of the card is a hole. */
+#google-view[data-slot-variant-google="v3"] .v3-pool-link:has(> .v3-window-time[data-state]) { align-content: start; }
 #google-view[data-slot-variant-google="v3"] .v3-window-time, #google-view[data-slot-variant-google="v3"] .v3-window-value > span:last-child {
   font-size: var(--fs-caption); line-height: 1.45; color: var(--muted); font-variant-numeric: tabular-nums;
 }
@@ -501,11 +520,17 @@ body[data-view="full"] #google-view[data-slot-variant-google="v3"] > .v3-ledger 
 #google-view[data-slot-variant-google="v3"] #gg-r1a > .glance-body { justify-content: space-between; }
 #google-view[data-slot-variant-google="v3"] #gg-r1a .v3-cards { flex-grow: 1; }
 #google-view[data-slot-variant-google="v3"] #gg-r1a .v3-foot { margin-block-start: 0; }
+#google-view[data-slot-variant-google="v3"] #gg-r1a .v3-pool-note { margin: 0; color: var(--muted); font-size: var(--fs-caption); }
 #google-view[data-slot-variant-google="v3"] #gg-r1a .v3-cards .balance-feature { block-size: auto; min-height: 0; }
 #google-view[data-slot-variant-google="v3"] #gg-r1a .v3-window-cards :is(.v3-estimate,.balance-feature) {
   display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: subgrid;
   grid-row: span 3; row-gap: 8px; min-width: 0; align-items: start;
 }
+/* A jump to the accounts keeps the line above them in sight. */
+html[data-slot-variant-anthropic="v3"] #anthropic-view[data-v3-ready]:not([hidden]) ~ #claude-dashboard[data-variant-unified="true"] #claude-pools { scroll-margin-block-start: 44px; }
+/* A note under one of the cards takes a row of its own in both. */
+#google-view[data-slot-variant-google="v3"] #gg-r1a .v3-window-cards:has(.ts-hero-status) :is(.v3-estimate,.balance-feature) { grid-row: span 4; }
+#google-view[data-slot-variant-google="v3"] #gg-r1a .v3-window-cards .ts-hero-status { margin: 0; text-wrap: balance; word-break: keep-all; }
 #google-view[data-slot-variant-google="v3"] #gg-r1a .v3-window-cards .balance-feature { container-type: normal; }
 #google-view[data-slot-variant-google="v3"] #gg-r1a .v3-window-cards .v3-estimate:only-child { grid-column: 1/-1; }
 #google-view[data-slot-variant-google="v3"] #gg-r1a .v3-window-cards .balance-total { margin-block-start: auto; }
@@ -530,9 +555,65 @@ body[data-view="full"] #google-view[data-slot-variant-google="v3"] > .v3-ledger 
 
 /* Instance headings get their own height; equal 1fr rows would leave a void under each heading. */
 #google-view[data-slot-variant-google="v3"] .v3-gg-grid:has(> .v3-gg-inst) { grid-auto-rows: auto; }
+/* The dot, the longest name ("Gemini 4 Neon · Medium") and a reading beside a name share one line at every width. */
+#google-view[data-slot-variant-google="v3"] .v3-cards[data-v3-cards="gg-models"] .ts-hero-card h3 { flex-wrap: nowrap; font-size: min(calc(15px * var(--ui-scale)), 7.3cqi); }
+#google-view[data-slot-variant-google="v3"] #gg-r1a .v3-window-cards .ts-hero-card h3 { gap: 5px 7px; font-size: min(calc(15px * var(--ui-scale)), 3cqi); }
+/* The row of T3 that belongs to the card that was clicked. */
+#google-view[data-slot-variant-google="v3"] ~ #t3-dashboard .t3-model-row[data-looked] > summary { background: color-mix(in srgb, var(--accent) 12%, transparent); box-shadow: inset 3px 0 var(--accent); }
 #google-view[data-slot-variant-google="v3"] .v3-gg-inst { grid-column: 1 / -1; margin: 4px 0 0; color: var(--subtle); font-size: var(--fs-caption); letter-spacing: .02em; }
 #google-view[data-slot-variant-google="v3"] .v3-cards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--v3-card-gap); }
 #google-view[data-slot-variant-google="v3"] .v3-cards > .v3-cell:last-child:nth-child(odd) { grid-column: 1 / -1; }
+
+/* Model rows share the existing card track, outside its full-size link. */
+:is(#anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"]) .v3-forecast-group {
+  min-inline-size: 0;
+  container: v3forecasts / inline-size;
+  overflow-wrap: anywhere;
+}
+:is(#anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"]) .v3-forecasts {
+  margin-block-start: var(--v3-row);
+  color: var(--muted);
+  font-size: var(--fs-caption);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.55;
+}
+:is(#anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"]) .v3-forecasts :is(h3, h4) {
+  margin: 0;
+  font-size: inherit;
+  color: var(--text);
+  font-weight: 650;
+}
+:is(#anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"]) .v3-forecasts p { margin: var(--space-1) 0 0; }
+:is(#anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"]) .v3-forecasts table {
+  inline-size: 100%;
+  margin-block-start: var(--space-1);
+  border-collapse: collapse;
+}
+:is(#anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"]) .v3-forecasts :is(th, td) {
+  padding: var(--space-1) 0 var(--space-1) var(--space-2);
+  border: 0;
+  border-block-start: 1px solid var(--line);
+  color: var(--text);
+  font-weight: 500;
+  text-align: end;
+  vertical-align: top;
+}
+:is(#anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"]) .v3-forecasts :is(th, td):first-child { padding-inline-start: 0; text-align: start; }
+:is(#anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"]) .v3-forecasts thead th { border: 0; color: var(--muted); }
+:is(#anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"]) .v3-forecasts small { display: block; color: var(--muted); font-size: inherit; font-weight: 400; }
+:is(#anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"]) .v3-forecasts section {
+  margin-block-start: var(--space-2);
+  padding-block-start: var(--space-2);
+  border-block-start: 1px solid var(--line);
+}
+#google-view[data-slot-variant-google="v3"] .v3-forecast-group .v3-gg-inst { margin-block-end: var(--space-2); }
+#google-view[data-slot-variant-google="v3"] #gg-r1a .v3-forecast-group .v3-window-cards :is(.v3-estimate, .balance-feature) { grid-row: span 4; }
+@container v3forecasts (inline-size < 440px) {
+  :is(#anthropic-view[data-slot-variant-anthropic="v3"], #google-view[data-slot-variant-google="v3"]) .v3-forecast-group .v3-cards {
+    grid-template-columns: minmax(0, 1fr);
+    grid-auto-rows: auto;
+  }
+}
 /* Today · yesterday · 7 days as three equal cells (caption label over an 18px figure), one element per period.
    Long figures wrap inside their own column instead of widening it or pushing a neighbour. */
 #google-view[data-slot-variant-google="v3"] #gg-r1a .v3-foot[data-v3-foot="google-periods"] { grid-template-columns: repeat(3, minmax(0, 1fr)); align-items: start; column-gap: var(--space-3); }

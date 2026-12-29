@@ -42,13 +42,15 @@ body[data-provider="t3"] #dashboard-grid { display: none !important; }
 .t3-dashboard [aria-disabled="true"] { color: var(--muted); border-style: dashed; cursor: default; }
 .t3-dashboard .card { margin: 0; padding: 24px 26px; border-radius: var(--radius); }
 .t3-dashboard h2 { font-size: calc(17px * var(--ui-scale)); letter-spacing: -.015em; font-weight: 650; }
-.t3-volume { display: flex; flex-direction: column; justify-content: center; background: radial-gradient(ellipse at 0 0, rgba(var(--accent-rgb), .075), transparent 75%), var(--card-solid); }
+.t3-volume { display: flex; flex-direction: column; justify-content: flex-start; background: radial-gradient(ellipse at 0 0, rgba(var(--accent-rgb), .075), transparent 75%), var(--card-solid); }
 .t3-total {
   margin: 9px 0 5px; font-size: calc(clamp(32px, 4vw, 54px) * var(--ui-scale)); font-weight: 570; line-height: 1.12;
   letter-spacing: -.055em; color: var(--text); overflow-wrap: anywhere;
 }
 .t3-total.unknown { font-size: calc(35px * var(--ui-scale)); color: var(--muted); }
 .t3-total.long { font-size: calc(clamp(23px, 8.5cqi, 45px) * var(--ui-scale)); }
+/* A part of the total at the top of the page. */
+.t3-dashboard[data-supplier="google"] .t3-total { font-size: calc(29px * var(--ui-scale)); }
 .t3-dashboard[data-state="loading"] :is(.t3-total, #t3-model-list) {
   display: grid;
   align-items: center;
@@ -63,7 +65,7 @@ body[data-provider="t3"] #dashboard-grid { display: none !important; }
 .t3-breakdown div { min-width: 0; overflow-wrap: anywhere; }
 .t3-breakdown dd { color: var(--text); font-size: var(--fs-num-sm); font-weight: 600; padding-top: 3px; }
 #t3-interval { line-height: 1.5; overflow-wrap: anywhere; }
-.t3-dashboard .t3-limits { display: grid; align-content: center; gap: 9px; }
+.t3-dashboard .t3-limits { display: grid; align-content: start; gap: 9px; }
 .t3-limit-instance, .t3-limit-issue, .t3-limit-note {
   color: var(--muted); font-size: var(--fs-caption); line-height: 1.5; overflow-wrap: anywhere;
 }
@@ -481,6 +483,9 @@ body[data-provider="t3"] #dashboard-grid { display: none !important; }
 :is(#google-view, #anthropic-view) .supplier-plot-series { color: var(--compact-series); }
 :is(#google-view, #anthropic-view) .supplier-plot-series[data-series="1"] { color: var(--accent-2); }
 :is(#google-view, #anthropic-view) .supplier-plot-series[data-series="2"] { color: var(--model-4); }
+:root[data-theme="light"] :is(#google-view, #anthropic-view) .supplier-plot-series[data-series="2"] {
+  color: color-mix(in srgb, var(--model-4) 58%, black);
+}
 :is(#google-view, #anthropic-view) .supplier-plot-series[data-series="3"] { color: var(--model-7); }
 :is(#google-view, #anthropic-view) .glance-data-line { stroke: currentColor; stroke-width: 1.7; }
 :is(#google-view, #anthropic-view) .supplier-plot-series circle { fill: currentColor; }

@@ -23,7 +23,7 @@ internal static class ClaudePeriodSpecs
         foreach (var (zone, at) in Moments)
             await WithLedgerAsync(at, async (store, root) =>
             {
-                await FillAsync(store, root, at, TimeZoneInfo.FindSystemTimeZoneById(zone));
+                var used = await FillAsync(store, root, at, TimeZoneInfo.FindSystemTimeZoneById(zone));
                 var overview = (await OverviewAsync(store, () => Read(at), at, zone)).ToDictionary(period => period.Period);
                 var service = new ClaudeCodeAnalyticsService(store, () => Read(at), root);
                 var all = await service.GetOverviewAsync(at, tz: zone);
@@ -35,6 +35,9 @@ internal static class ClaudePeriodSpecs
                 {
                     if (page != overview[period].Exact) wrong.Add($"{zone} {at:MM-dd HH:mm}: {what} {page}, the overview {overview[period].Exact}");
                 }
+                // The responses of the conversations and the calls beside them, added up by hand.
+                foreach (var key in Keys.Append("48h"))
+                    Same(key + " by hand", used.Where(call => call.At >= overview[key].From && call.At < overview[key].To).Sum(call => call.Tokens), key);
                 foreach (var key in Keys)
                 {
                     long Of(ClaudeCodeOverview page) => page.Periods.Single(period => period.Key == key).Totals.TotalTokens;
@@ -53,6 +56,21 @@ internal static class ClaudePeriodSpecs
                 Same("30d by model", all.Models.Sum(row => row.Totals.TotalTokens), "30d");
                 Same("7d by model", all.ObservedRates7d.Sum(row => row.Tokens), "7d");
                 var cards = await ClaudeSchemeBService.ProjectAsync(store, Read(at), null, at, default);
+                // A card says today and the last two days of its account from one reading.
+                await using var db = new SqliteConnection(ClaudeSchemeBService.CreateReadOnlyConnectionString(store.DatabasePath));
+                await db.OpenAsync();
+                await using var tx = db.BeginTransaction(deferred: true);
+                var side = (await store.Side.ReadAsync(default)).All;
+                foreach (var page in accounts.Where(page => page.AccountScope != "unassigned"))
+                {
+                    var card = await ClaudeCodeStore.ReadSchemeBUsageAsync(db, tx, at, page.AccountScope!, at, [], default,
+                        TimeZoneInfo.FindSystemTimeZoneById(zone), side);
+                    long day = page.Periods.Single(period => period.Key == "today").Totals.TotalTokens;
+                    if (day == 0 || card.Models.Sum(model => model.Today) != day || card.Models.Any(model => model.Today > model.Exact))
+                        wrong.Add($"{zone} {at:MM-dd HH:mm}: today on the card {card.Models.Sum(model => model.Today)}, on its page {day}");
+                    if ((card.Models.Sum(model => model.Side), card.Models.Sum(model => model.SideUsd)) != (page.Rolling48HoursExact!.Side!.Tokens, page.Rolling48HoursExact.Side.CostUsd))
+                        wrong.Add($"{zone} {at:MM-dd HH:mm}: side calls on the card {card.Models.Sum(model => model.Side)}, on its page {page.Rolling48HoursExact.Side.Tokens}");
+                }
                 Same("48h of the account cards", cards.Accounts.Sum(account => account.Exact48h ?? 0) + cards.Unassigned48h!.Value + cards.OtherAssigned48h!.Value, "48h");
             });
         Expect(wrong.Count == 0, "The Claude page and the overview count differently:\n  " + string.Join("\n  ", wrong));
@@ -105,8 +123,9 @@ internal static class ClaudePeriodSpecs
         finally { service.CloseClaudePass(); }
     }
 
-    // One response just before and one right at every instant where some way of counting could begin or end.
-    private static async Task FillAsync(ClaudeCodeStore store, string root, DateTimeOffset at, TimeZoneInfo zone)
+    // One response just before and one right at every instant where some way of counting could begin or end, and a call
+    // Claude Code made on its own at the same moments.
+    private static async Task<List<(DateTimeOffset At, long Tokens)>> FillAsync(ClaudeCodeStore store, string root, DateTimeOffset at, TimeZoneInfo zone)
     {
         var date = TimeZoneInfo.ConvertTime(at, zone).Date;
         var edges = new[] { 0, -1, -2, -6, -7, -29, -30 }.Select(day => new DateTimeOffset(date.AddDays(day), zone.GetUtcOffset(date.AddDays(day))))
@@ -125,6 +144,42 @@ internal static class ClaudePeriodSpecs
             await store.ApplyAsync(Path.Combine(root, session + ".jsonl"), session, "p", false, [.. owner, .. records], 1, 1, at);
         }
         await store.RefreshAttributionAsync(new ClaudeAttributionOptions(false), 1_000, default);
+
+        await new ClaudeQuotaSignalStore(store.DatabasePath).InitializeAsync();
+        var used = new List<(DateTimeOffset, long)>();
+        await using var db = new SqliteConnection($"Data Source={store.DatabasePath}");
+        await db.OpenAsync();
+        await using var tx = db.BeginTransaction();
+        await using var command = db.CreateCommand();
+        command.Transaction = tx;
+        command.CommandText = """
+            INSERT INTO cc_side_calls (call_key, root_kind, session_key, observed_at, plugin, source, model, recorded_at)
+            VALUES ($key, 't3:one', $session, $sent, $plugin, $source, $model, $sent);
+            INSERT INTO cc_side_call_usage (call_key, completed_at, answered, input_tokens, output_tokens, cache_write_5m_tokens,
+                cache_write_1h_tokens, cache_read_tokens, web_search_requests, recorded_at)
+            VALUES ($key, $at, 1, $input, 5, 11, 13, 17, $searches, $at);
+            INSERT INTO claude_signal_decisions (event_key, account_key, basis, reason, series_check, rule_version, recorded_at)
+            VALUES ($key, $account, 'made up', $reason, 'none', 'made up', $at);
+            """;
+        for (var n = 0; n < owners.Length; n++)
+            for (var i = 0; i < times.Length; i++)
+            {
+                used.Add((times[i], 1 + i * 100 + n + 7 + 3 + 2));
+                used.Add((times[i], 1_000_000 + i * 1_000 + n + 5 + 11 + 13 + 17));
+                command.Parameters.Clear();
+                foreach (var (name, value) in new (string, object?)[]
+                         {
+                             ("$key", $"call-{n}-{i}"), ("$session", "side" + n), ("$sent", ClaudeCodeStore.Format(times[i].AddSeconds(-2))),
+                             ("$at", ClaudeCodeStore.Format(times[i])), ("$plugin", i % 3 == 0 ? "cache-keepwarm" : null),
+                             ("$source", (i % 3) switch { 0 => "fork", 1 => "compact", _ => "WebSearch" }), ("$searches", i % 3 == 2 ? 1 : 0),
+                             ("$model", i % 2 == 0 ? "claude-opus-5-6" : "claude-haiku-5-5"), ("$input", 1_000_000 + i * 1_000 + n),
+                             ("$account", owners[n]?[..10]), ("$reason", owners[n] is null ? "nobody known" : null)
+                         })
+                    command.Parameters.AddWithValue(name, value ?? DBNull.Value);
+                await command.ExecuteNonQueryAsync();
+            }
+        await tx.CommitAsync();
+        return used;
     }
 
     private static async Task WithLedgerAsync(DateTimeOffset at, Func<ClaudeCodeStore, string, Task> test)

@@ -243,18 +243,18 @@ test("Q02: same shared pool renders both alternatives and one ring, never combin
   assert.equal((await f.accept()).status, "accepted");
   const openai = f.balances.html.split('data-series="anthropic"')[0];
   assert.equal((openai.match(/class="glance-ring"/g) ?? []).length, 1);
-  assert.deepEqual(f.chips("openai"), { "7 天窗": { state: "live", text: "60%" } });
+  assert.deepEqual(f.chips("openai"), { "7 天额度": { state: "live", text: "60%" } });
   const [week, ...others] = f.rows("openai");
-  assert.deepEqual([week.slice(0, 4), others], [["7 天窗", "60%", "Astra 42,001；Sol 46,002", "Astra 111,001；Sol 121,001"], []]);
+  assert.deepEqual([week.slice(0, 4), others], [["7 天额度", "60%", "Astra 42,001；Sol 46,002", "Astra 111,001；Sol 121,001"], []]);
   assert.equal(week[4], resetAt);
   assert.match(week[5], new RegExp(`^${stamp}$`), "the time is the one of the reading");
-  for (const model of ["GPT-6.3 Astra", "GPT-6.2 Sol"]) assert.match(f.compare.html, new RegExp(model + "</strong><span>7 天窗：60%.*?整池按此模型折算 · 二选一，不可相加"));
+  for (const model of ["GPT-6.3 Astra", "GPT-6.2 Sol"]) assert.match(f.compare.html, new RegExp(model + "</strong><span>7 天额度：60%.*?整池按此模型折算 · 二选一，不可相加"));
   assert.doesNotMatch(f.balances.html + f.compare.html, /88,003|232,002/);
-  assert.deepEqual(f.chips("anthropic"), { "个人 · 周池": { state: "live", text: "28%" }, "个人 · Sonnet 周池": { state: "live", text: "1%" },
-    "学校 · 5 小时池": { state: "live", text: "43%" } });
+  assert.deepEqual(f.chips("anthropic"), { "个人 · 7 天额度": { state: "live", text: "28%" }, "个人 · Sonnet 7 天额度": { state: "live", text: "1%" },
+    "机构 · 5 小时额度": { state: "live", text: "43%" } });
   // Two models share the week of the personal account. It is one row, with the names of both.
   const claude = f.rows("anthropic");
-  assert.deepEqual(claude.map(row => row.slice(0, 3)), [["个人 · 周池", "Opus / Fable", "28%"], ["个人 · Sonnet 周池", "Sonnet", "1%"], ["学校 · 5 小时池", "Opus", "43%"]]);
+  assert.deepEqual(claude.map(row => row.slice(0, 3)), [["个人 · 7 天额度", "Opus / Fable", "28%"], ["个人 · Sonnet 7 天额度", "Sonnet", "1%"], ["机构 · 5 小时额度", "Opus", "43%"]]);
   // A conversion comes for the limit that counts now. For any other pool none is on its way.
   assert.deepEqual(claude.map(row => row[3]), ["换算中", "未换算", "换算中"]);
   assert.match(f.balances.html, /href="#ov-compare-anthropic"/);
@@ -363,17 +363,17 @@ test("11-key Header fence, Google opaque key join and no bleed across epochs and
   }
   assert.equal((await f.accept({ ...first, unrecognized: true })).reason, "schema");
   assert.equal((await f.accept(first)).status, "accepted");
-  const google = text => assert.deepEqual(f.chips("google"), { "Gemini · 7 天": { state: "live", text } });
+  const google = text => assert.deepEqual(f.chips("google"), { "Gemini · 7 天额度": { state: "live", text } });
   google("77%");
   // An answer about the pools of Antigravity (1%) brings no number of its own, whosever it is.
   for (const [seq, ...of] of [[2, "wrong-instance"], [3, "ag-slot", "different-ag-opaque-0"], [4]]) {
     assert.equal((await f.accept(observation(seq, 0, ...of), agPath)).status, "accepted");
     google("77%");
-    assert.deepEqual(f.rows("google").map(row => row.slice(0, 2)), [["Gemini · 7 天", "77%"]]);
+    assert.deepEqual(f.rows("google").map(row => row.slice(0, 2)), [["Gemini · 7 天额度", "77%"]]);
     assert.doesNotMatch(f.balances.html + f.compare.html, /仅匹配的组/);
   }
   await f.accept({ ...header(5), ...base, view: "google", panel: first.views.google }, `${snapshotPath}?view=google`);
-  assert.equal(f.chips("openai")["7 天窗"].text, "60%", "a packet of one supplier leaves the others");
+  assert.equal(f.chips("openai")["7 天额度"].text, "60%", "a packet of one supplier leaves the others");
   assert.match(f.grid.html, /精确用量：177 Token/);
   assert.equal((await f.accept({ ...packet(6, 60, 1), quota: quota({ gemini: { scopeKey: "ag-new", remainingPercent: 66 } }) })).status, "accepted");
   google("66%");
@@ -395,7 +395,7 @@ test("expiry turns current capacities into the last ones, by name and time, and 
   assert.equal(f.rows("openai")[0][1], "60%", "a quarter of an hour has not passed");
   f.setTime(Date.parse(observed) + 16 * 60000);
   f.view.render("expiry");
-  const old = f.chips("openai")["7 天窗"];
+  const old = f.chips("openai")["7 天额度"];
   assert.equal(old.state, "aged");
   assert.match(old.text, last(60));
   for (const provider of ["openai", "anthropic"]) for (const { state } of Object.values(f.chips(provider))) assert.equal(state, "aged");
@@ -405,7 +405,7 @@ test("expiry turns current capacities into the last ones, by name and time, and 
   assert.match(row[3], /^Astra 111,001；Sol 121,001（按 60% · /);
   f.setTime(Date.parse(resetAt));
   f.view.render("reset");
-  assert.deepEqual(f.chips("openai"), { "7 天窗": { state: "gap", text: "已重置，等新读数" } });
+  assert.deepEqual(f.chips("openai"), { "7 天额度": { state: "gap", text: "已重置，等新读数" } });
   assert.match(f.rows("openai")[0][1], new RegExp(`^已重置，等新读数 · 上次 60% · ${stamp}$`));
   assert.doesNotMatch(f.rows("openai")[0].slice(2, 4).join(), /42,001|111,001/, "of the new round nothing is known yet");
   assert.match(f.grid.html, /精确用量：177 Token/);
@@ -417,14 +417,14 @@ test("each Google pool has a place of its own, and Neon names the one it draws f
   const session = { ...pools.gemini, pool: { groupName: "Gemini Models", windowSeconds: 18000 }, remainingPercent: 99 };
   await f.accept({ ...packet(), quota: quota({ session, other }) });
   const live = text => ({ state: "live", text });
-  const three = { "Gemini · 5 小时": live("99%"), "Gemini · 7 天": live("77%"), "其他模型 · 5 小时": live("88%") };
+  const three = { "Gemini · 5 小时额度": live("99%"), "Gemini · 7 天额度": live("77%"), "其他模型 · 5 小时额度": live("88%") };
   assert.deepEqual(f.chips("google"), three);
-  assert.deepEqual(f.rows("google").map(row => row.slice(0, 2)), [["Gemini · 5 小时", "99%"], ["Gemini · 7 天", "77%"], ["其他模型 · 5 小时", "88%"]]);
+  assert.deepEqual(f.rows("google").map(row => row.slice(0, 2)), [["Gemini · 5 小时额度", "99%"], ["Gemini · 7 天额度", "77%"], ["其他模型 · 5 小时额度", "88%"]]);
   assert.deepEqual(f.rows("google").map(row => row[2]), ["换算中", "换算中", "未换算"]);
-  assert.match(f.compare.html, /Neon<\/strong><span>Gemini · 7 天：77% · .*?。整组共用一个池/);
+  assert.match(f.compare.html, /Neon<\/strong><span>Gemini · 7 天额度：77% · .*?。整组共用一个池/);
   assert.doesNotMatch(f.balances.html + f.compare.html, /名称未对齐|组名与池名|未约定的原因/);
   await f.accept({ ...packet(3), quota: quota({ session, other, week2: { ...other, pool: { ...other.pool, windowSeconds: 604800 }, remainingPercent: 87 } }) });
-  assert.deepEqual(f.chips("google"), { ...three, "其他模型 · 7 天": live("87%") });
+  assert.deepEqual(f.chips("google"), { ...three, "其他模型 · 7 天额度": live("87%") });
   assert.equal(f.rows("google").length, 4);
 });
 
@@ -449,8 +449,8 @@ test("first render is loading, then persisted and live states never overwrite sh
   for (const getFence of [fence, () => null]) {
     restored.store.fence = getFence;
     restored.view.render();
-    assert.equal(restored.chips("openai")["7 天窗"].state, "aged", "nobody has confirmed it yet");
-    assert.match(restored.chips("openai")["7 天窗"].text, last(60));
+    assert.equal(restored.chips("openai")["7 天额度"].state, "aged", "nobody has confirmed it yet");
+    assert.match(restored.chips("openai")["7 天额度"].text, last(60));
     assert.match(restored.rows("openai")[0][2], /^Astra 42,001；Sol 46,002/);
     assert.match(restored.grid.html, /精确用量：177 Token/);
     assert.equal(restored.r1a.querySelector(".source-badge").textContent, `上次打开 ${asOf.slice(11, 16)} 的快照 · 正在刷新`);
@@ -459,7 +459,7 @@ test("first render is loading, then persisted and live states never overwrite sh
   }
   restored.store.fence = fence;
   await restored.accept(packet(2));
-  assert.deepEqual(restored.chips("openai"), { "7 天窗": { state: "live", text: "60%" } });
+  assert.deepEqual(restored.chips("openai"), { "7 天额度": { state: "live", text: "60%" } });
   assert.equal(restored.root.dataset.ovState, "ready");
   assert.doesNotMatch(restored.r1a.querySelector(".source-badge").textContent, /上次打开/);
 });
@@ -489,7 +489,7 @@ test("accepted usage advances while a regressing OpenAI key keeps its dominating
   assert.doesNotMatch(f.balances.html + f.compare.html, /88%/);
   const later = new Date(Date.parse(resetAt) + 7 * 86400000).toISOString();
   await f.accept({ ...packet(13), quota: quota({ week: { remainingPercent: 99, observedAt: new Date(Date.parse(observed) + 60000).toISOString(), resetAt: later } }) });
-  assert.equal(f.chips("openai")["7 天窗"].text, "99%");
+  assert.equal(f.chips("openai")["7 天额度"].text, "99%");
   assert.deepEqual(f.rows("openai")[0].slice(1, 5), ["99%", "换算中", "换算中", later], "another round is worth something else");
 });
 

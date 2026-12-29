@@ -24,6 +24,7 @@ using TokenScope.Core.Storage;
     ("automatic backfill rechecks idle after the shared gate wait", AutomaticBackfillRechecksIdleAfterGateWaitAsync),
     ("exit cleanup bounds an unresponsive background task", ExitCleanupBoundsAnUnresponsiveBackgroundTaskAsync),
     ("locked diagnostic writes are counted while heartbeat and worker supervision continue", LockedDiagnosticWritesDoNotBlockWorkerAsync),
+    .. NativeWindowSpecs.IpcExit,
     .. NativeWindowSpecs.All,
     .. NativeFrameSpecs.All,
 ];
@@ -503,16 +504,20 @@ static async Task AutomaticBackfillRechecksIdleAfterGateWaitAsync()
         }) + "\n");
         var appendDeadline = DateTimeOffset.UtcNow.AddSeconds(12);
         var appended = false;
+        var quotaPublished = false;
+        // One scheduler turn commits the token batch, then the quota batch. A complete checkpoint alone can be
+        // seen between the two, so wait for both under the same deadline.
         while (DateTimeOffset.UtcNow < appendDeadline)
         {
             var checkpoints = await repository.GetHistoryBackfillCheckpointsAsync();
-            if (checkpoints.TryGetValue(source, out var checkpoint) && checkpoint.State == "complete") { appended = true; break; }
+            appended = checkpoints.TryGetValue(source, out var checkpoint) && checkpoint.State == "complete";
+            quotaPublished = (await repository.GetQuotaHistoryAsync(1)).Points.Any(p => p.UsedPercent == 43d);
+            if (appended && quotaPublished) break;
             await Task.Delay(50);
         }
         Expect(appended, "A completed sweep did not automatically discover new usage within 12 seconds.");
         Expect((await repository.GetHistoryAsync(24)).Sum(p => p.TotalTokens) == 30, "Automatic follow-up replay did not publish the new exact usage.");
-        var quota = await repository.GetQuotaHistoryAsync(1);
-        Expect(quota.Points.Any(p => p.UsedPercent == 43d), "Automatic token catch-up omitted its historical percentage observations.");
+        Expect(quotaPublished, "Automatic token catch-up omitted its historical percentage observations.");
 
     }
     finally

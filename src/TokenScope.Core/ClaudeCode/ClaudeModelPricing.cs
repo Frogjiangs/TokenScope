@@ -23,16 +23,31 @@ public static class ClaudeModelPricing
     // 2026-12-12: Sonnet 5.5 cache hits are 0.05x its $2 input, $0.10/MTok
     // (platform.claude.com pricing page fetched 2026-12-12T02:35Z), not $0.20.
     internal const string PreviousSourceId = "anthropic_api_list_prices_2026-12-12";
-    public const string SourceId = "anthropic_api_list_prices_2026-12-21";
+    internal const string Opus56SourceId = "anthropic_api_list_prices_2026-12-21";
+    public const string SourceId = "anthropic_api_list_prices_2026-12-28";
+    public const decimal WebSearchUsdPerRequest = 0.01m;
     internal const string CurrentOpus = "claude-opus-5-6";
+    private const string CurrentSonnet = "claude-sonnet-5-6";
     // https://platform.claude.com/docs/en/about-claude/pricing
-    // Model release date (UTC day) and the actual check of the five rates.
+    // Release date of both models (UTC day) and the actual checks of the five rates.
     internal static DateTimeOffset Opus56EffectiveAt { get; } = new(2026, 12, 21, 0, 0, 0, TimeSpan.Zero);
     private static DateTimeOffset Opus56RecordedAt { get; } = new(2026, 12, 21, 23, 24, 39, TimeSpan.Zero);
+    private static DateTimeOffset Sonnet56RecordedAt { get; } = new(2026, 12, 28, 9, 17, 2, TimeSpan.Zero);
     internal static (string Source, DateTimeOffset EffectiveAt, DateTimeOffset RecordedAt) ReferenceFor(string model) =>
-        NormalizeModel(model) == CurrentOpus
-            ? (SourceId, Opus56EffectiveAt, Opus56RecordedAt)
-            : (PreviousSourceId, ReferenceEffectiveAt, ReferenceRecordedAt);
+        NormalizeModel(model) switch
+        {
+            CurrentOpus => (Opus56SourceId, Opus56EffectiveAt, Opus56RecordedAt),
+            CurrentSonnet => (SourceId, Opus56EffectiveAt, Sonnet56RecordedAt),
+            _ => (PreviousSourceId, ReferenceEffectiveAt, ReferenceRecordedAt)
+        };
+
+    /// <summary>Whether this model got its first price after that card.</summary>
+    internal static bool IsNewSince(string model, string source) => ReferenceFor(model).Source switch
+    {
+        SourceId => true,
+        Opus56SourceId => source == PreviousSourceId,
+        _ => false
+    };
 
     // v036 reference-card period and the actual capture of its official
     // source. The earlier reference period does not backdate availability.
@@ -57,6 +72,7 @@ public static class ClaudeModelPricing
             ["claude-opus-4-5"] = new("opus", 5m, 25m, 6.25m, 10m, 0.5m),
             ["claude-opus-4-1"] = new("opus", 15m, 75m, 18.75m, 30m, 1.5m),
             ["claude-opus-4"] = new("opus", 15m, 75m, 18.75m, 30m, 1.5m),
+            [CurrentSonnet] = new("sonnet", 2m, 10m, 2.5m, 4m, 0.1m),
             ["claude-sonnet-5-5"] = new("sonnet", 2m, 10m, 2.5m, 4m, 0.1m),
             ["claude-sonnet-5"] = new("sonnet", 2m, 10m, 2.5m, 4m, 0.2m),
             ["claude-sonnet-4-6"] = new("sonnet", 3m, 15m, 3.75m, 6m, 0.3m),
@@ -140,7 +156,8 @@ public static class ClaudeModelPricing
 
     /// <summary>
     /// API-equivalent cost of one request. Fast mode is billed at twice the
-    /// standard rate on the models that offer it.
+    /// standard token rate on the models that offer it; server-side web search
+    /// requests add a flat $0.01 per search ($10 / 1,000 searches).
     /// </summary>
     public static decimal? Estimate(
         string? model,
@@ -149,7 +166,8 @@ public static class ClaudeModelPricing
         long cacheWrite5mTokens,
         long cacheWrite1hTokens,
         long cacheReadTokens,
-        string? speed = null)
+        string? speed = null,
+        long webSearchRequests = 0)
     {
         if (!TryGetPrice(model, out var price))
         {
@@ -180,11 +198,12 @@ public static class ClaudeModelPricing
             / 1_000_000m;
         // Fable/Mythos 5.2 Fast input/output are 2x Standard and prompt-cache
         // multipliers stack on those rates (pricing docs, 2026-11-20).
-        return string.Equals(speed, "fast", StringComparison.OrdinalIgnoreCase)
+        var tokenCost = string.Equals(speed, "fast", StringComparison.OrdinalIgnoreCase)
                && (price.Family == "opus"
                    || NormalizeModel(model) is "claude-fable-5-2" or "claude-mythos-5-2")
             ? cost * 2m
             : cost;
+        return tokenCost + Math.Max(0L, webSearchRequests) * WebSearchUsdPerRequest;
     }
 
     /// <summary>

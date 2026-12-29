@@ -5,7 +5,8 @@ using TokenScope.Core.Analytics;
 namespace TokenScope.Core.ClaudeCode;
 
 /// <summary>Where a transcript chunk comes from, for provenance and owner tracking.</summary>
-internal sealed record ClaudeReadContext(string? RootPath, string? ParentPath, bool StartsFromBeginning);
+internal sealed record ClaudeReadContext(string? RootPath, string? ParentPath, bool StartsFromBeginning,
+    Dictionary<string, double>? CostTotals = null);
 
 /// <summary>
 /// Which attribution rules are switched on. Evidence written into the
@@ -987,7 +988,7 @@ public sealed partial class ClaudeCodeStore
         CancellationToken cancellationToken)
     {
         var rows = new List<(string Root, string? Identity, int Principals, string? FirstStart,
-            string? Mapped, string? Since, string? State, long OwnerAccounts, string? Owner, string? OwnerSince)>();
+            string? Mapped, string? Since, string? State, string? LastOwner, string? Owner)>();
         await using (var select = connection.CreateCommand())
         {
             select.Transaction = transaction;
@@ -995,11 +996,9 @@ public sealed partial class ClaudeCodeStore
                 """
                 SELECT roots.root_path, roots.identity_account, roots.identity_principals, roots.first_start_at,
                        roots.mapped_account, roots.mapped_since, roots.mapping_state,
-                       (SELECT COUNT(DISTINCT segments.owner_account) FROM cc_owner_segments AS segments
+                       (SELECT MAX(segments.owner_account) FROM cc_owner_segments AS segments
                         WHERE segments.root_path = roots.root_path),
                        (SELECT MIN(segments.owner_account) FROM cc_owner_segments AS segments
-                        WHERE segments.root_path = roots.root_path),
-                       (SELECT MIN(segments.starts_at) FROM cc_owner_segments AS segments
                         WHERE segments.root_path = roots.root_path)
                 FROM cc_instance_roots AS roots;
                 """;
@@ -1014,10 +1013,22 @@ public sealed partial class ClaudeCodeStore
                     reader.IsDBNull(4) ? null : reader.GetString(4),
                     reader.IsDBNull(5) ? null : reader.GetString(5),
                     reader.IsDBNull(6) ? null : reader.GetString(6),
-                    reader.GetInt64(7),
-                    reader.IsDBNull(8) ? null : reader.GetString(8),
-                    reader.IsDBNull(9) ? null : reader.GetString(9)));
+                    reader.IsDBNull(7) ? null : reader.GetString(7),
+                    reader.IsDBNull(8) ? null : reader.GetString(8)));
             }
+        }
+
+        // The index answers for the first and the last owner and for one owner's earliest start; to count the owners it
+        // had to go through every segment of the directory after every round.
+        async Task<string?> OwnerSinceAsync(string root, string? owner)
+        {
+            if (owner is null) return null;
+            await using var earliest = connection.CreateCommand();
+            earliest.Transaction = transaction;
+            earliest.CommandText = "SELECT MIN(starts_at) FROM cc_owner_segments WHERE root_path = $root AND owner_account = $owner;";
+            AddParameter(earliest, "$root", root);
+            AddParameter(earliest, "$owner", owner);
+            return await earliest.ExecuteScalarAsync(cancellationToken) as string;
         }
 
         foreach (var row in rows)
@@ -1036,7 +1047,7 @@ public sealed partial class ClaudeCodeStore
             string state;
             string? account = null;
             string? since = null;
-            if (row.Principals > 1 || row.OwnerAccounts > 1 || principals.Count > 1)
+            if (row.Principals > 1 || row.Owner != row.LastOwner || principals.Count > 1)
             {
                 state = "multiple-principals";
             }
@@ -1046,7 +1057,7 @@ public sealed partial class ClaudeCodeStore
             }
             else
             {
-                since = row.FirstStart ?? row.OwnerSince;
+                since = row.FirstStart ?? await OwnerSinceAsync(row.Root, row.Owner);
                 state = since is null ? "no-start-time" : "sole-principal";
                 account = since is null ? null : principals.Single();
             }
@@ -1096,14 +1107,78 @@ public sealed partial class ClaudeCodeStore
         ReadRootsPassAsync(ClaudeScanPasses passes, CancellationToken token)
     {
         var (value, _) = await passes.Roots.RunAsync(_ => true,
-            async (connection, transaction) => (
-                await ReadRootStatsAsync(connection, transaction, token),
-                await ReadInstanceMappingsAsync(connection, transaction, token)), token);
+            async (connection, transaction) =>
+            {
+                passes.Shared = await SharedMessages.ReadAsync(connection, transaction, passes.Shared, token);
+                return (await ReadRootStatsAsync(connection, transaction, token, passes.Shared.ByRoot),
+                    await ReadInstanceMappingsAsync(connection, transaction, token));
+            }, token);
         return value;
     }
 
+    /// <summary>
+    /// How many responses of each directory are also in another one. To count them takes a look at every stored source.
+    /// The numbers stay what they are until a new source stands beside one of the same response in another directory:
+    /// a source that goes or turns into another one replaces the epoch of <see cref="ClaudePageGuards"/>, and its directory
+    /// is only ever entered where there was none. With such a source nothing is kept.
+    /// </summary>
+    /// <param name="Mark">Schema version and epoch; null when these numbers must not be used again.</param>
+    internal sealed record SharedMessages(string? Mark, long LastRow, string? LastKey, IReadOnlyDictionary<string, long> ByRoot)
+    {
+        public static async Task<SharedMessages> ReadAsync(SqliteConnection connection, SqliteTransaction? transaction,
+            SharedMessages? known, CancellationToken token)
+        {
+            await using var command = connection.CreateCommand();
+            command.Transaction = transaction;
+            var epoch = await ClaudePageGuards.ReadAsync(command, token);
+            command.CommandText = """
+                SELECT (SELECT schema_version FROM pragma_schema_version),
+                       EXISTS (SELECT 1 FROM cc_message_sources WHERE root_path IS NULL),
+                       (SELECT message_key || ' ' || source_path FROM cc_message_sources WHERE rowid = $known),
+                       (SELECT MAX(rowid) FROM cc_message_sources),
+                       (SELECT message_key || ' ' || source_path FROM cc_message_sources ORDER BY rowid DESC LIMIT 1);
+                """;
+            command.Parameters.AddWithValue("$known", known?.LastRow ?? 0);
+            string? mark, seen, lastKey;
+            long last;
+            await using (var reader = await command.ExecuteReaderAsync(token))
+            {
+                await reader.ReadAsync(token);
+                mark = epoch is null || reader.GetBoolean(1) ? null : $"{reader.GetInt64(0)} {epoch}";
+                seen = reader.IsDBNull(2) ? null : reader.GetString(2);
+                last = reader.IsDBNull(3) ? 0 : reader.GetInt64(3);
+                lastKey = reader.IsDBNull(4) ? null : reader.GetString(4);
+            }
+
+            if (mark is not null && known?.Mark == mark && known.LastKey is not null && seen == known.LastKey)
+            {
+                command.CommandText = """
+                    SELECT EXISTS (SELECT 1 FROM cc_message_sources AS added CROSS JOIN cc_message_sources AS other USING (message_key)
+                                   WHERE added.rowid > $known AND other.root_path <> added.root_path);
+                    """;
+                if (await command.ExecuteScalarAsync(token) is 0L) return known with { LastRow = last, LastKey = lastKey };
+            }
+
+            var counts = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+            command.Parameters.Clear();
+            command.CommandText = """
+                SELECT sources.root_path, COUNT(DISTINCT sources.message_key)
+                FROM cc_message_sources AS sources
+                WHERE sources.message_key IN (
+                    SELECT message_key FROM cc_message_sources
+                    GROUP BY message_key HAVING COUNT(DISTINCT COALESCE(root_path, '')) > 1)
+                GROUP BY sources.root_path;
+                """;
+            await using (var reader = await command.ExecuteReaderAsync(token))
+                while (await reader.ReadAsync(token))
+                    counts[reader.IsDBNull(0) ? string.Empty : reader.GetString(0)] = reader.GetInt64(1);
+            return new(mark, last, lastKey, counts);
+        }
+    }
+
     private static async Task<IReadOnlyList<ClaudeRootStoreStats>> ReadRootStatsAsync(
-        SqliteConnection connection, SqliteTransaction? transaction, CancellationToken cancellationToken)
+        SqliteConnection connection, SqliteTransaction? transaction, CancellationToken cancellationToken,
+        IReadOnlyDictionary<string, long>? shared = null)
     {
         var stats = new Dictionary<string, RootStatsBuilder>(StringComparer.OrdinalIgnoreCase);
         RootStatsBuilder For(string root)
@@ -1135,16 +1210,8 @@ public sealed partial class ClaudeCodeStore
         await ReadAsync(
             "SELECT root_path, COUNT(DISTINCT message_key) FROM cc_message_sources GROUP BY root_path;",
             (builder, reader) => builder.Messages = reader.GetInt64(1));
-        await ReadAsync(
-            """
-            SELECT sources.root_path, COUNT(DISTINCT sources.message_key)
-            FROM cc_message_sources AS sources
-            WHERE sources.message_key IN (
-                SELECT message_key FROM cc_message_sources
-                GROUP BY message_key HAVING COUNT(DISTINCT COALESCE(root_path, '')) > 1)
-            GROUP BY sources.root_path;
-            """,
-            (builder, reader) => builder.Shared = reader.GetInt64(1));
+        shared ??= (await SharedMessages.ReadAsync(connection, transaction, null, cancellationToken)).ByRoot;
+        foreach (var (root, count) in shared) For(root).Shared = count;
         await ReadAsync(
             "SELECT root_path, COUNT(*), COUNT(DISTINCT owner_account) FROM cc_owner_segments GROUP BY root_path;",
             (builder, reader) =>

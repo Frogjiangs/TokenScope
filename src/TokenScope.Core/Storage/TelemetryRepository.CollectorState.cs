@@ -17,10 +17,16 @@ public sealed partial class TelemetryRepository
 
     private const int MaximumCheckpointBatchPaths = 32;
 
-    internal async Task<IReadOnlyDictionary<string, CollectorCheckpoint>>
+    internal Task<IReadOnlyDictionary<string, CollectorCheckpoint>>
         GetCollectorCheckpointsAsync(
             IReadOnlyList<string> sourcePaths,
-            CancellationToken cancellationToken = default)
+            CancellationToken cancellationToken = default) =>
+        ReadPositionsAsync(() => QueryCollectorCheckpointsAsync(sourcePaths, cancellationToken));
+
+    private async Task<IReadOnlyDictionary<string, CollectorCheckpoint>>
+        QueryCollectorCheckpointsAsync(
+            IReadOnlyList<string> sourcePaths,
+            CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(sourcePaths);
         if (sourcePaths.Count > MaximumCheckpointBatchPaths)
@@ -90,7 +96,7 @@ public sealed partial class TelemetryRepository
                     ? CodexSemanticContract.UntrustedTokenOrdinalContractId
                     : reader.GetString(7)
             };
-            checkpoints[checkpoint.SourcePath] = checkpoint;
+            checkpoints[checkpoint.SourcePath] = WithWaiting(checkpoint);
         }
 
         return checkpoints;
@@ -255,6 +261,7 @@ public sealed partial class TelemetryRepository
         await using var connection = await OpenAsync(cancellationToken);
         await using var transaction =
             connection.BeginTransaction(deferred: false);
+        await WaitForProgressAnnouncementAsync(cancellationToken);
 
         var currentCheckpoint = await ReadCheckpointAsync(
             connection,
@@ -398,131 +405,17 @@ public sealed partial class TelemetryRepository
                 cancellationToken);
         }
 
-        await using (var checkpointCommand = connection.CreateCommand())
+        // Reading the same lines again after a power cut books the same rows, except where some were deliberately left
+        // out: the beginning a fork or a sub-agent copied from its parent, and anything ahead of the line that names
+        // the session. The stored position is the only record of those, so it is never late. A snapshot is missing
+        // when the lines held nothing to book or to leave out.
+        var readAsOwn = session is null
+            || session is { SessionKind: "root", ParentSessionId: null, StartedAt: not null };
+        var positionWaits = readAsOwn && MayWait(currentCheckpoint, checkpoint) && MayWait(currentMarker, marker);
+        if (!positionWaits)
         {
-            checkpointCommand.Transaction = transaction;
-            checkpointCommand.CommandText =
-                """
-                INSERT INTO collector_checkpoints (
-                    source_path,
-                    byte_offset,
-                    file_length,
-                    last_write_at,
-                    pending_reason,
-                    next_token_ordinal,
-                    token_ordinal_contract,
-                    updated_at,
-                    quality_epoch
-                ) VALUES (
-                    $source_path,
-                    $byte_offset,
-                    $file_length,
-                    $last_write_at,
-                    $pending_reason,
-                    $next_token_ordinal,
-                    $token_ordinal_contract,
-                    $updated_at,
-                    $quality_epoch
-                )
-                ON CONFLICT(source_path) DO UPDATE SET
-                    byte_offset = excluded.byte_offset,
-                    file_length = excluded.file_length,
-                    last_write_at = excluded.last_write_at,
-                    pending_reason = excluded.pending_reason,
-                    next_token_ordinal =
-                        excluded.next_token_ordinal,
-                    token_ordinal_contract =
-                        excluded.token_ordinal_contract,
-                    updated_at = excluded.updated_at,
-                    quality_epoch = excluded.quality_epoch;
-                """;
-            AddParameter(
-                checkpointCommand,
-                "$source_path",
-                checkpoint.SourcePath);
-            AddParameter(
-                checkpointCommand,
-                "$byte_offset",
-                checkpoint.ByteOffset);
-            AddParameter(
-                checkpointCommand,
-                "$file_length",
-                checkpoint.FileLength);
-            AddParameter(
-                checkpointCommand,
-                "$last_write_at",
-                checkpoint.LastWriteAt.UtcDateTime.ToString("O"));
-            AddParameter(
-                checkpointCommand,
-                "$pending_reason",
-                checkpoint.PendingReason);
-            AddParameter(
-                checkpointCommand,
-                "$next_token_ordinal",
-                checkpoint.NextTokenOrdinal);
-            AddParameter(
-                checkpointCommand,
-                "$token_ordinal_contract",
-                checkpoint.TokenOrdinalContract);
-            AddParameter(
-                checkpointCommand,
-                "$updated_at",
-                checkpoint.UpdatedAt.UtcDateTime.ToString("O"));
-            AddParameter(
-                checkpointCommand,
-                "$quality_epoch",
-                CurrentQualityEpoch);
-            await checkpointCommand.ExecuteNonQueryAsync(cancellationToken);
-        }
-
-        await using (var markerCommand = connection.CreateCommand())
-        {
-            markerCommand.Transaction = transaction;
-            markerCommand.CommandText =
-                """
-                INSERT INTO source_continuity_markers (
-                    scope,
-                    source_path,
-                    byte_offset,
-                    fingerprint,
-                    updated_at,
-                    quality_epoch
-                ) VALUES (
-                    $scope,
-                    $source_path,
-                    $byte_offset,
-                    $fingerprint,
-                    $updated_at,
-                    $quality_epoch
-                )
-                ON CONFLICT(scope, source_path) DO UPDATE SET
-                    byte_offset = excluded.byte_offset,
-                    fingerprint = excluded.fingerprint,
-                    updated_at = excluded.updated_at,
-                    quality_epoch = excluded.quality_epoch;
-                """;
-            AddParameter(markerCommand, "$scope", marker.Scope);
-            AddParameter(
-                markerCommand,
-                "$source_path",
-                marker.SourcePath);
-            AddParameter(
-                markerCommand,
-                "$byte_offset",
-                marker.ByteOffset);
-            AddParameter(
-                markerCommand,
-                "$fingerprint",
-                marker.Fingerprint);
-            AddParameter(
-                markerCommand,
-                "$updated_at",
-                marker.UpdatedAt.UtcDateTime.ToString("O"));
-            AddParameter(
-                markerCommand,
-                "$quality_epoch",
-                CurrentQualityEpoch);
-            await markerCommand.ExecuteNonQueryAsync(cancellationToken);
+            await UpsertCheckpointCoreAsync(connection, transaction, checkpoint, cancellationToken);
+            await UpsertSourceContinuityMarkerCoreAsync(connection, transaction, marker, cancellationToken);
         }
 
         if (tokenSamples.Count > 0)
@@ -533,7 +426,11 @@ public sealed partial class TelemetryRepository
                 transaction);
         }
         using (CollectorMetrics?.Measure("collector.tail.commit"))
-            await CommitOverviewAsync(transaction, usageChanged, cancellationToken, owner);
+            await CommitWithPositionAsync(
+                () => CommitOverviewAsync(transaction, usageChanged, cancellationToken, owner),
+                SourceProgressBuffer.Collector, checkpoint.SourcePath, positionWaits
+                    ? [(SourceProgressBuffer.Position, currentCheckpoint!, checkpoint), (marker.Scope, currentMarker!, marker)]
+                    : []);
         if (usageChanged || quotaChanged) MarkCodexCommitted();
         if (filterChanged) MarkRunwayFilterCommitted();
         return new CollectorBatchCommitResult(
@@ -541,9 +438,9 @@ public sealed partial class TelemetryRepository
             SemanticConflicts: 0) { QuotaChanged = quotaChanged };
     }
 
-    private static async Task<CollectorCheckpoint?> ReadCheckpointAsync(
+    private static async Task<CollectorCheckpoint?> ReadStoredCheckpointAsync(
         SqliteConnection connection,
-        SqliteTransaction transaction,
+        SqliteTransaction? transaction,
         string sourcePath,
         CancellationToken cancellationToken)
     {
@@ -583,9 +480,9 @@ public sealed partial class TelemetryRepository
         };
     }
 
-    private static async Task<SourceContinuityMarker?> ReadSourceContinuityMarkerAsync(
+    private static async Task<SourceContinuityMarker?> ReadStoredContinuityMarkerAsync(
         SqliteConnection connection,
-        SqliteTransaction transaction,
+        SqliteTransaction? transaction,
         string scope,
         string sourcePath,
         CancellationToken cancellationToken)

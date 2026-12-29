@@ -27,7 +27,7 @@ test("a visible quota source owns the header while the legacy detail fetch is pe
     const header = { asOf:"2026-12-20T15:25:00Z", refreshState:"ready", coverage:"complete" };
     let failure=false;
     const sync = runInNewContext(part("function syncSourceStatus(", "function controlsFor(")+"\nsyncSourceStatus", {
-      $,activeGlanceView:brand,providerState:{ provider:brand==="google"?"t3":"claude" },formatClock:()=> "10:25",
+      $,activeGlanceView:brand,providerState:{ provider:brand==="google"?"t3":"claude" },formatClock:()=> "10:25",pageFigures:{current:null},
       glanceStore: {header:route=>route.includes(brand==="google"?"antigravity":"scheme-b")?header:null,
         outcome:()=>({status:failure?"failed":"accepted"})},
     });
@@ -362,19 +362,25 @@ test("a partial DeepSeek reading and a cold first request are not reported as he
   const header = { asOf:"2026-12-20T12:00:00Z", refreshState:"refreshing", refreshPending:true, coverage:"unavailable", reasons:[] };
   const nodes=new Map();
   const $=key=>{
-    if(!nodes.has(key))nodes.set(key,{dataset:{},lastElementChild:{},attrs:{},getAttribute(n){return this.attrs[n]},setAttribute(n,v){this.attrs[n]=v}});
+    if(!nodes.has(key))nodes.set(key,{dataset:{},lastElementChild:{},attrs:{},getAttribute(n){return this.attrs[n]},setAttribute(n,v){this.attrs[n]=v},
+      get title(){return this.attrs.title},set title(v){this.attrs.title=v},removeAttribute(n){delete this.attrs[n]}});
     return nodes.get(key);
   };
-  const root={dataset:{get countState(){return state}}};
+  let days="";
+  const root={dataset:{get countState(){return state},get countPeriod(){return days}}};
   const sync=runInNewContext(part("function syncOverviewStatus(", "function viewRoutes(")+"\nsyncOverviewStatus", {
     $,activeGlanceView:"deepseek",providerState:{provider:"deepseek"},overviewRoute:"/api/v1/overview/bootstrap",
     formatClock:()=>"12:00",glanceStore:{header:()=>header,outcome:()=>({status:"accepted"})},
     switchRoot:()=>root,overviewReasonLabels:{}
   });
   const mark=()=>{sync();return $("#provider-health").lastElementChild.textContent};
+  $("#provider-reading").title = "额度快照";
   assert.doesNotMatch(mark(),/失败|不可用|实时监测/u);
+  assert.equal($("#provider-reading").getAttribute("title"), undefined, "remove the previous provider's native tooltip");
   header.coverage="complete";header.refreshState="ready";header.refreshPending=false;
   state="partial";assert.match(mark(),/部分/u);
+  days="昨日";assert.equal(mark(),"昨日部分用量");
+  state="ready";days="今日";assert.equal(mark(),"今日已核");
   state="missing";assert.match(mark(),/缺|没有/u);
   state="previous";assert.match(mark(),/上次/u);
   state="ready";assert.match(mark(),/已核/u);

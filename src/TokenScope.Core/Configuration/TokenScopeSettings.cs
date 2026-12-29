@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using TokenScope.Core.Harnesses;
 
 namespace TokenScope.Core.Configuration;
 
@@ -133,6 +134,11 @@ public sealed record TokenScopeSettings
     /// </summary>
     public bool ClaudeInstanceDirectoryAttribution { get; init; } = true;
 
+    public bool HarnessDiscoveryEnabled { get; init; } = true;
+    public bool WslLocalDiscoveryEnabled { get; init; } = false;
+    public string[] DisabledHarnesses { get; init; } = [];
+    public string[] AiderProjectRoots { get; init; } = [];
+
     [JsonExtensionData]
     public Dictionary<string, JsonElement> ExtensionData { get; init; } =
         new(StringComparer.Ordinal);
@@ -228,6 +234,20 @@ public sealed record TokenScopeSettings
                 .Select(static path => path.Trim())
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .Take(16)
+                .ToArray(),
+            DisabledHarnesses = (DisabledHarnesses ?? [])
+                .Select(HarnessIds.Normalize)
+                .Where(static id => HarnessRegistryDefaults.BuiltinCatalog.ContainsKey(id)
+                    || HarnessIds.IsOtlpDynamic(id))
+                .Distinct(StringComparer.Ordinal)
+                .Order(StringComparer.Ordinal)
+                .Take(64)
+                .ToArray(),
+            AiderProjectRoots = (AiderProjectRoots ?? [])
+                .Where(static path => !string.IsNullOrWhiteSpace(path) && path.Length <= 1024)
+                .Select(static path => path.Trim())
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Take(32)
                 .ToArray()
         };
     }

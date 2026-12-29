@@ -19,7 +19,7 @@ if (args is ["--ledger-assessment", var database, var until, var output])
     return 0;
 }
 
-var specs = new List<(string Name, Func<Task> Run)>
+var allSpecs = new List<(string Name, Func<Task> Run)>
 {
     ("24-hour project and model attribution excludes baselines from exact deltas",
         TwentyFourHourAttributionAsync),
@@ -53,6 +53,8 @@ var specs = new List<(string Name, Func<Task> Run)>
         LinkedWorktreesAggregateByRepositoryAsync),
     ("derived attribution read model rebuilds, conserves, and falls back safely",
         DerivedAttributionReadModelSpecs.RunAsync),
+    ("the sum of hidden tasks equals the rows every other page counts, in random ledgers",
+        HiddenUsageSumSpecs.RandomLedgersAsync),
     ("canonical metering keeps observations, event ownership, and evidence fail-closed",
         CanonicalMeteringContractSpecs.RunAsync),
     ("authenticated local usage API returns the bounded no-store contract",
@@ -74,26 +76,15 @@ var specs = new List<(string Name, Func<Task> Run)>
     ("model dimensions follow the model in force at each sample, not the session's current model (E-04)",
         CodexResponseLedgerSpecs.RunModelSwitchAsync),
     ("per-response ledger cold-file tiering: full and hot sweeps follow the loop rules",
-        CodexResponseLedgerSpecs.ColdFileTieringAsync)
+        CodexResponseLedgerSpecs.ColdFileTieringAsync),
+    ("per-response ledger coverage: a long compaction and a file of zero bytes are no gaps, a lost line is one",
+        CodexResponseLedgerSpecs.CoverageNamesOnlyRealGapsAsync)
 };
 
-var requestedFilters = args
-    .Where(static value => !string.IsNullOrWhiteSpace(value))
-    .ToArray();
-if (requestedFilters.Length > 0)
+// Apply --part=k/n after matching spec names.
+if (!SpecSelection.TrySelect(allSpecs, args, "TokenScope.Usage", out var specs))
 {
-    specs = specs
-        .Where(spec => requestedFilters.Any(
-            filter => spec.Name.Contains(
-                filter,
-                StringComparison.OrdinalIgnoreCase)))
-        .ToList();
-    if (specs.Count == 0)
-    {
-        Console.Error.WriteLine(
-            "No TokenScope.Usage spec matched the requested filter.");
-        return 2;
-    }
+    return 2;
 }
 
 var failures = new List<string>();
@@ -917,7 +908,7 @@ static async Task UsageApiContractAsync()
                 "Session title alias API did not clear a manual title.");
 
             var betaProject = ProjectIdentityResolver.Resolve(
-                @"C:\work\beta",
+                Rooted("work", "beta"),
                 "session-beta",
                 "beta");
             var aliasResponse = await client.PutAsJsonAsync(
@@ -959,7 +950,7 @@ static async Task UsageApiContractAsync()
                 CreateSession(
                     "ghost-child",
                     "ghost",
-                    @"C:\work\ghost",
+                    Rooted("work", "ghost"),
                     "gpt-ghost",
                     0,
                     DateTimeOffset.UtcNow.AddDays(-8)) with
@@ -1387,7 +1378,7 @@ static async Task WithFixtureAsync(
             CreateSession(
                 "session-alpha-active",
                 "alpha",
-                @"C:\work\alpha",
+                Rooted("work", "alpha"),
                 "gpt-a",
                 1_000,
                 now));
@@ -1395,7 +1386,7 @@ static async Task WithFixtureAsync(
             CreateSession(
                 "session-alpha-old",
                 "alpha",
-                "c:/work/alpha/.",
+                Respelled(Rooted("work", "alpha")) + "/.",
                 "gpt-b",
                 2_000,
                 now.AddHours(-2)));
@@ -1403,7 +1394,7 @@ static async Task WithFixtureAsync(
             CreateSession(
                 "session-beta",
                 "beta",
-                @"C:\work\beta",
+                Rooted("work", "beta"),
                 "gpt-a",
                 3_000,
                 now.AddHours(-1)));
@@ -1411,7 +1402,7 @@ static async Task WithFixtureAsync(
             CreateSession(
                 "session-old",
                 "old",
-                @"C:\work\old",
+                Rooted("work", "old"),
                 "gpt-old",
                 4_000,
                 now.AddHours(-200)));
@@ -1477,7 +1468,7 @@ static async Task WithFixtureAsync(
             "exec_command",
             "functions",
             "call-shared",
-            @"C:\work\alpha");
+            Rooted("work", "alpha"));
         await InsertToolAsync(
             repository,
             "tool-exec-b",
@@ -1486,7 +1477,7 @@ static async Task WithFixtureAsync(
             "exec_command",
             "functions",
             "call-shared",
-            @"C:\work\alpha");
+            Rooted("work", "alpha"));
         await InsertToolAsync(
             repository,
             "tool-browser",
@@ -1495,7 +1486,7 @@ static async Task WithFixtureAsync(
             "browser",
             null,
             null,
-            @"C:\work\beta");
+            Rooted("work", "beta"));
         await InsertToolAsync(
             repository,
             "tool-archive",
@@ -1504,7 +1495,7 @@ static async Task WithFixtureAsync(
             "archive_tool",
             "functions",
             "archive-call",
-            @"C:\work\old");
+            Rooted("work", "old"));
         await InsertToolAsync(
             repository,
             "agent-spawn-a",
@@ -1513,7 +1504,7 @@ static async Task WithFixtureAsync(
             "spawn_agent",
             "Collaboration",
             "agent-observed-1",
-            @"C:\work\alpha");
+            Rooted("work", "alpha"));
         await InsertToolAsync(
             repository,
             "agent-spawn-b",
@@ -1522,7 +1513,7 @@ static async Task WithFixtureAsync(
             "spawn_agent",
             "collaboration",
             "agent-observed-1",
-            @"C:\work\beta");
+            Rooted("work", "beta"));
         await InsertToolAsync(
             repository,
             "agent-fallback",
@@ -1531,7 +1522,7 @@ static async Task WithFixtureAsync(
             "sub_agent:handoff",
             null,
             "agent-observed-2",
-            @"C:\work\alpha");
+            Rooted("work", "alpha"));
 
         var settings = new SettingsStore(Path.Combine(root, "settings.json"));
         await settings.SaveAsync(settings.Current with { CaptureMessageContent = false });
@@ -1543,6 +1534,14 @@ static async Task WithFixtureAsync(
         Directory.Delete(root, recursive: true);
     }
 }
+
+// Absolute on every system: C:\work\a on Windows, /work/a elsewhere. Only the words count, nothing is created there.
+static string Rooted(params string[] parts) =>
+    Path.Combine([Path.GetPathRoot(Path.GetTempPath())!, .. parts]);
+
+// The same folder as another program may write it: c:/work/a on Windows. Elsewhere case matters: //work//a.
+static string Respelled(string path) =>
+    OperatingSystem.IsWindows() ? path.ToLowerInvariant().Replace('\\', '/') : path.Replace("/", "//");
 
 static SessionSnapshot CreateSession(
     string sessionId,

@@ -204,7 +204,14 @@ internal sealed record OverviewSnapshot(SnapshotFence Fence, long SnapshotSeq, D
             quota = quota with
             {
                 Owners = [.. quota.Owners.Where(o => Held(o.Provider, o.ScopeKey) != false)],
-                Figures = [.. quota.Figures.Where(f => Held(f.Provider, f.ScopeKey) == true)]
+                Figures = [.. quota.Figures.SelectMany(f => Held(f.Provider, f.ScopeKey) switch
+                {
+                    true => [f],
+                    // A transient .claude.json read failure returns null rather than a confirmed sign-out:
+                    // preserve the last valid figure as unconfirmed instead of clearing it to "none".
+                    null => [(f.Hold is "conflict" or "inactive" ? f : f with { Hold = "unconfirmed" }).At(now)],
+                    false => Array.Empty<QuotaFigure>()
+                })]
             };
         var kept = this with { Data = Data with { Views = views, QuickLook = look, Quota = quota }, CarriedAccounts = carried };
         return kept.ValidUntil <= now ? kept.WithdrawExpired(now) : kept;
@@ -673,7 +680,8 @@ internal sealed class OverviewSnapshotService(ISnapshotRevisionTracker tracker,
 
     private async Task RebuildAsync(Entry entry)
     {
-        if (startup is not null) await startup.WaitAsync(stopping);
+        // First-screen indexed queries must not wait behind a full-file sequential read-ahead.
+        _ = startup;
         Task? sourcesRead = null;
         long askedAt = 0;
         SnapshotFence? seen = null;

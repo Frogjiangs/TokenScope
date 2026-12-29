@@ -157,7 +157,7 @@ const controls = {
     view(h) {
       const value = h.state.usageAnalytics, list = h.node("#usage-list").innerHTML, badge = h.node("#usage-analytics-badge").textContent;
       return { has: list.includes("rank-row"), data: value?.windowHours, serial: value?.serial, chosen: h.state.usageRangeHours,
-        named: Object.keys(usageLabel).map(Number).find(key => list.includes(usageLabel[key] + "真实监测增量")), other: badge.includes("上一范围"), busy: /正在/.test(badge), text: list.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").slice(0, 120) + " | " + badge };
+        named: Object.keys(usageLabel).map(Number).find(key => list.includes(usageLabel[key] + " Token 用量")), other: badge.includes("上一范围"), busy: /正在/.test(badge), text: list.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").slice(0, 120) + " | " + badge };
     },
   },
   sessions: {

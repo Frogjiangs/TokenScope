@@ -129,8 +129,9 @@ internal sealed partial class QuotaForecastV2Service
         if (scope is not { Length: 10 } || scope != scopeKey || !scope.All(char.IsAsciiHexDigitLower) ||
             raw.Reset <= now || !raw.Readings.Any(IsUnverifiedReading)) return raw;
         var native = raw.Readings.Where(r => r.HasNativeAccountId && r.Account == scope).ToArray();
-        if (native.LastOrDefault() is not { ClockAmbiguous: false } last ||
-            now - last.At > ReadingLifetime) return raw;
+        // It stays whose it was, at its own time, also when it becomes old before the ones that repeat it. If they took its
+        // place until they were old too, the time shown would go forward and back again.
+        if (native.LastOrDefault() is not { ClockAmbiguous: false } last) return raw;
         bool Separate(ForecastReading r) => IsUnverifiedReading(r) &&
             (r.Source == "codex_app_server" || r.At > last.At);
         if (!raw.Readings.Any(Separate)) return raw;

@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
+import { runInNewContext } from "node:vm";
 import { createShelf } from "../../src/TokenScope.App/wwwroot/last-replies.js";
 import { createSupplierStore } from "../../src/TokenScope.App/wwwroot/supplier-store.js";
 import {
-  applyVariantConfig, createVariantOrchestrator, parseVariantConfig, readVariantData, SLOT_IDS,
+  applyVariantConfig, createVariantOrchestrator, DEFAULT_PRODUCTION_CONFIG, isCompareHash,
+  parseVariantConfig, readVariantData, SLOT_IDS,
 } from "../../src/TokenScope.App/wwwroot/variant-loader.js";
 import { previewUrl } from "../../src/TokenScope.App/wwwroot/preview-bar.js";
 import {
@@ -267,7 +269,7 @@ function harness(t, store, api, heroApi = null, kept = null) {
   };
   const lastReplies = kept && createShelf({ storage: { getItem: () => JSON.stringify(kept) }, owner: () => store.fence() });
   const orchestrator = createVariantOrchestrator({ document, config: parseVariantConfig(partial),
-    store, api, heroApi, lastReplies, format, accountLabels: { school: "学校", personal: "个人" }, shell: {}, importModule });
+    store, api, heroApi, lastReplies, format, accountLabels: { school: "机构", personal: "个人" }, shell: {}, importModule });
   t.after(() => { assert.equal(buses, 1); });
   const mount = async (id, rootId) => {
     const view = (await orchestrator.loadView(id))(document.getElementById(rootId));
@@ -345,6 +347,43 @@ test("an answer whose successor is being read is followed up within the same gla
   assert.equal(page.after(1000), 3);
   await page.answer();
   assert.equal(page.after(60000), 3, "A settled figure was still followed up.");
+});
+
+function offerAnswer(asOf, until, rest) {
+  return { asOf: new Date(asOf).toISOString(), anthropic: { accounts: ["personal", "school"].map(slot =>
+    ({ slot, offer: { until: new Date(until).toISOString(), factor: 2 } })) }, ...rest };
+}
+
+test("the end of an official offer fetches the figures anew although nothing was read", async t => {
+  const page = await openWithEstimates(t);
+  await page.answer(offerAnswer(now, now + 3600000));
+  assert.equal(page.after(3600000), 1, "It was asked before the offer had ended.");
+  assert.equal(page.after(1000), 2, "The page went on with the figures of the offer.");
+  await page.answer();
+  assert.equal(page.after(3600000), 2);
+});
+
+test("an answer from before the end of an official offer that arrives after it is replaced, once", async t => {
+  const page = await openWithEstimates(t);
+  page.after(2500);
+  await page.answer(offerAnswer(now, now + 1000));
+  assert.equal(page.after(0), 2, "The figures of the offer stayed after its end.");
+  // Whatever comes back, this end is not asked for again.
+  await page.answer(offerAnswer(now, now + 1000));
+  assert.equal(page.after(3600000), 2);
+});
+
+test("following up an answer does not put off the end of an official offer", async t => {
+  const page = await openWithEstimates(t);
+  await page.answer(offerAnswer(now, now + 1000, { refreshing: true }));
+  assert.equal(page.after(500), 2);
+  page.after(1000);
+  // Asked before the end, answered after it.
+  await page.answer(offerAnswer(now + 500, now + 1000));
+  assert.equal(page.after(499), 2);
+  assert.equal(page.after(1), 3, "The follow-up had cancelled the request for the end.");
+  await page.answer();
+  assert.equal(page.after(3600000), 3);
 });
 
 test("a service that never finishes reading is not asked forever", async t => {
@@ -1238,6 +1277,68 @@ test("a late reply older than a confirmed gap cannot revive prior values after a
   assert.equal(state.flowData.find(row => row.provider === "openai").buckets.at(-1).exact, 0);
 });
 
+test("empty extended quota and flow ranges still respect the 45-second silent refresh throttle", async t => {
+  browserWindow(t);
+  let clock = now, seq = 0, overview;
+  t.mock.method(Date, "now", () => clock);
+  const store = createSupplierStore({ now: () => clock, navigationId: "empty-45s", fetchJson: async () => overview });
+  t.after(() => store.dispose());
+  const calls = [];
+  const h = harness(t, store, async path => {
+    calls.push(path);
+    const packet = wirePacket(path, { at: clock, snapshotSeq: ++seq });
+    if (packet.quotaHistory) packet.quotaHistory = packet.quotaHistory.map(line => ({ ...line, points: [] }));
+    if (packet.tokenFlow) packet.tokenFlow = [];
+    return packet;
+  });
+  const view = await h.mount("overview", "overview-dashboard");
+  const ctx = h.contexts.get("quotaHistoryChart");
+  async function pushOverview(deltaMs) {
+    clock += deltaMs;
+    overview = wirePacket(bootstrap, { at: clock, snapshotSeq: ++seq });
+    assert.equal((await store.request(bootstrap + "?tz=UTC", { force: true })).status, "accepted");
+    view.render("store");
+    await turn();
+  }
+  await pushOverview(0);
+  assert.equal(await ctx.setQuotaRange(7), true);
+  assert.equal(await ctx.setFlowRange("6h", "6h", 300), true);
+  assert.equal(calls.length, 2);
+
+  // Live overview ticks +15s and +30s (still < 45s): neither empty extended range may bypass the 45s throttle.
+  await pushOverview(15000);
+  await pushOverview(15000);
+  assert.equal(calls.length, 2, "empty extended ranges must not silently refetch on every overview under 45s");
+
+  // Once >= 45s elapsed from the last empty answer, each extended range refreshes silently once.
+  await pushOverview(15000);
+  assert.equal(calls.length, 4);
+  assert.ok(calls[2].includes("/api/v1/overview/quota-history?days=7"));
+  assert.ok(calls[3].includes("/api/v1/overview/token-flow?range=6h"));
+
+  // Next +15s after that empty silent refresh stays throttled again.
+  await pushOverview(15000);
+  assert.equal(calls.length, 4);
+});
+
+test("overview flow keeps fixed vendor order even when store LRU order or packet order is scrambled", async t => {
+  const packet = wirePacket(bootstrap + "?tz=UTC", { at: now });
+  const deepseekFlow = { ...packet.views.overview.tokenFlow[0], provider: "deepseek" };
+  packet.views.overview.tokenFlow = [
+    deepseekFlow,
+    packet.views.overview.tokenFlow[2], // google
+    packet.views.overview.tokenFlow[1], // anthropic
+    packet.views.overview.tokenFlow[0], // openai
+  ];
+  const store = createSupplierStore({ now: () => now, navigationId: "flow-order", fetchJson: async () => packet });
+  t.after(() => store.dispose());
+  assert.equal((await store.request(bootstrap + "?tz=UTC")).status, "accepted");
+  // Touch google flow entry via query to move it to the tail of the store's LRU map behind deepseek.
+  store.query({ provider: "google", poolScope: "flow" });
+  const data = readVariantData(store, "UTC");
+  assert.deepEqual(data.panel.flow.map(row => row.provider), ["openai", "anthropic", "google", "deepseek"]);
+});
+
 test("new files use no native tooltip attributes and default entry retains the same three factories", async () => {
   for (const name of ["variant-loader.js", "preview-bar.js", "preview-bar.css"]) {
     assert.doesNotMatch(await readFile(new URL(name, webRoot), "utf8"), /\btitle\s*=/i);
@@ -1248,4 +1349,278 @@ test("new files use no native tooltip attributes and default entry retains the s
   assert.match(providers, /anthropic: async \(\) => .*\.createAnthropicView,/);
   assert.match(providers, /google: \(\) => t3Glance\.createGoogleView,/);
   assert.match(providers, /attachGlanceView\(id, load, deps\)/);
+});
+
+test("V2 compare reveal handles link click, keyboard focus, direct hash, descendant target, refresh, and layout switch", async t => {
+  for (const [hash, expected] of [
+    ["#ov-compare", true], ["#ov-compare-openai", true],
+    ["#ov-compare-openai-primary-gpt-6.3-astra", true], ["#ov-compare-google", true],
+    ["", false], ["#", false], ["#token=fixture", false], ["#ov-r1a", false],
+    ["#ov-breakdown", false], ["#ov-comparex", false],
+  ]) {
+    assert.equal(isCompareHash(hash), expected, hash);
+  }
+
+  class RevealNode extends EventTarget {
+    constructor(doc, id = "", tag = "div") {
+      super();
+      this.ownerDocument = doc;
+      this.id = id;
+      this.tagName = tag;
+      this.dataset = {};
+      this.attrs = new Map();
+      this.children = [];
+      this.parent = null;
+      this.hidden = false;
+      this.innerHTML = "";
+      this.scrolls = 0;
+      this.focusCalls = [];
+      this.rect = { top: 1200, bottom: 1800, height: 600, width: 390 };
+    }
+    setAttribute(name, value) {
+      if (name === "id") this.id = String(value);
+      else if (name.startsWith("data-")) {
+        this.dataset[name.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase())] = String(value);
+      } else this.attrs.set(name, String(value));
+    }
+    getAttribute(name) {
+      if (name === "id") return this.id || null;
+      if (name.startsWith("data-")) {
+        return this.dataset[name.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase())] ?? null;
+      }
+      return this.attrs.get(name) ?? null;
+    }
+    hasAttribute(name) { return this.getAttribute(name) !== null; }
+    removeAttribute(name) {
+      if (name.startsWith("data-")) delete this.dataset[name.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase())];
+      else this.attrs.delete(name);
+    }
+    set tabIndex(value) { this.setAttribute("tabindex", String(value)); }
+    get tabIndex() { return Number(this.getAttribute("tabindex") ?? -1); }
+    append(...nodes) {
+      for (const node of nodes) { node.parent = this; this.children.push(node); }
+    }
+    contains(node) { return node === this || this.children.some(child => child.contains(node)); }
+    matches(selector) {
+      return selector.split(",").some(part => {
+        const s = part.trim();
+        if (s === "[hidden]") return this.hidden;
+        if (s === 'a[href^="#"]') return this.tagName === "a" && (this.getAttribute("href") ?? "").startsWith("#");
+        if (s === 'a[href="#ov-compare"]') return this.tagName === "a" && this.getAttribute("href") === "#ov-compare";
+        if (s === 'a[href^="#ov-compare-"]') return this.tagName === "a" && (this.getAttribute("href") ?? "").startsWith("#ov-compare-");
+        if (s === ".uf-window") return this.attrs.get("class") === "uf-window";
+        if (s === ".ov-basis") return this.attrs.get("class") === "ov-basis";
+        if (s === "section") return this.tagName === "section";
+        if (s === 'section[id^="ov-compare-"]') return this.tagName === "section" && this.id.startsWith("ov-compare-");
+        if (s === "#ov-compare") return this.id === "ov-compare";
+        if (s === "#ov-compare-h") return this.id === "ov-compare-h";
+        if (s === "h2" || s === "h3" || s === "h4") return this.tagName === s;
+        const linkMatch = /^link\[rel="stylesheet"\]\[href="(.+)"\]$/.exec(s);
+        if (linkMatch) return this.rel === "stylesheet" && this.getAttribute("href") === linkMatch[1];
+        const idMatch = /^\[id="([^"]+)"\]$/.exec(s);
+        if (idMatch) return this.id === idMatch[1];
+        return false;
+      });
+    }
+    closest(selector) { return this.matches(selector) ? this : this.parent?.closest(selector) ?? null; }
+    querySelector(selector) {
+      for (const child of this.children) {
+        if (child.matches(selector)) return child;
+        const found = child.querySelector(selector);
+        if (found) return found;
+      }
+      return null;
+    }
+    querySelectorAll() { return []; }
+    cloneNode() {
+      const copy = new RevealNode(this.ownerDocument, this.id, this.tagName);
+      for (const [k, v] of this.attrs) copy.attrs.set(k, v);
+      for (const child of this.children) copy.append(child.cloneNode());
+      return copy;
+    }
+    getClientRects() { return this.closest("[hidden]") ? [] : [this.rect]; }
+    getBoundingClientRect() { return this.rect; }
+    scrollIntoView(opts) { this.scrolls++; this.lastScroll = opts; }
+    focus(opts) { this.ownerDocument.activeElement = this; this.focusCalls.push(opts); }
+  }
+
+  async function setup({ initialHash = "", shellHidden = false, variantQuery = "" } = {}) {
+    const { store, send } = scenario(t);
+    await send(bootstrap);
+    const rafs = new Map();
+    let nextRaf = 1;
+    const win = Object.assign(new EventTarget(), {
+      location: new URL("http://localhost/" + variantQuery + initialHash),
+      innerHeight: 844,
+      setTimeout, clearTimeout,
+      sessionStorage: { getItem() { return null; }, setItem() {} },
+      requestAnimationFrame(fn) { const id = nextRaf++; rafs.set(id, fn); return id; },
+      cancelAnimationFrame(id) { rafs.delete(id); },
+    });
+    const doc = Object.assign(new EventTarget(), {
+      defaultView: win, hidden: false, activeElement: null,
+      head: null, documentElement: null, body: null,
+      createElement: tag => new RevealNode(doc, "", tag),
+      querySelector: () => null,
+      getElementById(id) { return byId.get(id) ?? null; },
+    });
+    const byId = new Map();
+    const make = (id, tag = "div", cls = "") => {
+      const el = new RevealNode(doc, id, tag);
+      if (cls) el.setAttribute("class", cls);
+      if (id) byId.set(id, el);
+      return el;
+    };
+    doc.head = make("", "head");
+    doc.documentElement = make("", "html");
+    doc.body = make("", "body");
+    doc.body.dataset.providerView = "overview";
+    const shell = make("app-shell", "div");
+    shell.hidden = shellHidden;
+    const overview = make("overview-dashboard", "main");
+    const r1a = make("ov-r1a", "section");
+    const r1b = make("ov-r1b", "section");
+    const r2a = make("ov-r2a", "section");
+    const r2b = make("ov-r2b", "section");
+    const breakdown = make("ov-breakdown", "section");
+    const compare = make("ov-compare", "section");
+    const compareHeading = make("ov-compare-h", "h2");
+    const compareLive = make("", "div");
+    const models48h = make("ov-models48h", "section");
+    compare.append(compareHeading, compareLive);
+    for (const host of [breakdown, models48h]) host.append(make("", "div"));
+    const link = make("", "a");
+    link.setAttribute("href", "#ov-compare");
+    r1a.append(link);
+    overview.append(r1a, r1b, r2a, r2b, breakdown, compare, models48h);
+    shell.append(overview);
+    doc.body.append(shell);
+    for (const id of ["anthropic-view", "google-view", "claude-dashboard", "t3-dashboard"]) make(id, "section");
+    const liveMap = new Map([
+      ["#ov-breakdown [data-live]", breakdown.children[0]],
+      ["#ov-compare [data-live]", compareLive],
+      ["#ov-models48h [data-live]", models48h.children[0]],
+    ]);
+    const origQs = overview.querySelector.bind(overview);
+    overview.querySelector = sel => liveMap.get(sel) ?? origQs(sel);
+    overview.cloneNode = () => {
+      const detached = new RevealNode(doc, "overview-dashboard", "main");
+      const clones = new Map([...liveMap.keys()].map(sel => [sel, new RevealNode(doc)]));
+      detached.querySelector = sel => clones.get(sel) ?? null;
+      return detached;
+    };
+
+    const config = parseVariantConfig(variantQuery, DEFAULT_PRODUCTION_CONFIG);
+    const still = () => ({ dispose() {} });
+    const orchestrator = createVariantOrchestrator({
+      document: doc, config, store, shell: {}, api: null,
+      format: { localZone: () => tz }, accountLabels: { school: "机构", personal: "个人" },
+      importModule: async path => path === "./shared-cards-ui.js" ? {}
+        : path === "./shared-charts-ui.js" ? { createSyncCrosshairBus: () => ({}) }
+        : path === "./overview-dashboard.js" ? { createOverviewView: () => ({ render() {}, dispose() {} }) }
+        : { slots: { heroModels: still, usageSummary: still, quotaHistoryChart: still, tokenFlowChart: still } },
+    });
+    const view = (await orchestrator.loadView("overview"))(overview);
+    t.after(() => view.dispose());
+    view.render("mount");
+    const flushRaf = () => {
+      const batch = [...rafs.values()];
+      rafs.clear();
+      for (const fn of batch) fn();
+    };
+    return { doc, win, shell, overview, r1a, link, compare, compareHeading, compareLive, view, make, byId, flushRaf };
+  }
+
+  // 1. Default v2 starts collapsed, reveals synchronously on link click, aligns & focuses on rAF, preserves summary focus on refresh, collapses on Back.
+  const page = await setup();
+  assert.equal(page.compare.getAttribute("data-v2-revealed"), null);
+  page.link.focus();
+  const clickEvent = new Event("click", { cancelable: true });
+  Object.defineProperties(clickEvent, { target: { value: page.link }, button: { value: 0 } });
+  page.overview.dispatchEvent(clickEvent);
+  assert.equal(clickEvent.defaultPrevented, false);
+  assert.equal(page.compare.getAttribute("data-v2-revealed"), "true");
+  page.win.location.hash = "#ov-compare";
+  page.win.dispatchEvent(new Event("hashchange"));
+  page.flushRaf();
+  assert.equal(page.compare.scrolls, 1);
+  assert.equal(page.doc.activeElement, page.compareHeading);
+  assert.equal(page.compareHeading.getAttribute("tabindex"), "-1");
+
+  const summary = page.make("", "summary");
+  page.compareLive.append(summary);
+  summary.focus();
+  const scrollsBefore = page.compare.scrolls;
+  page.view.render("interaction", ["tables"]);
+  page.flushRaf();
+  assert.equal(page.compare.getAttribute("data-v2-revealed"), "true");
+  assert.equal(page.compare.scrolls, scrollsBefore);
+  assert.equal(page.doc.activeElement, summary);
+
+  page.win.location.hash = "";
+  page.win.dispatchEvent(new Event("hashchange"));
+  assert.equal(page.compare.getAttribute("data-v2-revealed"), null);
+
+  // 2. Direct descendant hash with initially hidden #app-shell reveals immediately and aligns once shell & target appear.
+  const direct = await setup({ initialHash: "#ov-compare-openai-primary-gpt-6.3-astra", shellHidden: true });
+  assert.equal(direct.compare.getAttribute("data-v2-revealed"), "true");
+  direct.flushRaf();
+  assert.equal(direct.compare.scrolls, 0);
+  direct.shell.hidden = false;
+  const oaSection = direct.make("ov-compare-openai", "section");
+  const ufWin = direct.make("", "div", "uf-window");
+  const anchor = direct.make("ov-compare-openai-primary-gpt-6.3-astra", "span");
+  anchor.setAttribute("tabindex", "-1");
+  const h4 = direct.make("", "h4");
+  ufWin.append(anchor, h4);
+  oaSection.append(ufWin);
+  direct.compareLive.append(oaSection);
+  direct.view.render("store");
+  direct.flushRaf();
+  assert.equal(ufWin.scrolls, 1);
+  assert.equal(direct.doc.activeElement, h4);
+
+  // 3. Switching layout clears v2 reveal outside v2 and restores it for v2 with compare hash.
+  applyVariantConfig(direct.doc, parseVariantConfig("?variant=v4"));
+  assert.equal(direct.compare.getAttribute("data-v2-revealed"), null);
+  applyVariantConfig(direct.doc, parseVariantConfig("?variant=off", DEFAULT_PRODUCTION_CONFIG));
+  assert.equal(direct.doc.documentElement.dataset.uiVariant, undefined);
+  assert.equal(direct.compare.getAttribute("data-v2-revealed"), null);
+  applyVariantConfig(direct.doc, parseVariantConfig("", DEFAULT_PRODUCTION_CONFIG));
+  assert.equal(direct.compare.getAttribute("data-v2-revealed"), "true");
+});
+
+test("app.js preserves #ov-compare hashes while stripping token/view fragments, and providers.js switches without persisting", async () => {
+  const [appSrc, providersSrc] = await Promise.all([
+    readFile(new URL("app.js", webRoot), "utf8"),
+    readFile(new URL("providers.js", webRoot), "utf8"),
+  ]);
+  const start = appSrc.indexOf("const query = new URLSearchParams(location.search);");
+  const end = appSrc.indexOf("// Opening a newer instance's address", start);
+  assert.ok(start >= 0 && end > start, "startup fragment block missing");
+  const snippet = appSrc.slice(start, end);
+  function runStartup({ search = "", hash = "", storedToken = "" }) {
+    const store = new Map(storedToken ? [["tokenscope-token", storedToken]] : []);
+    const replaced = [];
+    runInNewContext(snippet, {
+      URLSearchParams,
+      location: { pathname: "/", search, hash },
+      sessionStorage: { getItem: k => store.get(k) ?? null, setItem: (k, v) => store.set(k, v) },
+      history: { replaceState: (_s, _t, url) => replaced.push(url) },
+    });
+    return { token: store.get("tokenscope-token") ?? "", replaced };
+  }
+  assert.deepEqual(runStartup({ search: "?case=1440", hash: "#token=fixture" }),
+    { token: "fixture", replaced: ["/?case=1440"] });
+  assert.deepEqual(runStartup({ search: "?case=1440", hash: "#ov-compare", storedToken: "fixture" }),
+    { token: "fixture", replaced: [] });
+  assert.deepEqual(runStartup({ search: "?case=1440", hash: "#ov-compare-openai-primary-gpt-6.3-astra", storedToken: "fixture" }),
+    { token: "fixture", replaced: [] });
+  assert.deepEqual(runStartup({ search: "?token=leak&case=1440", hash: "#ov-compare", storedToken: "fixture" }),
+    { token: "fixture", replaced: ["/?case=1440#ov-compare"] });
+  assert.deepEqual(runStartup({ search: "", hash: "#view=compact&token=abc" }),
+    { token: "abc", replaced: ["/"] });
+
+  assert.match(providersSrc, /if\s*\(!config\.enabled\)\s*\{\s*applyVariantConfig\(document,\s*config\);/);
+  assert.match(providersSrc, /addEventListener\("hashchange",\s*\(\)\s*=>\s*\{[\s\S]*?isOverviewCompareHash\(location\.hash\)[\s\S]*?applyProvider\("overview",\s*\{\s*persist:\s*false\s*\}\)/);
 });

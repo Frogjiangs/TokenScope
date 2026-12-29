@@ -59,7 +59,16 @@ internal sealed record ClaudeSchemeBReading(string PoolKey, string Scope, string
     DateTimeOffset? ResetAt, double? UsedPercent, string State);
 internal sealed record ClaudeSchemeBMinute(DateTimeOffset From, DateTimeOffset To, long? Exact, string? Gap);
 internal sealed record ClaudeSchemeBModel(string? Model, long? Exact, long? Subagent,
-    ClaudeSchemeBComponents Components, string[] Reasons);
+    ClaudeSchemeBComponents Components, string[] Reasons)
+{
+    /// <summary>What of <see cref="Exact"/> was used since midnight here. A day of 25 hours still lies within the 48.</summary>
+    public long? Today { get; init; }
+    /// <summary>What of <see cref="Exact"/> Claude Code used for calls of its own, and what that is worth.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? Side { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public decimal? SideUsd { get; init; }
+}
 internal sealed record ClaudeSchemeBComponents(long? Input,
     [property: JsonPropertyName("cache_read")] long? CacheRead,
     [property: JsonPropertyName("cache_write_5m")] long? CacheWrite5m,

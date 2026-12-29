@@ -22,10 +22,11 @@ public sealed partial class TelemetryRepository
             return MissingObservationTable;
         }
 
-        var options = new SqliteConnectionStringBuilder(_connectionString) { Mode = SqliteOpenMode.ReadOnly };
-        await using var connection = new SqliteConnection(options.ToString());
+        var poolClearGeneration = Volatile.Read(ref _databasePoolClearGeneration);
+        var fileStamp = TryReadDatabaseFileStamp();
+        await using var connection = new SqliteConnection(_readOnlyConnectionString);
         await connection.OpenAsync(cancellationToken);
-        await SqliteSession.ConfigureAsync(connection, cancellationToken);
+        await SqliteSession.ConfigureReadOnlyAsync(connection, cancellationToken);
         await using var snapshot = connection.BeginTransaction(deferred: true);
         await using var command = connection.CreateCommand();
         command.Transaction = snapshot;
@@ -36,6 +37,9 @@ public sealed partial class TelemetryRepository
         {
             return MissingObservationTable;
         }
+
+        command.CommandText = "PRAGMA main.data_version;";
+        var dataVersion = Convert.ToInt64(await command.ExecuteScalarAsync(cancellationToken));
 
         long rows, links, files, complete, failed;
         bool packed;
@@ -58,13 +62,30 @@ public sealed partial class TelemetryRepository
             packed = counts.GetBoolean(5);
         }
 
-        // Both input ledgers are append-only. The two counts in this read
-        // snapshot identify the exact input set (including appended revocations).
-        // The mutable scan bookkeeping above is always read fresh.
+        // Both input ledgers are append-only on the same physical database. Verify
+        // handle continuity, data_version, and file stamp so same-path replacement
+        // with matching counts never serves stale projections.
+        var currentHandle = connection.Handle;
         var projection = Volatile.Read(ref _codexObservationStatusProjection);
-        if (projection is null || projection.Rows != rows || projection.Links != links)
+        var canReuse = projection is not null
+            && projection.Rows == rows
+            && projection.Links == links
+            && projection.PoolClearGeneration == poolClearGeneration
+            && currentHandle is { IsClosed: false, IsInvalid: false }
+            && projection.PublisherHandle is not null
+            && projection.PublisherHandle.TryGetTarget(out var publisherHandle)
+            && !publisherHandle.IsClosed
+            && !publisherHandle.IsInvalid
+            && (!ReferenceEquals(publisherHandle, currentHandle) || projection.DataVersion == dataVersion)
+            && projection.FileStamp is { } prevStamp
+            && fileStamp is { } curStamp
+            && prevStamp == curStamp;
+        if (!canReuse || projection is null)
         {
-            projection = await ReadCodexObservationStatusProjectionAsync(command, rows, links, packed, cancellationToken);
+            projection = await ReadCodexObservationStatusProjectionAsync(
+                command, rows, links, packed,
+                CaptureHandle(connection), dataVersion, fileStamp, poolClearGeneration,
+                cancellationToken);
             Volatile.Write(ref _codexObservationStatusProjection, projection);
         }
 
@@ -72,7 +93,9 @@ public sealed partial class TelemetryRepository
     }
 
     private static async Task<CodexObservationStatusProjection> ReadCodexObservationStatusProjectionAsync(
-        SqliteCommand command, long rows, long links, bool packed, CancellationToken cancellationToken)
+        SqliteCommand command, long rows, long links, bool packed,
+        WeakReference<SQLitePCL.sqlite3>? publisherHandle, long dataVersion, DatabaseFileStamp? fileStamp,
+        long poolClearGeneration, CancellationToken cancellationToken)
     {
         var scopeIndex = await ReadCodexObservationScopeIndexAsync(command, cancellationToken);
 
@@ -114,7 +137,8 @@ public sealed partial class TelemetryRepository
 
         var counts = groups.Select(pair => pair.Value.Finish(pair.Key.Source, pair.Key.LimitId, packed))
             .OrderBy(g => g.Source, SqliteTextOrder).ThenBy(g => g.LimitId, SqliteTextOrder).ToArray();
-        return new(rows, links, Array.AsReadOnly(counts), new ReadOnlyDictionary<string, long>(states));
+        return new(rows, links, Array.AsReadOnly(counts), new ReadOnlyDictionary<string, long>(states),
+            publisherHandle, dataVersion, fileStamp, poolClearGeneration);
     }
 
     // The SQL endpoint previously ordered by nullable TEXT with BINARY collation.
@@ -124,7 +148,9 @@ public sealed partial class TelemetryRepository
 
     private sealed record CodexObservationStatusProjection(
         long Rows, long Links, IReadOnlyList<CodexRateLimitObservationCount> Groups,
-        IReadOnlyDictionary<string, long> States);
+        IReadOnlyDictionary<string, long> States,
+        WeakReference<SQLitePCL.sqlite3>? PublisherHandle, long DataVersion, DatabaseFileStamp? FileStamp,
+        long PoolClearGeneration);
 
     private sealed class StatusGroup
     {

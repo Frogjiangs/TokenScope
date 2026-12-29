@@ -17,10 +17,11 @@ internal sealed class CodexOtelLoopbackServer : IAsyncDisposable
     private static readonly TimeSpan ResponseDeadline = TimeSpan.FromSeconds(2);
 
     private readonly int _port;
-    private readonly int _maximumBodyBytes;
+    private readonly CodexOtelReceiverOptions _options;
     private readonly Func<string?, bool> _authorize;
-    private readonly Action<bool> _recordAuthenticationRejection;
+    private readonly Action<string> _recordRejection;
     private readonly Func<
+        OtelSignalKind,
         Stream,
         long?,
         string?,
@@ -51,23 +52,32 @@ internal sealed class CodexOtelLoopbackServer : IAsyncDisposable
             string?,
             CancellationToken,
             Task<CodexOtelIngestResult>> receive)
+        : this(port, new CodexOtelReceiverOptions { MaximumRequestBodyBytes = maximumBodyBytes },
+            authorize, code => recordAuthenticationRejection(code == "authorization_missing"),
+            (_, stream, length, type, encoding, token) => receive(stream, length, type, encoding, token))
+    {
+        ArgumentNullException.ThrowIfNull(receive);
+        ArgumentNullException.ThrowIfNull(recordAuthenticationRejection);
+    }
+
+    internal CodexOtelLoopbackServer(
+        int port,
+        CodexOtelReceiverOptions options,
+        Func<string?, bool> authorize,
+        Action<string> recordRejection,
+        Func<OtelSignalKind, Stream, long?, string?, string?, CancellationToken,
+            Task<CodexOtelIngestResult>> receive)
     {
         if (port is < 1 or > 65535)
         {
             throw new ArgumentOutOfRangeException(nameof(port));
         }
 
-        if (maximumBodyBytes <= 0)
-        {
-            throw new ArgumentOutOfRangeException(nameof(maximumBodyBytes));
-        }
-
+        options.Validate();
         _port = port;
-        _maximumBodyBytes = maximumBodyBytes;
+        _options = options;
         _authorize = authorize ?? throw new ArgumentNullException(nameof(authorize));
-        _recordAuthenticationRejection = recordAuthenticationRejection
-                                         ?? throw new ArgumentNullException(
-                                             nameof(recordAuthenticationRejection));
+        _recordRejection = recordRejection ?? throw new ArgumentNullException(nameof(recordRejection));
         _receive = receive ?? throw new ArgumentNullException(nameof(receive));
     }
 
@@ -264,7 +274,8 @@ internal sealed class CodexOtelLoopbackServer : IAsyncDisposable
                 exception.WwwAuthenticate,
                 null,
                 serverCancellation,
-                rejectedBodyDrainBytes: exception.StatusCode == 413 ? (long)_maximumBodyBytes + 1 : 0);
+                rejectedBodyDrainBytes: exception.StatusCode is 413 or 415
+                    ? Math.Max(_options.MaximumRequestBodyBytes, _options.WireLimit("gzip")) + 1L : 0);
         }
         catch (Exception exception) when (
             exception is IOException
@@ -308,27 +319,17 @@ internal sealed class CodexOtelLoopbackServer : IAsyncDisposable
             var request = ParseRequest(
                 rented.AsSpan(0, header.HeaderLength),
                 _port,
-                _maximumBodyBytes);
-            if (!request.IsEndpoint)
-            {
-                throw new ProtocolException(404);
-            }
+                _options);
 
             if (request.AuthorizationCount == 0)
             {
-                _recordAuthenticationRejection(true);
+                _recordRejection("authorization_missing");
                 throw new ProtocolException(401, "Bearer");
             }
 
-            if (request.AuthorizationCount != 1)
+            if (request.AuthorizationCount != 1 || !_authorize(request.Authorization))
             {
-                _recordAuthenticationRejection(false);
-                throw new ProtocolException(401, "Bearer");
-            }
-
-            if (!_authorize(request.Authorization))
-            {
-                _recordAuthenticationRejection(false);
+                _recordRejection("authorization_invalid");
                 throw new ProtocolException(401, "Bearer");
             }
 
@@ -340,29 +341,39 @@ internal sealed class CodexOtelLoopbackServer : IAsyncDisposable
                     cancellationToken);
             }
 
-            var prefixCount = Math.Min(
-                header.BufferedBodyLength,
-                request.ContentLength);
-            await using var body = new ContentLengthReadStream(
-                rented.AsMemory(header.BodyOffset, prefixCount),
+            await using var body = new RequestBodyReadStream(
+                rented.AsMemory(header.BodyOffset, header.BufferedBodyLength),
+                rented,
                 stream,
-                request.ContentLength);
+                request.ContentLength,
+                _options.WireLimit(request.ContentEncoding));
             var result = await _receive(
+                request.Signal,
                 body,
                 request.ContentLength,
                 request.ContentType,
                 request.ContentEncoding,
                 cancellationToken);
+            if (result.ErrorCode == "protobuf_requires_http_json")
+            {
+                _recordRejection(result.ErrorCode);
+            }
+
             var statusCode = result.Accepted
                 ? 200
                 : result.ErrorCode switch
                 {
                     "body_limit_exceeded" => 413,
-                    "unsupported_content_type" or "unsupported_content_encoding" => 415,
+                    "unsupported_content_type" or "unsupported_content_encoding"
+                        or "protobuf_requires_http_json" => 415,
                     "storage_unavailable" => 503,
                     _ => 400
                 };
             var responseBody = result.Accepted ? "{}"u8.ToArray() : null;
+            if (statusCode == 415 && body.HasUnreadInput)
+            {
+                throw new ProtocolException(415);
+            }
             await WriteResponseAsync(
                 stream,
                 statusCode,
@@ -449,7 +460,7 @@ internal sealed class CodexOtelLoopbackServer : IAsyncDisposable
     private static ParsedRequest ParseRequest(
         ReadOnlySpan<byte> headerBytes,
         int port,
-        int maximumBodyBytes)
+        CodexOtelReceiverOptions options)
     {
         ValidateHeaderBytes(headerBytes);
         var text = Encoding.ASCII.GetString(headerBytes);
@@ -501,44 +512,48 @@ internal sealed class CodexOtelLoopbackServer : IAsyncDisposable
         }
 
         var host = GetExactlyOne(headers, "Host", required: true);
-        if (!string.Equals(host, $"127.0.0.1:{port}", StringComparison.OrdinalIgnoreCase))
+        if (!string.Equals(host, $"127.0.0.1:{port}", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(host, $"localhost:{port}", StringComparison.OrdinalIgnoreCase))
         {
             throw new ProtocolException(400);
         }
 
-        if (headers.ContainsKey("Transfer-Encoding"))
+        var transfer = GetExactlyOne(headers, "Transfer-Encoding", required: false);
+        if (transfer is not null && (headers.ContainsKey("Content-Length")
+            || !transfer.Equals("chunked", StringComparison.OrdinalIgnoreCase)))
         {
             throw new ProtocolException(400);
         }
 
-        var isEndpoint = string.Equals(method, "POST", StringComparison.Ordinal)
-                         && string.Equals(target, "/v1/logs", StringComparison.Ordinal);
-        if (!isEndpoint)
+        var signal = (method, target) switch
         {
-            return new ParsedRequest(false, null, 0, 0, null, null, false);
-        }
+            ("POST", "/v1/logs") => OtelSignalKind.Logs,
+            ("POST", "/v1/traces") => OtelSignalKind.Traces,
+            ("POST", "/v1/metrics") => OtelSignalKind.Metrics,
+            _ => throw new ProtocolException(404)
+        };
 
         var authorizationValues = GetValues(headers, "Authorization");
-        var contentLengthText = GetExactlyOne(headers, "Content-Length", required: true);
-        if (contentLengthText is null
-            || contentLengthText.Length == 0
-            || !contentLengthText.All(char.IsAsciiDigit)
-            || !int.TryParse(
-                contentLengthText,
-                NumberStyles.None,
-                CultureInfo.InvariantCulture,
-                out var contentLength))
-        {
-            throw new ProtocolException(400);
-        }
-
-        if (contentLength > maximumBodyBytes)
-        {
-            throw new ProtocolException(413);
-        }
-
+        var tokens = GetValues(headers, "X-TokenScope-Token");
+        var authorization = tokens.Count == 1 ? "Bearer " + tokens[0] : authorizationValues.FirstOrDefault();
         var contentType = GetExactlyOne(headers, "Content-Type", required: false);
         var contentEncoding = GetExactlyOne(headers, "Content-Encoding", required: false);
+        int? contentLength = null;
+        if (transfer is null)
+        {
+            var length = GetExactlyOne(headers, "Content-Length", required: true)!;
+            if (!length.All(char.IsAsciiDigit)
+                || !long.TryParse(length, NumberStyles.None, CultureInfo.InvariantCulture, out var size))
+            {
+                throw new ProtocolException(400);
+            }
+
+            if (size > options.WireLimit(contentEncoding))
+            {
+                throw new ProtocolException(413);
+            }
+            contentLength = (int)size;
+        }
         var expect = GetExactlyOne(headers, "Expect", required: false);
         var expectContinue = expect is not null;
         if (expectContinue
@@ -548,9 +563,9 @@ internal sealed class CodexOtelLoopbackServer : IAsyncDisposable
         }
 
         return new ParsedRequest(
-            true,
-            authorizationValues.Count == 1 ? authorizationValues[0] : null,
-            authorizationValues.Count,
+            signal,
+            authorization,
+            authorizationValues.Count + tokens.Count,
             contentLength,
             contentType,
             contentEncoding,
@@ -637,7 +652,7 @@ internal sealed class CodexOtelLoopbackServer : IAsyncDisposable
             {
                 // An eager HTTP client can still be writing the request body.
                 // A full close with unread input can reset the connection and
-                // erase the 413. Send FIN, then discard input without parsing
+                // erase the rejection. Send FIN, then discard input without parsing
                 // it, within the same response deadline and a bounded budget.
                 client.Client.Shutdown(SocketShutdown.Send);
                 await DiscardRejectedBodyAsync(
@@ -780,10 +795,10 @@ internal sealed class CodexOtelLoopbackServer : IAsyncDisposable
     }
 
     private sealed record ParsedRequest(
-        bool IsEndpoint,
+        OtelSignalKind Signal,
         string? Authorization,
         int AuthorizationCount,
-        int ContentLength,
+        int? ContentLength,
         string? ContentType,
         string? ContentEncoding,
         bool ExpectContinue);
@@ -801,22 +816,43 @@ internal sealed class CodexOtelLoopbackServer : IAsyncDisposable
         public string? WwwAuthenticate { get; } = wwwAuthenticate;
     }
 
-    private sealed class ContentLengthReadStream : Stream
+    private sealed class RequestBodyReadStream : Stream
     {
         private ReadOnlyMemory<byte> _prefix;
+        private readonly Memory<byte> _scratch;
         private readonly Stream _inner;
-        private long _remaining;
+        private int _remaining;
+        private int _budget;
+        private int _framingBudget = 64 * 1024;
+        private bool _chunked;
+        private bool _afterChunk;
 
-        public ContentLengthReadStream(
+        public RequestBodyReadStream(
             ReadOnlyMemory<byte> prefix,
+            Memory<byte> scratch,
             Stream inner,
-            long contentLength)
+            int? contentLength,
+            int budget)
         {
+            if (contentLength is < 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(contentLength));
+            }
+
+            if (budget < 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(budget));
+            }
+
             _prefix = prefix;
+            _scratch = scratch;
             _inner = inner;
-            _remaining = contentLength;
+            _remaining = contentLength ?? 0;
+            _chunked = contentLength is null;
+            _budget = budget;
         }
 
+        public bool HasUnreadInput => _remaining > 0 || _chunked;
         public override bool CanRead => true;
         public override bool CanSeek => false;
         public override bool CanWrite => false;
@@ -834,12 +870,16 @@ internal sealed class CodexOtelLoopbackServer : IAsyncDisposable
             Memory<byte> buffer,
             CancellationToken cancellationToken = default)
         {
-            if (_remaining == 0 || buffer.Length == 0)
+            if (_chunked && _remaining == 0 && buffer.Length > 0)
+            {
+                await BeginChunkAsync(cancellationToken);
+            }
+            if (_remaining <= 0 || buffer.Length == 0)
             {
                 return 0;
             }
 
-            var requested = (int)Math.Min(buffer.Length, _remaining);
+            var requested = Math.Min(buffer.Length, _remaining);
             if (!_prefix.IsEmpty)
             {
                 var copied = Math.Min(requested, _prefix.Length);
@@ -852,12 +892,84 @@ internal sealed class CodexOtelLoopbackServer : IAsyncDisposable
             var read = await _inner.ReadAsync(buffer[..requested], cancellationToken);
             if (read == 0)
             {
-                throw new EndOfStreamException(
-                    "HTTP request body ended before Content-Length bytes were received.");
+                throw new EndOfStreamException("Truncated HTTP request body.");
             }
 
             _remaining -= read;
             return read;
+        }
+
+        // Accept bare chunk sizes only. No extensions, trailers or second request.
+        private async ValueTask BeginChunkAsync(CancellationToken token)
+        {
+            if (_afterChunk)
+            {
+                await RequireCrlfAsync(token);
+            }
+
+            ulong size = 0;
+            var digits = 0;
+            while (true)
+            {
+                var next = await ReadFramingByteAsync(token);
+                if (next == '\r' && digits > 0 && await ReadFramingByteAsync(token) == '\n')
+                {
+                    break;
+                }
+                if (!Uri.IsHexDigit(next) || ++digits > 16)
+                {
+                    throw new ProtocolException(400);
+                }
+
+                if (size > (ulong.MaxValue >> 4))
+                {
+                    throw new ProtocolException(413);
+                }
+
+                size = (size << 4) | (uint)Uri.FromHex(next);
+                if (_budget < 0 || size > (ulong)int.MaxValue || size > (ulong)_budget)
+                {
+                    throw new ProtocolException(413);
+                }
+            }
+
+            if (size == 0)
+            {
+                await RequireCrlfAsync(token);
+                _chunked = false;
+            }
+            _afterChunk = true;
+            _remaining = (int)size;
+            _budget -= (int)size;
+        }
+
+        private async ValueTask RequireCrlfAsync(CancellationToken token)
+        {
+            if (await ReadFramingByteAsync(token) != '\r' || await ReadFramingByteAsync(token) != '\n')
+            {
+                throw new ProtocolException(400);
+            }
+        }
+
+        private async ValueTask<char> ReadFramingByteAsync(CancellationToken token)
+        {
+            if (--_framingBudget < 0)
+            {
+                throw new ProtocolException(413);
+            }
+            if (_prefix.IsEmpty)
+            {
+                // The original header and all previously buffered bytes have been consumed.
+                var read = await _inner.ReadAsync(_scratch, token);
+                if (read == 0)
+                {
+                    throw new EndOfStreamException("Truncated HTTP chunk framing.");
+                }
+                _prefix = _scratch[..read];
+            }
+            var value = _prefix.Span[0];
+            _prefix = _prefix[1..];
+            return (char)value;
         }
 
         public override Task<int> ReadAsync(

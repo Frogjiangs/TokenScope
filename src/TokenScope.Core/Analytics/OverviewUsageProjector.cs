@@ -101,6 +101,8 @@ internal sealed record OverviewLedger
     /// <summary>Where the stored ledger ended when this was read from it.</summary>
     internal OverviewLedgerEnd? End { get; init; }
     internal DeepSeekReading[] DeepSeek { get; init; } = [];
+    /// <summary>What Claude Code used for calls of its own. No turn of T3 has any of it.</summary>
+    internal ClaudeSideRows Side { get; init; } = ClaudeSideRows.Empty;
     public static readonly OverviewLedger Missing = new([], []);
 }
 

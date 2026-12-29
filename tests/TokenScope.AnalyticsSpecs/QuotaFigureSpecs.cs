@@ -88,9 +88,11 @@ internal static class QuotaFigureSpecs
             Check(One(B("anthropic", "p", state), new("personal", "weekly_all")) == "claude.personal.7d=60:last", $"{state}: "
                 + One(B("anthropic", "p", state), new("personal", "weekly_all")));
         Check(One(B("anthropic", "p", "active"), new("personal", "weekly_all")) == "claude.personal.7d=60:current", "A confirmed reading is not the current one.");
-        // The source itself says that this limit does not count. Nobody has to confirm anything, and nothing is left of it.
-        Check(One(B("anthropic", "p", "inactive"), new("personal", "weekly_all")) == "claude.personal.7d=60:off", "A limit that does not count: "
-            + One(B("anthropic", "p", "inactive"), new("personal", "weekly_all")));
+        // The source itself says that this limit does not count. Nobody has to confirm anything, and nothing is left of it. It says
+        // the same of a pool that has been used and only does not limit at the moment: that one has a number.
+        foreach (var (used, shown) in new[] { (0d, "100:off"), (40d, "60:current") })
+            Check(One(B("anthropic", "p", "inactive", used), new("personal", "weekly_all")) == "claude.personal.7d=" + shown, $"A limit that does not count, with {used}% used: "
+                + One(B("anthropic", "p", "inactive", used), new("personal", "weekly_all")));
         QuotaWindowStatus Codex(string? account) => new("primary", 40, 10080, Now.AddDays(2), "pro", "codex_jsonl", Now.AddMinutes(-1), Now.AddMinutes(-1),
             false, false, false, ProvenanceGrade.OfficialLive) { AccountKey = account };
         Check(Shown(QuotaFigures.Build(new([], []) { CodexWindows = [Codex(null)] }, Now)) == "openai.7d=60:last"

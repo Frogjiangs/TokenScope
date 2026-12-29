@@ -1,0 +1,26 @@
+:root{color-scheme:light dark;--bg:light-dark(#fff,#111315);--ink:light-dark(#16181b,#e8e9ea);--soft:light-dark(#5b6067,#a0a5ab);--line:light-dark(#d9dce0,#2d3135);--link:light-dark(#0b57c2,#7fb2ff);--code:light-dark(#f3f4f6,#1b1e21)}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.75 "Segoe UI","Microsoft YaHei UI","PingFang SC","Noto Sans SC",system-ui,sans-serif}
+main,footer{max-width:1080px;margin:0 auto;padding:0 24px}
+a{color:var(--link);text-underline-offset:3px}
+h1{font-size:44px;line-height:1.1;margin:72px 0 18px;letter-spacing:-.01em}
+.lead{font-size:23px;line-height:1.6;margin:0 0 26px;max-width:36em}
+.get{display:flex;flex-wrap:wrap;gap:8px 20px;align-items:center;margin:0 0 8px}
+.get a.dl{background:var(--ink);color:var(--bg);text-decoration:none;font-weight:600;padding:11px 20px;border-radius:6px}
+.small,figcaption{color:var(--soft);font-size:15px}
+figure{margin:40px 0 0}img{display:block;max-width:100%;height:auto}
+figure.wide img{width:100%;border:1px solid var(--line);border-radius:8px}figcaption{margin-top:10px}
+section{display:grid;grid-template-columns:220px minmax(0,1fr);gap:0 40px;border-top:1px solid var(--line);margin-top:56px;padding-top:26px}
+h2{font-size:20px;line-height:1.5;margin:0}
+section>div>:first-child{margin-top:0}section>div>:last-child{margin-bottom:0}
+p,ul,ol,dl{margin:0 0 16px;max-width:42em}li{margin-bottom:8px}ul,ol{padding-left:1.3em}
+.side{display:grid;grid-template-columns:minmax(0,1fr) 300px;gap:36px;align-items:start}
+.card{display:grid;grid-template-columns:340px minmax(0,1fr);gap:32px;align-items:start}
+dt{font-weight:600}dd{margin:0 0 14px;color:var(--ink)}
+.scroll{overflow-x:auto}table{border-collapse:collapse;width:100%;font-size:16px;line-height:1.6}
+th,td{text-align:left;vertical-align:top;padding:11px 20px 11px 0;border-bottom:1px solid var(--line)}thead th{padding-top:0}th{font-weight:600;color:var(--soft);font-size:15px}td:first-child{font-weight:600}
+code{font:15px/1.6 Consolas,"Cascadia Mono",monospace}pre{background:var(--code);padding:12px 16px;border-radius:6px;overflow-x:auto;margin:6px 0 16px}
+kbd{font:inherit;font-size:15px;border:1px solid var(--line);border-radius:4px;padding:0 6px}
+footer{border-top:1px solid var(--line);margin-top:64px;padding-top:22px;padding-bottom:56px;color:var(--soft);font-size:15px;display:flex;flex-wrap:wrap;gap:8px 24px}
+@media(max-width:860px){section{grid-template-columns:1fr;gap:12px}.side,.card{grid-template-columns:1fr}.card img,.side img{max-width:340px}h1{margin-top:40px;font-size:36px}.lead{font-size:20px}}
+footer p{flex-basis:100%;margin:4px 0 0;max-width:none}

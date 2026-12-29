@@ -528,7 +528,7 @@ export class Page {
     });
     const still = () => ({ dispose() {} });
     this.orchestrator = createVariantOrchestrator({ document: this.document, store: this.store, shell: { ring: () => "" }, api: null, lastReplies: this.shelf,
-      config: parseVariantConfig("?variant=v2&mix=hero:v4,quota:v3,flow:v3,anthropic:v3,google:v3&preview=0"), accountLabels: { school: "学校", personal: "个人" },
+      config: parseVariantConfig("?variant=v2&mix=hero:v4,quota:v3,flow:v3,anthropic:v3,google:v3&preview=0"), accountLabels: { school: "机构", personal: "个人" },
       heroApi: () => new Promise((resolve, reject) => this.requests.push({ resolve, reject, at: clock, sent: service.hero() })),
       format: { localZone: () => "Etc/UTC", number: String, formatTokens: String, modelSeries: model => model, formatPercent: pct, resetLabel: at => at ? "至 " + seen(at) : "未报", windowLabel: seconds => seconds === 604800 ? "7 天" : seconds === 18000 ? "5 小时" : "窗" },
       importModule: async path => path === "./shared-cards-ui.js" ? cards : path === "./shared-charts-ui.js" ? { createSyncCrosshairBus: () => ({}) }
@@ -703,13 +703,15 @@ function card(html) {
     value: pick(/balance-primary"[^>]*>([^<]*)</), sub: pick(/ts-hero-sub">([^<]*)</), second: pick(/balance-total"><span>([^<]*)</), secondValue: pick(/balance-full">([^<]*)</),
     note: pick(/ts-hero-status">([\s\S]*?)<\/p>/) };
 }
-// "7 天周窗 88% · 14:54" -> the percentage and time a conversion was made from.
-const basisOf = text => { const m = text.match(new RegExp(`(${share})(?: · (${stamp}))?\\s*$`)); return m ? { percent: m[1], time: m[2] ?? null } : { percent: null, time: null }; };
+// "7 天额度 88%", "上次估算 14:54 按 88%", on the provider pages "周窗 88% · 14:54" -> the percentage and time a conversion was made from.
+const basisOf = text => { const own = text.match(new RegExp(`(?:上次估算(?: ·)? (${stamp}) )?按 (${share})`)); if (own) return { percent: own[2], time: own[1] ?? null };
+  const m = text.match(new RegExp(`(${share})(?: · (${stamp}))?\\s*$`)); return m ? { percent: m[1], time: m[2] ?? null } : { percent: null, time: null }; };
 const tokensOf = text => { const m = text.match(/^约 (\d+)$/); return m ? Number(m[1]) : null; };
 
 // The words of a figure: "35%", "上次 35% · 14:19", "已重置，等新读数 ... 上次 35% · 14:19". After a round and in a dispute
 // the last percentage follows as `over`.
 function say(...texts) {
+  if (/已用完/.test(texts[0])) return { percent: "0%" };
   const text = texts.join(" · "), last = text.match(new RegExp(`上次 (${share}) · (${stamp})`));
   if (/已重置|来源不一致/.test(text)) return { over: last?.[1] ?? null, dispute: /来源不一致/.test(text) };
   if (last) return { percent: last[1], aged: true, time: last[2] };
@@ -724,7 +726,7 @@ export function readOverview(html) {
   const add = claim => list.push({ percent: null, time: null, aged: false, over: null, tokens: null, basis: null, ...claim });
   const fallbackCard = (place, meter, c) => {
     const tokens = tokensOf(c.value);
-    if (tokens != null) return add({ place, meter, tokens, basis: basisOf(c.pill), text: `${c.pill} | ${c.value}` });
+    if (tokens != null) return add({ place, meter, tokens, basis: basisOf(c.sub || c.pill), text: `${c.pill} | ${c.label} | ${c.value}` });
     add({ place, meter, ...say(c.value, c.second === "重置前" ? c.secondValue : ""), text: `${c.label} ${c.value} ${c.second} ${c.secondValue}` });
   };
   // OpenAI
@@ -735,8 +737,8 @@ export function readOverview(html) {
   for (const c of articles(part).map(card)) fallbackCard("总览 " + c.title, "openai/primary", c);
   // Anthropic
   part = column("anthropic");
-  const slots = [["personal", "个人"], ["school", "学校"]], windowOf = text => /5 小时/.test(text) ? "five_hour" : /7 天周窗/.test(text) ? "weekly_all" : null;
-  const rows = part.split('<div class="v4-acct-row">').slice(1).map(row => row.split('<div class="v4-col-models')[0]);
+  const slots = [["personal", "个人"], ["school", "机构"]], windowOf = text => /5 小时/.test(text) ? "five_hour" : /7 天额度/.test(text) ? "weekly_all" : null;
+  const rows = part.split(/<div class="v4-acct-row"[^>]*>/).slice(1).map(row => row.split('<div class="v4-col-models')[0]);
   const shown = {};
   for (const [i, [slot, name]] of slots.entries()) {
     const row = rows[i] ?? "", strong = words(row.match(/<strong>([^<]*)<\/strong>/)?.[1] ?? ""), pill = words(row.match(/ts-provider-pill">([^<]*)</)?.[1] ?? "");
@@ -746,20 +748,20 @@ export function readOverview(html) {
     add({ place: "总览 Claude " + name, meter: scope && slot + "/" + scope, slot, time: readTime(small), head: true, ...say(strong || small, small), text: `${strong || name} ${pill} | ${small}` });
   }
   const [opus = "", fable = ""] = articles(part);
-  const o = card(opus), tag = o.label.match(/（(个人|学校) · (.*)）$/), line = words(opus.match(/v4-peer-label">([^<]*)</)?.[1] ?? "");
+  const o = card(opus), tag = o.label.match(/（(个人|机构) · (.*)）$/), line = words(opus.match(/v4-peer-label"[^>]*>([^<]*)</)?.[1] ?? "");
   if (tag) {
     const slot = tag[1] === "个人" ? "personal" : "school";
-    add({ place: "总览 Opus", meter: slot + "/" + windowOf(tag[2]), slot, tokens: tokensOf(o.value), basis: basisOf(tag[2]), text: `${tag[0]} ${o.value}` });
+    add({ place: "总览 Opus", meter: slot + "/" + (windowOf(tag[2]) ?? shown[slot]), slot, tokens: tokensOf(o.value), basis: basisOf(o.sub || tag[2]), text: `${tag[0]} ${o.value} ${o.sub}` });
   } else {
     const slot = o.label.startsWith("个人") ? "personal" : "school";
     fallbackCard("总览 Opus", shown[slot] ? slot + "/" + shown[slot] : null, o);
     list.at(-1).slot = slot;
   }
   if (line) {
-    const val = words(opus.split("v4-peer-val")[1] ?? "").replace(/^">\s*/, ""), left = val.match(/余 约 (\d+)/);
-    const basis = basisOf(line), meter = "school/" + windowOf(line);
-    add(left ? { place: "总览 Opus 学校行", meter, slot: "school", tokens: Number(left[1]), basis, text: `${line} ${val}` }
-      : { place: "总览 Opus 学校行", meter, slot: "school", time: readTime(val), ...say(line), text: `${line} ${val}`, unnamed: true });
+    const val = words(opus.split("v4-peer-val")[1] ?? "").replace(/^">\s*/, ""), left = val.match(/余 (\d+)/);
+    const basis = basisOf(line), meter = "school/" + (windowOf(line) ?? shown.school);
+    add(left ? { place: "总览 Opus 机构行", meter, slot: "school", tokens: Number(left[1]), basis, text: `${line} ${val}` }
+      : { place: "总览 Opus 机构行", meter, slot: "school", time: readTime(val), ...say(line), text: `${line} ${val}`, unnamed: true });
   }
   const f = card(fable);
   fallbackCard("总览 Fable", shown.personal ? "personal/" + shown.personal : null, f);
@@ -769,7 +771,7 @@ export function readOverview(html) {
   head = part.split("v4-col-models")[0];
   top = words(head.match(/<strong>([^<]*)<\/strong>/)?.[1] ?? "");
   meta = words(head.match(/<\/strong><span>([^<]*)<\/span>/)?.[1] ?? "");
-  const [week, five] = ["周窗", "5 小时"].map(name => say(meta.split(name + " ")[1]?.split(" · 5 小时")[0] ?? "").percent ?? null);
+  const [week, five] = ["7 天额度", "5 小时额度"].map(name => say(meta.split(name + " ")[1]?.split(" · 5 小时")[0] ?? "").percent ?? null);
   add({ place: "总览 Google 表头", meter: week ? "google/weekly" : "google/5h", googleTime: readTime(meta), pair: { week, five }, head: true, ...say(top), text: `${top} | ${meta}` });
   for (const [i, c] of articles(part).map(card).entries()) fallbackCard("总览 Gemini " + (i ? "5 小时" : "周"), i ? "google/5h" : "google/weekly", c);
   return list;
@@ -777,7 +779,7 @@ export function readOverview(html) {
 
 // The pool rows, the meter and the model cards of one Claude account page.
 export function readClaude(html, slot) {
-  const list = [], name = slot === "school" ? "学校" : "个人";
+  const list = [], name = slot === "school" ? "机构" : "个人";
   const add = claim => list.push({ percent: null, time: null, aged: false, over: null, tokens: null, basis: null, slot, page: "claude", ...claim });
   const meter = html.split('<div class="v3-pools"')[0];
   const top = words(meter.match(/<strong>([^<]*)<\/strong>/)?.[1] ?? ""), meta = words(meter.match(/<\/strong><span>([^<]*)<\/span>/)?.[1] ?? "");
@@ -833,8 +835,8 @@ export function readPools(html) {
       const [label, ...rest] = provider === "anthropic" ? [cells[0], ...cells.slice(2)] : cells;
       const [left = "", , , , read, basis = ""] = rest;
       const meter = provider === "openai" ? "openai/primary" : provider === "google" ? (/7 天/.test(label) ? "google/weekly" : /5 小时/.test(label) ? "google/5h" : null)
-        : (/^学校/.test(label) ? "school/" : "personal/") + (/周池/.test(label) ? "weekly_all" : "five_hour");
-      return { place: `下表 ${provider} ${meter ?? label}`, meter: label === "未报告" ? null : meter, slot: provider === "anthropic" ? (/^学校/.test(label) ? "school" : "personal") : undefined,
+        : (/^机构/.test(label) ? "school/" : "personal/") + (/7 天额度/.test(label) ? "weekly_all" : "five_hour");
+      return { place: `下表 ${provider} ${meter ?? label}`, meter: label === "未报告" ? null : meter, slot: provider === "anthropic" ? (/^机构/.test(label) ? "school" : "personal") : undefined,
         percent: null, aged: false, over: null, tokens: null, basis: null, table: true, ...say(left), time: read?.match(new RegExp(stamp))?.[0] ?? null, text: `${label} | ${left} | 观测 ${read} | ${basis}` };
     });
   });

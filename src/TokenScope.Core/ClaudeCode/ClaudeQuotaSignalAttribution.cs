@@ -32,6 +32,8 @@ public sealed partial class ClaudeQuotaSignalStore
         public DateTimeOffset? ExactReset { get; init; }
         public string? Model { get; init; }
         public double? Percent { get; init; }
+        public double? Step { get; init; }
+        public string? Rounding { get; init; }
         public bool? Active { get; init; }
         public string? Status { get; init; }
     }
@@ -52,9 +54,7 @@ public sealed partial class ClaudeQuotaSignalStore
         var desktop = await ReadIdentityEvidenceAsync(read, identities, links, token);
         var owners = await ReadOwnersAsync(read, identities, token);
         var linksChanged = await AppendLinksAsync(links, now, token);
-        var timelines = await ReadIntervalsAsync(read, token);
-        var signals = await ReadSignalsAsync(read, token);
-        await AddSideCallsAsync(read, signals, token);
+        var (signals, timelines) = await ReadSignalsAsync(read, token);
         var decisions = new Dictionary<string, ClaudeSignalResolution>(StringComparer.Ordinal);
         var refusals = new Dictionary<string, List<Signal>>();
         var lookup = new Dictionary<string, HashSet<string>>();
@@ -368,13 +368,12 @@ public sealed partial class ClaudeQuotaSignalStore
         return changed;
     }
 
-    private static async Task<Dictionary<string, List<Interval>>> ReadIntervalsAsync(SqliteConnection connection, CancellationToken token)
+    private static async Task<Dictionary<string, List<Interval>>> ReadIntervalsAsync(ClaudeOverviewBook.Pass pass)
     {
         var result = new Dictionary<string, List<Interval>>();
-        await using var command = connection.CreateCommand();
-        command.CommandText = "SELECT instance,account_key,org_key,at,identities,closed FROM claude_instance_intervals ORDER BY instance,at;";
-        await using var rows = await command.ExecuteReaderAsync(token);
-        while (await rows.ReadAsync(token))
+        await using var rows = await pass.AskAsync(
+            "SELECT instance,account_key,org_key,at,identities,closed FROM claude_instance_intervals ORDER BY instance,at;");
+        while (await rows.ReadAsync(pass.Token))
         {
             var instance = rows.GetString(0);
             if (!result.TryGetValue(instance, out var anchors)) result[instance] = anchors = [];
@@ -382,65 +381,6 @@ public sealed partial class ClaudeQuotaSignalStore
                 rows.GetInt32(4) != 1, rows.GetBoolean(5)));
         }
         return result;
-    }
-
-    private static async Task<List<Signal>> ReadSignalsAsync(SqliteConnection connection, CancellationToken token)
-    {
-        var signals = new List<Signal>();
-        await using var command = connection.CreateCommand();
-        command.CommandText = """
-            SELECT o.observation_key,o.source,o.instance,o.observed_at,o.account_hash,o.org_hash,o.session_key,
-                   o.source_record_id,o.account_check,o.event_status,r.limit_scope,r.resets_at,o.event_limit_type,
-                   r.window_key,r.scope_model,r.used_percent,r.is_active,r.window_status,
-                   o.plan_type,o.rate_limit_tier,r.resets_at_raw,o.ingested_at
-            FROM cc_quota_observations o LEFT JOIN cc_quota_readings r USING(observation_key)
-            ORDER BY CASE WHEN o.source IN ('t3_provider_log','t3_seed_csv') THEN 0 ELSE 1 END,
-                     o.observed_at,o.observation_key;
-            """;
-        await using var rows = await command.ExecuteReaderAsync(token);
-        while (await rows.ReadAsync(token))
-        {
-            if (signals.Count == 0 || signals[^1].Key != rows.GetString(0))
-                signals.Add(new(rows.GetString(0), rows.GetString(1), NullableString(rows, 2),
-                    ClaudeQuotaSignalKeys.ParseTime(rows.GetString(3)), NullableString(rows, 4),
-                    NullableString(rows, 5), NullableString(rows, 6), NullableString(rows, 7),
-                    NullableString(rows, 8), NullableString(rows, 9) == "rejected", NullableString(rows, 12))
-                {
-                    Plan = NullableString(rows, 18),
-                    Tier = NullableString(rows, 19),
-                    Recorded = rows.GetString(1) == ClaudeQuotaSources.ClaudeConfigProfile
-                        ? ClaudeQuotaSignalKeys.ParseTime(rows.GetString(21)) : default
-                });
-            if (!rows.IsDBNull(10))
-                signals[^1].Windows.Add(new SignalWindow(rows.GetString(10),
-                    rows.IsDBNull(11) ? null : ClaudeQuotaSignalKeys.ParseTime(rows.GetString(11)))
-                {
-                    Key = rows.GetString(13),
-                    ExactReset = ClaudeQuotaSignalKeys.ParseResets(NullableString(rows, 20)),
-                    Model = NullableString(rows, 14),
-                    Percent = rows.IsDBNull(15) ? null : rows.GetDouble(15),
-                    Active = rows.IsDBNull(16) ? null : rows.GetBoolean(16),
-                    Status = NullableString(rows, 17)
-                });
-        }
-        return signals;
-    }
-
-    // Side calls stay in their native table. Only their time, session and root
-    // label enter the attribution check; they never become quota observations.
-    private static async Task AddSideCallsAsync(SqliteConnection connection, List<Signal> signals, CancellationToken token)
-    {
-        if (!await TableExistsAsync(connection, "cc_side_calls", token)) return;
-        await using var command = connection.CreateCommand();
-        command.CommandText = "SELECT call_key, session_key, root_kind, observed_at FROM cc_side_calls;";
-        await using var rows = await command.ExecuteReaderAsync(token);
-        while (await rows.ReadAsync(token))
-        {
-            var root = rows.GetString(2);
-            signals.Add(new(rows.GetString(0), ClaudeQuotaSources.SideCall,
-                root.StartsWith("t3:", StringComparison.Ordinal) ? root[3..] : null,
-                ClaudeQuotaSignalKeys.ParseTime(rows.GetString(3)), null, null, rows.GetString(1), null, null, false, null));
-        }
     }
 
     // Require a single native principal, an actual segment start (never

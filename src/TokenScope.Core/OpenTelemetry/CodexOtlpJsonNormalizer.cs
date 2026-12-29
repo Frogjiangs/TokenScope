@@ -184,7 +184,7 @@ public sealed class CodexOtlpJsonNormalizer
         }
     }
 
-    private RecordOutcome TryNormalizeRecord(JsonElement record)
+    internal RecordOutcome TryNormalizeRecord(JsonElement record)
     {
         if (record.ValueKind != JsonValueKind.Object
             || !record.TryGetProperty("attributes", out var attributesElement))
@@ -725,7 +725,7 @@ public sealed class CodexOtlpJsonNormalizer
             0);
     }
 
-    private enum RecordState
+    internal enum RecordState
     {
         Accepted,
         Ignored,
@@ -733,7 +733,7 @@ public sealed class CodexOtlpJsonNormalizer
         Malformed
     }
 
-    private sealed record RecordOutcome(RecordState State, CodexOtelEvent? Event)
+    internal sealed record RecordOutcome(RecordState State, CodexOtelEvent? Event)
     {
         public static RecordOutcome Malformed { get; } = new(RecordState.Malformed, null);
         public static RecordOutcome Ignored { get; } = new(RecordState.Ignored, null);

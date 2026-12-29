@@ -93,8 +93,8 @@ internal static class QuotaA27Clocks
                     "Both unresolved causes must survive without a second event or a nested chain.");
                 var cases = result.Models.Single().Scenarios;
                 Require(cases.Any(s => s.Id == "unchanged") && cases.Any(s => s.Id == "recent_scale") &&
-                    cases.Any(s => s.Id == "external" && s.Label.Contains("末报余量")) &&
-                    cases.Any(s => s.Id == "capacity_drop" && s.Label.Contains("末报余量")),
+                    cases.Any(s => s.Id == "external" && s.Label.Contains("最近读数余量")) &&
+                    cases.Any(s => s.Id == "capacity_drop" && s.Label.Contains("最近读数余量")),
                     "Preserve both earlier and later conditions in the model scenarios.");
                 Require(Run(data with { Readings = [.. rows, Read(8, 40)] }, 8).Ruler.Change is
                     { Basis: "H3", RelatedChange: null }, "A recovered low removed the unrelated rise.");

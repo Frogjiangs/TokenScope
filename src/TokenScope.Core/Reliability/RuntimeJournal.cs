@@ -797,6 +797,13 @@ public sealed class RuntimeJournal
         var connection = new SqliteConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
         await SqliteSession.ConfigureAsync(connection, cancellationToken);
+        await using (var settings = connection.CreateCommand())
+        {
+            // The journal explains gaps in the ledgers, it is none itself. A
+            // power cut may take its last entries; the file stays intact.
+            settings.CommandText = "PRAGMA busy_timeout = 5000; PRAGMA synchronous = NORMAL;";
+            await settings.ExecuteNonQueryAsync(cancellationToken);
+        }
         if (!_schemaReady)
         {
             await _schemaGate.WaitAsync(cancellationToken);

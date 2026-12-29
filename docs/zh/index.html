@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TokenScope：在 Windows 托盘看 AI 编程额度</title>
+<meta name="description" content="Windows 托盘小程序，把 Codex、Claude Code、Gemini 和 DeepSeek 的剩余额度、重置时间和 Token 用量放在一处看。数据只留在本机。">
+<meta property="og:title" content="TokenScope"><meta property="og:description" content="Codex、Claude Code、Gemini、DeepSeek 的剩余额度、重置时间和 Token 用量，放在一处看。"><meta property="og:image" content="https://frogjiangs.github.io/TokenScope/assets/zh-overview-light.png">
+<link rel="stylesheet" href="../site.css">
+</head>
+<body>
+<main>
+<h1>TokenScope</h1>
+<p class="lead">Windows 托盘小程序。Codex、Claude Code、Gemini 和 DeepSeek 还剩多少额度、几点重置、今天用了多少 Token，放在一处看。</p>
+<p class="get"><!--dl--><a class="dl" href="https://github.com/Frogjiangs/TokenScope/releases/download/v6.8.0-beta.7/TokenScope-win-x64.zip">下载 6.8.0-beta.7</a><!--/dl--><span class="small">ZIP，约 12 MB，免安装。<a href="https://github.com/Frogjiangs/TokenScope/releases">各版本和更新记录</a></span></p>
+<p class="small">免费，<a href="https://github.com/Frogjiangs/TokenScope">源码在 GitHub</a>。目前是测试版。 <a href="../?lang=en" hreflang="en">English</a></p>
+<figure class="wide"><picture><source srcset="../assets/zh-overview-dark.png" media="(prefers-color-scheme:dark)"><img src="../assets/zh-overview-light.png" alt="TokenScope 总览页：四家的剩余额度、重置时间和用量" width="2880"></picture><figcaption>总览页。图里的数是模拟的。</figcaption></figure>
+
+<section><h2>平时怎么用</h2><div class="side"><div>
+<p>单击托盘图标，弹出一块小面板，看完按 <kbd>Esc</kbd> 收起。</p>
+<p>双击，在浏览器里打开完整页面：额度是怎么一点点掉下来的，哪个钟头用得最多，用在哪个模型、哪个项目上。</p>
+<p>右键，可以在屏幕边上挂一条额度条。它浮在最前面，但不抢键盘，你接着打字就行。</p></div>
+<img src="../assets/zh-quick-look-compact.png" alt="托盘小面板：每家 5 小时和 7 天额度的剩余与重置时间" width="795"></div></section>
+
+<section><h2>一张卡怎么读</h2><div class="card">
+<picture><source srcset="../assets/zh-card-dark.png" media="(prefers-color-scheme:dark)"><img src="../assets/zh-card-light.png" alt="总览上的一张模型卡" width="685"></picture>
+<dl>
+<dt>百分比和重置时间</dt><dd>官方给的，原样显示。</dd>
+<dt>约多少 Token</dt><dd>TokenScope 估的：剩下的额度全拿来跑这个模型，大概还能跑多少。两个模型共用一份额度时，两张卡上的数不能相加。</dd>
+<dt>整轮</dt><dd>从 100% 用到 0%，大概一共能跑多少。</dd>
+<dt>余几美元</dt><dd>按官方 API 标价折算的，用来比较，不是账单。</dd>
+<dt>“上次”</dt><dd>官方读数超过 15 分钟没更新。这之后本机又用掉的，会从剩余里扣掉，旁边写明扣了多少。</dd>
+</dl></div></section>
+
+<section><h2>哪些准，哪些是估的</h2><div>
+<div class="scroll"><table><thead><tr><th>数字</th><th>从哪来</th><th>准不准</th></tr></thead><tbody>
+<tr><td>剩余百分比、重置时间</td><td>各家客户端存在本机的官方读数</td><td>和官方一样。客户端不更新，它也不会更新，会标出是几点的读数。</td></tr>
+<tr><td>用了多少 Token</td><td>客户端写在本机的日志，逐条去重后相加</td><td>拿一整天的原始日志重数过一遍，两边都有的记录，Token 全部相同。</td></tr>
+<tr><td>剩余美元</td><td>看额度每掉 1%，本机用掉了多少钱</td><td>一半的时候误差在 4% 到 8% 以内。</td></tr>
+<tr><td>剩余 Token</td><td>把剩余美元按最近的用法折成 Token</td><td>只当大概。误差的中位数：OpenAI 9%，Google 20%，Claude 26% 到 41%。偶尔会差一半以上。</td></tr>
+</tbody></table></div>
+<p class="small" style="margin-top:14px">后两行的误差，是拿一台电脑两周的真实使用算的：当时估的数，对照后来官方额度实际掉了多少。你的用法不同，误差也会不同。</p></div></section>
+
+<section><h2>认得哪些工具</h2><div>
+<div class="scroll"><table><thead><tr><th>工具</th><th>剩余额度</th><th>用量</th></tr></thead><tbody>
+<tr><td>Codex（OpenAI）</td><td>5 小时、7 天，看你的套餐有哪几种</td><td>有，能看到每个项目、任务和子代理</td></tr>
+<tr><td>Claude Code（Anthropic）</td><td>5 小时、7 天、单个模型的专用额度；多个账号分开算</td><td>有，包括它在后台搜索、抓网页、压缩对话用掉的</td></tr>
+<tr><td>Antigravity（Google）</td><td>5 小时、7 天，要装 T3 Code，读数由它来取</td><td>有</td></tr>
+<tr><td>DeepSeek</td><td>没有</td><td>有，走 Ollama、OpenCode 或 Claude Code 的都算</td></tr>
+<tr><td>Gemini CLI、OpenCode、Cursor、Cline、Roo Code、Continue、Goose、Aider</td><td>没有</td><td>有。Aider 只能估，还要先登记项目目录</td></tr>
+</tbody></table></div></div></section>
+
+<section><h2>做不到的</h2><div><ul>
+<li>只有 Windows 版。</li>
+<li>网页版 ChatGPT、claude.ai 里聊掉的 Token 看不到。它们和编程工具共用额度时，你只会看到百分比往下掉。</li>
+<li>刚装上时没有“约多少 Token”。要等额度先掉几个百分点，才有东西可算。</li>
+<li>不告诉你几点会用完，只告诉你现在剩多少。</li>
+<li>不会自己更新，新版本要回来下载。</li>
+</ul></div></section>
+
+<section><h2>安装</h2><div><ol>
+<li>装 <a href="https://dotnet.microsoft.com/zh-cn/download/dotnet/8.0">.NET 8</a> 的 ASP.NET Core 运行时和桌面运行时（x64）。用 winget 的话：<pre><code>winget install Microsoft.DotNet.AspNetCore.8 Microsoft.DotNet.DesktopRuntime.8</code></pre></li>
+<li>下载 ZIP，整个解压到一个文件夹。</li>
+<li>运行 <code>TokenScope.exe</code>，图标会出现在托盘里。</li></ol>
+<p>程序还没有代码签名，第一次打开时 Windows 可能提示“未知发布者”。想先核对文件，用下面这行算出 SHA-256，和发布页上的 <code>SHA256SUMS.txt</code> 比：</p>
+<pre><code>Get-FileHash .\下载的文件.zip</code></pre>
+<p>需要 Windows 10 2004 或更新的版本，64 位。</p></div></section>
+
+<section><h2>你的数据</h2><div>
+<p>都在本机的 <code>%LOCALAPPDATA%\TokenScope</code> 里。默认记用量、模型、时间、项目路径和任务标题，不存你的提问和模型的回答。</p>
+<p>程序自己不联网，没有统计，也没有上传。刷新 OpenAI 额度时，它会叫本机的 Codex 客户端去问官方，和你自己打开 Codex 是一回事。</p>
+<p>页面只开在 <code>127.0.0.1</code> 上，别的电脑打不开。</p></div></section>
+</main>
+<footer><a href="https://github.com/Frogjiangs/TokenScope/releases">更新记录</a><a href="https://github.com/Frogjiangs/TokenScope/issues">报告问题</a><a href="https://github.com/Frogjiangs/TokenScope/blob/main/PRIVACY.md">隐私</a><span>Apache-2.0</span><p>独立的个人项目，和 OpenAI、Anthropic、Google、DeepSeek 没有关系，产品名归各自的公司。</p></footer>
+</body></html>

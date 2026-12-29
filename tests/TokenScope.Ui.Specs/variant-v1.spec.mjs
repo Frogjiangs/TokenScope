@@ -172,7 +172,7 @@ function context(extra = {}) {
     rangeState: { quotaDays: 1, quotaHeader: header, quotaData: [], flowKey: "1h", flowHeader: header, flowData: [] },
     schemeB: { header, activeAccount: "school", accounts: [school, personal] },
     agObs: { header, overviewHeader: header, instances: [], pools: [], flow: [], usage: [] },
-    accountLabels: { school: "学校", personal: "个人" },
+    accountLabels: { school: "机构", personal: "个人" },
     cards,
     format,
     store: { fence: () => fence },
@@ -366,14 +366,14 @@ test("W4 keeps both resets selectable four minutes apart even when one has no va
   const node = f.render("ov-r2a");
   const markers = node.all(".quota-reset-marker");
   assert.equal(markers.length, 1);
-  assert.match(markers[0].getAttribute("aria-label"), /OpenAI.*学校/);
+  assert.match(markers[0].getAttribute("aria-label"), /OpenAI.*机构/);
   const chart = frame(node);
   chart.focus();
   fire(chart, "keydown", { key: "Home" });
   fire(chart, "keydown", { key: "ArrowRight" });
   assert.match(chart.getAttribute("aria-valuetext"), /15:00.*OpenAI[^；]*暂无 · 重置/);
   fire(chart, "keydown", { key: "ArrowRight" });
-  assert.match(chart.getAttribute("aria-valuetext"), /15:04.*学校[^；]*100% · 重置/);
+  assert.match(chart.getAttribute("aria-valuetext"), /15:04.*机构[^；]*100% · 重置/);
   assert.match(chart.getAttribute("aria-valuetext"), /OpenAI[^；]*暂无；/);
 });
 
@@ -921,7 +921,7 @@ test("Google keeps the real 3600s interval and displays a horizontal hour with a
   const stroke = node.querySelector(".line-path").getAttribute("d");
   assert.match(stroke, /^M0\.00,\d+\.\d+ H\d+\.\d+$/);
   assert.equal(Number(stroke.split(" H")[1]), width);
-  assert.match(legend(node), /60 分钟桶/);
+  assert.match(legend(node), /每点 60 分钟/);
   fire(frame(node), "pointerup", { clientX: 310, pointerType: "touch" });
   assert.match(node.querySelector(".plot-readout").textContent, /135 · 15:00–16:00/);
   assert.doesNotMatch(node.querySelector(".plot-readout").textContent, /234/);
@@ -1113,8 +1113,8 @@ test("Anthropic keeps the school/personal card grouping, pool names and separate
   assert.deepEqual(right.querySelector(".v1-components").all("dd").map(node => node.textContent), ["81", "29"]);
   f.render("ov-r2a");
   const lines = f.options().series.filter(item => item.provider === "anthropic");
-  assert.deepEqual(lines.map(item => item.label), ["学校 · 5 小时会话池", "学校 · 7 天全模型池",
-    "学校 · 7 天 OAuth 应用池", "个人 · 5 小时会话池", "个人 · 7 天 Fable 池"]);
+  assert.deepEqual(lines.map(item => item.label), ["机构 · 5 小时会话池", "机构 · 7 天全模型池",
+    "机构 · 7 天 OAuth 应用池", "个人 · 5 小时会话池", "个人 · 7 天 Fable 池"]);
   assert.deepEqual([lines[0].dash, lines[3].dash], ["", ""]);
   assert.equal(lines[0].color, "var(--v1-anthropic)");
   assert.equal(lines[3].color, "var(--v1-anthropic-personal)");

@@ -145,7 +145,7 @@ internal static class CodexResetComparisonSpecs
         }
 
         public Task<IReadOnlyList<QuotaWindowStatus>> WindowsAsync(DateTimeOffset now) =>
-            (Task<IReadOnlyList<QuotaWindowStatus>>)Read.Invoke(null, [_reader, "codex", now, CancellationToken.None])!;
+            (Task<IReadOnlyList<QuotaWindowStatus>>)Read.Invoke(null, [_reader, "codex", now, CancellationToken.None, false])!;
 
         public async Task<bool> CountsAsync(Reading r) =>
             await TextAsync("SELECT admission_state FROM quota_sample_admissions WHERE event_key = $key", r.Key) == "accepted";

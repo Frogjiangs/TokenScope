@@ -96,7 +96,7 @@ public static class ClaudeQuotaSignalReader
                 return new ClaudeQuotaAccountView(
                     hash,
                     labels.Where(label => ClaudeQuotaSignalKeys.NormalizeAccountHash(label.Key) == hash)
-                        .Select(label => label.Value).FirstOrDefault(value => value is "school" or "personal" or "学校" or "个人"),
+                        .Select(label => label.Value).FirstOrDefault(value => value is "school" or "personal" or "机构" or "个人"),
                     own.Select(static config => config.PlanType).Where(static value => value is not null)
                         .Select(static value => value!).Distinct(StringComparer.Ordinal).ToArray(),
                     own.Select(static config => config.RateLimitTier).Where(static value => value is not null)

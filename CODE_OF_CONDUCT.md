@@ -34,7 +34,7 @@ This Code of Conduct applies within all project spaces and when an individual of
 
 ## Enforcement
 
-Report abusive behavior through the moderation tools on the relevant GitHub comment or conversation. If you cannot reach a maintainer privately, open an issue requesting private contact. Keep names, screenshots and incident details out of that public request.
+Instances of abusive, harassing, or otherwise unacceptable behavior may be reported through the repository's moderation tools. If no private moderation channel is available, open a minimal issue requesting private contact and do not include sensitive details.
 
 All complaints will be reviewed and investigated promptly and fairly. Maintainers must respect the privacy and security of the reporter.
 
@@ -49,4 +49,4 @@ Maintainers will follow these Community Impact Guidelines:
 
 ## Attribution
 
-This Code of Conduct is adapted from the [Contributor Covenant, version 2.1](https://www.contributor-covenant.org/version/2/1/code_of_conduct/).
+This Code of Conduct is adapted from the [Contributor Covenant, version 2.1](https://www.contributor-covenant.org/version/2/1/code_of_conduct.html).

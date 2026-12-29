@@ -7,6 +7,12 @@ public sealed partial class LocalDashboardHost
 {
     private Task<DashboardPageFiles?>? _pageFiles;
 
+    /// <summary>
+    /// The language of a page in a browser where none was chosen: "en", "auto" for that of the browser, anything else
+    /// for Chinese. Asked with every page.
+    /// </summary>
+    public Func<string?>? DefaultPageLanguage { get; set; }
+
     /// <summary>The build of the page this service answers with; null until its files are read.</summary>
     private string? PageVersion => _pageFiles is { IsCompletedSuccessfully: true } files ? files.Result?.Version : null;
 
@@ -37,7 +43,7 @@ public sealed partial class LocalDashboardHost
                 // The plain file handler reads the page from disk and reports its own failure.
             }
 
-            if (files is not null && await files.TryServeAsync(context))
+            if (files is not null && await files.TryServeAsync(context, DefaultPageLanguage?.Invoke()))
             {
                 return;
             }

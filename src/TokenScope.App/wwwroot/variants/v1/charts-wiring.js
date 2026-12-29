@@ -13,7 +13,7 @@ const providerFor = { an: "anthropic", gg: "google" };
 const names = { openai: "OpenAI", anthropic: "Anthropic", google: "Google", deepseek: "DeepSeek" };
 const quotaProviders = ["openai", "anthropic", "google"];
 const flowProviders = [...quotaProviders, "deepseek"];
-const accountName = { school: "学校", personal: "个人" };
+const accountName = { school: "机构", personal: "个人" };
 const seriesColor = (provider, slot) => provider === "anthropic" && slot === "personal"
   ? "var(--v1-anthropic-personal)" : "var(--v1-" + provider + ")";
 const windowDash = seconds => seconds === 18000 ? "" : seconds === 604800 ? "10 4" : "3 3";

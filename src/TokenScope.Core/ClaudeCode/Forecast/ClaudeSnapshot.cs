@@ -2,7 +2,8 @@ namespace TokenScope.Core.ClaudeCode.Forecast;
 
 internal sealed record ClaudeActor(string Instance, string Account, string Org, DateTimeOffset Since,
     DateTimeOffset Visible, string LoginKey, DateTimeOffset LoginRecordedAt,
-    string? Plan = null, string? Tier = null, string? Regime = null, string? Profile = null)
+    string? Plan = null, string? Tier = null, string? Regime = null, string? Profile = null,
+    bool PlanAmbiguous = false)
 {
     public bool Owns(string? a, string? o) => a == Account && o == Org;
     public bool Same(ClaudeActor? other) => other is not null && Owns(other.Account, other.Org)
@@ -36,6 +37,7 @@ internal sealed class ClaudeSnapshot
     internal readonly ClaudeObservation[] Observations;
     internal readonly ClaudeMeterEvidence[] Evidence;
     internal readonly ClaudeSideFact[] Side;
+    internal readonly ClaudePlanFact[] VisibleProfiles;
     internal readonly Dictionary<string, object> Bridges = new(StringComparer.Ordinal);
     internal readonly List<ClaudeReadingFact> Quarantined = [];
     private readonly ClaudeLogins _logins;
@@ -48,21 +50,77 @@ internal sealed class ClaudeSnapshot
         Input = input;
         T = input.GeneratedAt.ToUniversalTime();
         K = (input.Live && input.RecordedThrough > T ? T : input.RecordedThrough.ToUniversalTime());
+        VisibleProfiles = Latest(input.Profiles.Where(x => x.At <= T && x.RecordedAt <= K), x => x.Key, x => x.RecordedAt).ToArray();
         _logins = logins ?? new(Latest(input.Links.Where(x => x.At <= T && x.RecordedAt <= K), x => x.Key, x => x.RecordedAt),
-            Latest(input.Profiles.Where(x => x.At <= T && x.RecordedAt <= K), x => x.Key, x => x.RecordedAt));
+            VisibleProfiles);
         _prices = input.Prices.Where(x => x.EffectiveAt <= T && x.RecordedAt <= K)
             .GroupBy(x => (x.Model, x.Tier)).ToDictionary(g => g.Key, g => g.GroupBy(x => x.EffectiveAt)
                 .OrderByDescending(period => period.Key).Select(VisibleQuote).ToArray());
         People = PeopleAt(T);
-        var decisions = input.Decisions.Where(d => d.DecidedAt <= K && d.RecordedAt <= K)
-            .ToLookup(d => d.ChargeKey, StringComparer.Ordinal);
-        var calls = new List<ClaudeCharge>();
-        foreach (var g in input.Calls.Where(x => x.At <= T && x.RecordedAt <= K).GroupBy(x => x.Key, StringComparer.Ordinal))
+        var decisionMap = new Dictionary<string, object>(input.Decisions.Count, StringComparer.Ordinal);
+        foreach (var d in input.Decisions)
         {
-            token.ThrowIfCancellationRequested();
-            calls.Add(Materialize(g, decisions[g.Key]));
+            if (!(d.DecidedAt <= K && d.RecordedAt <= K)) continue;
+            if (!decisionMap.TryGetValue(d.ChargeKey, out var existing))
+                decisionMap[d.ChargeKey] = d;
+            else if (existing is ClaudeDecisionFact single)
+                decisionMap[d.ChargeKey] = new List<ClaudeDecisionFact>(2) { single, d };
+            else
+                ((List<ClaudeDecisionFact>)existing).Add(d);
         }
-        Calls = calls.OrderBy(x => x.At).ThenBy(x => x.Key, StringComparer.Ordinal).ToArray();
+
+        var callGroups = new Dictionary<string, object>(input.Calls.Count, StringComparer.Ordinal);
+        var callOrder = new List<string>(input.Calls.Count);
+        foreach (var x in input.Calls)
+        {
+            if (!(x.At <= T && x.RecordedAt <= K)) continue;
+            if (!callGroups.TryGetValue(x.Key, out var existing))
+            {
+                callGroups[x.Key] = x;
+                callOrder.Add(x.Key);
+            }
+            else if (existing is ClaudeUsageFact single)
+                callGroups[x.Key] = new List<ClaudeUsageFact>(2) { single, x };
+            else
+                ((List<ClaudeUsageFact>)existing).Add(x);
+        }
+
+        var calls = new List<ClaudeCharge>(callOrder.Count);
+        bool callsSorted = true;
+        for (int ci = 0; ci < callOrder.Count; ci++)
+        {
+            if ((ci & 1023) == 0) token.ThrowIfCancellationRequested();
+            var key = callOrder[ci];
+            var rawCall = callGroups[key];
+            decisionMap.TryGetValue(key, out var rawDec);
+            ClaudeCharge charge;
+            if (rawCall is ClaudeUsageFact singleCall && rawDec is not List<ClaudeDecisionFact>)
+            {
+                charge = MaterializeSingle(singleCall, rawDec as ClaudeDecisionFact);
+            }
+            else
+            {
+                IEnumerable<ClaudeUsageFact> g = rawCall is ClaudeUsageFact s ? [s] : (List<ClaudeUsageFact>)rawCall;
+                IEnumerable<ClaudeDecisionFact> decs = rawDec is null ? []
+                    : rawDec is ClaudeDecisionFact sd ? [sd] : (List<ClaudeDecisionFact>)rawDec;
+                charge = Materialize(g, decs);
+            }
+            if (callsSorted && calls.Count > 0)
+            {
+                var prev = calls[^1];
+                int cmp = prev.At.CompareTo(charge.At);
+                if (cmp > 0 || (cmp == 0 && string.CompareOrdinal(prev.Key, charge.Key) > 0))
+                    callsSorted = false;
+            }
+            calls.Add(charge);
+        }
+        if (!callsSorted)
+            calls.Sort(static (a, b) =>
+            {
+                int cmp = a.At.CompareTo(b.At);
+                return cmp != 0 ? cmp : string.CompareOrdinal(a.Key, b.Key);
+            });
+        Calls = [.. calls];
         var observations = new List<ClaudeObservation>();
         foreach (var group in input.Readings.Where(x => x.At <= T && x.RecordedAt <= K && !Future(x.ProofVisibleAt))
             .GroupBy(x => x.Key, StringComparer.Ordinal))
@@ -174,6 +232,50 @@ internal sealed class ClaudeSnapshot
 
     internal static bool IsDesktop(string source) => source is "S3" or ClaudeQuotaSources.DesktopPlanHistory;
     internal static bool IsConfig(string source) => source is "S2" or ClaudeQuotaSources.ClaudeConfigCache;
+
+    // Zero-LINQ fast path for single-revision, 0-or-1-decision charges (99%+ of real-ledger rows).
+    // Strictly matches Materialize(IEnumerable, IEnumerable) on every field and branch.
+    private ClaudeCharge MaterializeSingle(ClaudeUsageFact row, ClaudeDecisionFact? dec)
+    {
+        bool complete = (row.OwnerKey is null || row.OwnerRecordedAt.HasValue)
+            && !Future(row.OwnerRecordedAt) && !Future(row.ProofVisibleAt)
+            && !Future(row.PaymentRecordedAt) && !Future(row.SettlementRecordedAt)
+            && (row.DecisionRevision is null || (dec is not null && dec.Revision == row.DecisionRevision));
+        bool pending = !complete;
+        ClaudeDecisionFact? decision = dec is not null && (row.DecisionRevision is null || dec.Revision == row.DecisionRevision.Value)
+            ? dec : null;
+        var account = decision?.AccountKey;
+        var link = _logins.At(row.Instance, row.At);
+        var org = !pending && row.AccountKey == account && row.OrgKey is not null &&
+            link?.Owns(account, row.OrgKey) == true ? row.OrgKey : null;
+        var visible = pending
+            ? row.RecordedAt!.Value
+            : Max(row.RecordedAt!.Value, row.OwnerRecordedAt, row.ProofVisibleAt,
+                row.PaymentRecordedAt, row.SettlementRecordedAt);
+        visible = Max(visible, decision?.DecidedAt, decision?.RecordedAt, org is null ? null : link?.Visible);
+
+        string cash;
+        ClaudeDeclaration[] claims;
+        if (pending || (row.Billing is null && row.Route is null && row.IsUsingOverage != true && row.BilledLimits is null))
+        {
+            var a = pending ? row.At : (row.SettledAt ?? row.Earliest ?? row.At);
+            DateTimeOffset? b = pending ? null : (row.SettledAt ?? row.Latest);
+            cash = "unknown_route";
+            claims = [new("credits", "credits", null, a, b), new("plan", "plan", null, a, b)];
+        }
+        else
+        {
+            (cash, claims) = Declarations([row]);
+        }
+
+        var quote = QuoteAt(row.Model, row.Tier, row.At, row.Parts);
+        var tariff = quote?.Rate;
+        var issue = tariff is not null ? null :
+            row.Tier is not ("standard" or "fast") ? "unknown_tier" : "unpriced";
+        return new(row, account, org,
+            org is null ? null : link, decision, Max(visible, quote?.Recorded), claims, cash, tariff,
+            tariff is null ? null : Cost(tariff, row.Parts), issue, false);
+    }
 
     internal ClaudeCharge Materialize(IEnumerable<ClaudeUsageFact> group, IEnumerable<ClaudeDecisionFact> decisions)
     {

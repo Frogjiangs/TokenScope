@@ -31,7 +31,7 @@ assert.match(baseline,/剩余 94.9%/);
 assert.match(baseline,/整轮 100% · 已用 5.1%/);
 assert.match(baseline,/剩余 0%/);
 assert.match(baseline,/剩余 100%/);
-assert.match(baseline,/Example 周池/);
+assert.match(baseline,/Example 7 天额度/);
 assert.match(baseline,/此池未生效/);
 assert.ok(baseline.indexOf("&lt;a&gt;") < baseline.indexOf("&lt;b&gt;"));
 assert.doesNotMatch(baseline,/本窗构成|质量|吞吐|时长|预测|晋升|消耗速度|小时后/);

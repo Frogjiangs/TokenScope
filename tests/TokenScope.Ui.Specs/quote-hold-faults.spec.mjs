@@ -47,15 +47,15 @@ test("the reply that follows a reset does not bring the percentage before it bac
   const page = open(t), reset = start + 2 * minute;
   const rows = [claudeRow("school", "five_hour", 23, start, reset), codex(23, start, reset)];
   const reply = { openai: priced(23, start, reset, 4905), anthropic: { accounts: [account("school", "five_hour", 23, start, reset, 4905)] } };
-  assert.match(page.draw("anthropic", { rows, reply }), /学校 23%/);
+  assert.match(page.draw("anthropic", { rows, reply }), /机构 23%/);
   assert.match(page.draw("openai"), /官方剩余 23%/);
   page.wait(2 * minute);
   const none = { remainingPercent: null, observedAt: null, resetsAt: null, models: [] }, lastObservation = { observedAt: iso(start), remainingPercent: 23 };
   for (const news of [{}, { rows }, { reply: { openai: { ...none, lastObservation },
     anthropic: { accounts: [{ slot: "school", windowScope: "", windowLabel: "", ...none, lastObservation: { ...lastObservation, windowScope: "five_hour" } }] } } }]) {
-    assert.match(page.draw("anthropic", news), /学校 已重置，等新读数 · 上次 23% · 12:58/);
+    assert.match(page.draw("anthropic", news), /机构 已重置，等新读数 · 上次 23% · 12:58/);
     assert.match(page.draw("openai"), /已重置，等新读数.*上次 23% · 12:58/);
-    assert.doesNotMatch(page.draw("anthropic") + page.draw("openai"), /学校 23%|官方剩余 23%|4905/);
+    assert.doesNotMatch(page.draw("anthropic") + page.draw("openai"), /机构 23%|官方剩余 23%|4905/);
   }
 });
 
@@ -64,8 +64,8 @@ test("Claude: a session that ends together with the week is not given the name a
   page.draw("anthropic", { rows: [week], reply: { anthropic: { accounts: [account("personal", "weekly_all", 88, start, reset, 4905)] } } });
   page.wait(minute);
   const text = page.draw("anthropic", { rows: [week, claudeRow("personal", "five_hour", 60, start + minute, reset)] });
-  assert.match(text, /个人 60% 5 小时/);
-  assert.doesNotMatch(text, /个人 60% 7 天周窗|4905/);
+  assert.match(text, /个人 60% 5 小时额度/);
+  assert.doesNotMatch(text, /个人 60% 7 天额度|4905/);
 });
 
 test("Claude: a session in dispute without any number leaves the week on screen, also when its time runs out", t => {
@@ -80,8 +80,8 @@ test("Opus card: the second account's old reading says that it is one", t => {
   const page = open(t), reset = start + 122 * minute;
   const rows = [claudeRow("personal", "weekly_all", 88, start, reset + 48 * 60 * minute), claudeRow("school", "five_hour", 84, start, reset)];
   const accounts = [account("personal", "weekly_all", 88, start, reset + 48 * 60 * minute, 4905), account("school", "five_hour", 84, start, reset, 770)];
-  assert.match(page.draw("anthropic", { rows, reply: { anthropic: { accounts } } }), /学校 · 5 小时 84% 余 约? ?770/);
+  assert.match(page.draw("anthropic", { rows, reply: { anthropic: { accounts } } }), /机构 · 按 84% 估算 余 约? ?770/);
   page.wait(16 * minute);
   const fresh = claudeRow("personal", "weekly_all", 87, start + 15 * minute, reset + 48 * 60 * minute);
-  assert.match(page.draw("anthropic", { rows: [fresh, rows[1]] }), /学校 · 5 小时 84% · 12:58 余 约? ?770/);
+  assert.match(page.draw("anthropic", { rows: [fresh, rows[1]] }), /机构 · 上次估算 · 12:58 按 84% 余 约? ?770/);
 });

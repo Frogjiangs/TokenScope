@@ -37,13 +37,15 @@ public sealed partial class TelemetryRepository
     }
 
     private static async Task ResolveLiveQuotaIdentitiesAsync(SqliteCommand command,
-        List<QuotaSampleCandidate> candidates, DateTimeOffset now, CancellationToken token)
+        List<QuotaSampleCandidate> candidates, DateTimeOffset now, bool lastOwners, CancellationToken token)
     {
         if (await QuotaObservationLayoutAsync(command, token) is not { } packed) return;
         for (var i = 0; i < candidates.Count; i++)
         {
             var sample = candidates[i];
-            if (sample.Provenance != ProvenanceGrade.OfficialLive || IsStale(sample, now)
+            // What was current when its window was read last still says whose that reading is.
+            var at = lastOwners ? candidates.Where(c => c.WindowName == sample.WindowName).Max(c => c.FetchedAt) : now;
+            if (sample.Provenance != ProvenanceGrade.OfficialLive || IsStale(sample, at)
                 || sample.FetchedAt != sample.ObservedAt || sample.FetchedAt > now
                 || sample.WindowName is not ("primary" or "secondary")
                 || sample.WindowMinutes is not > 0 || sample.ResetsAt is null

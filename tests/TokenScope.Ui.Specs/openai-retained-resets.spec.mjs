@@ -189,7 +189,10 @@ for (const outsideA of [false, true]) {
   test(`an overlapping run cannot withdraw the earlier run's reset (${outsideA ? "A outside" : "only B"})`, () => {
     const { history, packet, low, later } = overlappingRuns();
     if (outsideA) packet.accountRuns.push(run("A", 1462, 1462));
-    assert.deepEqual(quotaHistoryForAccount(packet, "B", { start: noon, end: noon + 86400000 }).points, []);
+    // The bounds govern reset recovery. Keep unclaimed edge samples, but
+    // never connect across B's run or show a sample later claimed by A.
+    assert.deepEqual(quotaHistoryForAccount(packet, "B", { start: noon, end: noon + 86400000 }).points,
+      outsideA ? [sample(-6)] : [sample(-6), { ...sample(1462), breakBefore: true }]);
     const partial = quotaHistoryReviser(packet, "B");
     const full = quotaHistoryReviser({ ...packet, windowStart: at(-10), points: [sample(-10), sample(1462)] }, "B");
     for (const saved of [history, { ...history, accountRuns: history.accountRuns.map(({ resetTimes, ...r }) => r) }]) {
@@ -293,7 +296,8 @@ test("only B is named in the sampled series and its other login cannot keep a wi
   const [own, other] = packet.accountRuns;
   for (const accountRuns of [[own], [own, { ...other, seriesKey: "other" }]]) {
     const fresh = { ...packet, accountRuns };
-    assert.deepEqual(quotaHistoryForAccount(fresh, "B", { end: noon - 30 * 60000 }).points, []);
+    assert.deepEqual(quotaHistoryForAccount(fresh, "B", { end: noon - 30 * 60000 }).points,
+      [sample(-60), sample(-26), { ...sample(-2), breakBefore: true }]);
     const revise = quotaHistoryReviser(fresh, "B");
     assert.ok(revise);
     const result = revise(history);
@@ -420,7 +424,8 @@ for (const layout of ["A", "AB", "B", "B-no-left"]) {
         const revise = quotaHistoryReviser(fresh, "B");
         const result = revise ? revise(stored) : stored;
         assert.equal(countAt(result, 0), full ? "0/1" : "1/0", `${layout} ${format} full=${full}`);
-        assert.deepEqual(result.points, saved.points);
+        const rightClaim = layout === "A" || layout === "AB";
+        assert.deepEqual(result.points, rightClaim ? saved.points.filter(p => p.observedAt <= stamp(end)) : saved.points);
         if (revise) assert.equal(revise(result), result);
       }
     });
@@ -447,7 +452,9 @@ for (const format of ["rows", "columns"]) {
       ]);
       const kept = quotaHistoryReviser(partial, "B")(stored);
       assert.equal(countAt(kept, 0), "1/0");
-      assert.equal(kept, stored);
+      if (rightA) {
+        assert.deepEqual(kept, { ...stored, points: stored.points.filter(p => p.observedAt < stamp(1462)) });
+      } else assert.equal(kept, stored);
     }
     // Forward rolling window at T+643 (windowStart=-17, first=-15) still covers (-15, 1461]
     // without moving windowStart backwards to -658, so it must withdraw cleanly.

@@ -7,6 +7,7 @@
   <title>TokenScope · 本机模型用量</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <script src="/first-reads.js" async fetchpriority="high"></script>
+  <script src="/i18n.js"></script>
   <link rel="stylesheet" href="/styles.css?v=glance4">
   <link rel="stylesheet" href="/providers.css?v=glance5">
   <link rel="stylesheet" href="/deepseek.css?v=2">
@@ -20,10 +21,6 @@
   <link rel="stylesheet" href="/variants/v4/variant.css?v=a55">
   <link rel="stylesheet" href="/quick-look.css?v=1">
   <link rel="stylesheet" href="/i18n.css">
-  <script src="/i18n-dict-core.js"></script>
-  <script src="/i18n-dict-providers.js"></script>
-  <script src="/i18n-dict-dev.js"></script>
-  <script src="/i18n.js"></script>
   <!-- Every module that the opening overview imports. Named here they are asked for together; found one import
        after another, each round waits for a free connection behind the first data requests. -->
   <link rel="modulepreload" href="/app.js?v=shell1">
@@ -48,6 +45,7 @@
   <link rel="modulepreload" href="/glance-shell.js">
   <link rel="modulepreload" href="/preview-bar.js">
   <link rel="modulepreload" href="/quota-figures.js">
+  <link rel="modulepreload" href="/unified-forecast.js">
   <link rel="modulepreload" href="/quote-hold.js">
   <link rel="modulepreload" href="/last-parts.js">
   <link rel="modulepreload" href="/usage-hold.js">
@@ -210,7 +208,7 @@
       <section id="ov-r2a" class="card glance-slot" data-slot="r2a" aria-labelledby="ov-r2a-h" aria-busy="true">
         <div class="card-head"><h2 id="ov-r2a-h">额度消耗与重置历史</h2></div>
         <div class="glance-plot" tabindex="0" data-live aria-label="三家额度剩余比例，左右键逐点，上下键换线，PageUp/PageDown 跳 10 个，Home/End 到首尾，Esc 恢复摘要"></div>
-        <div id="ov-quota-reading-dock" class="chart-context"><p class="glance-caption" data-live>正在读取近 1 天额度历史</p><div id="ov-r2a-readout" class="plot-readout quota-reading-dock" role="status" aria-atomic="true" hidden></div></div>
+        <div id="ov-quota-reading-dock" class="chart-context"><p class="glance-caption" data-live>正在读取近 24 小时额度历史</p><div id="ov-r2a-readout" class="plot-readout quota-reading-dock" role="status" aria-atomic="true" hidden></div></div>
         <div class="chart-legend" data-live></div>
       </section>
       <section id="ov-r2b" class="card glance-slot" data-slot="r2b" aria-labelledby="ov-r2b-h" aria-busy="true">
@@ -222,6 +220,7 @@
       <section id="ov-breakdown" class="card glance-below" aria-labelledby="ov-breakdown-h"><h2 id="ov-breakdown-h">四家用量拆解</h2><div class="ov-table" data-live>正在读取各周期</div></section>
       <section id="ov-compare" class="card glance-below" aria-labelledby="ov-compare-h"><h2 id="ov-compare-h">模型容量对照</h2><div class="ov-table" data-live>正在读取各池与模型口径</div></section>
       <section id="ov-models48h" class="card glance-below" aria-labelledby="ov-models48h-h"><h2 id="ov-models48h-h">近 48 小时模型实数</h2><div class="ov-table" data-live>正在读取已核模型用量</div></section>
+      <div id="ov-harnesses-root" class="ov-harnesses-mount" data-harnesses-mount hidden></div>
     </main>
     <main id="deepseek-view" data-provider-view="deepseek" aria-labelledby="ds-title" hidden>
       <section class="card" id="ds-usage">
@@ -236,7 +235,7 @@
         <div id="ds-distribution" aria-labelledby="ds-selection"></div>
       </section>
       <section class="card" id="ds-flow" data-slot="r2b">
-        <div class="ds-head"><h2>Token 流 <span>全部线路</span></h2>
+        <div class="ds-head"><h2><b id="ds-flow-title">近 1 小时 Token 流</b> <span>全部线路</span></h2>
           <div class="ds-chart-state"><span id="ds-range" role="status"></span>
             <button type="button" id="ds-retry" hidden>重试</button></div></div>
         <div id="ds-chart"></div>
@@ -247,10 +246,10 @@
         <details class="ds-source"><summary>查看计数来源</summary><p id="ds-note"></p></details>
       </section>
     </main>
-    <section id="anthropic-view" class="glance-shell" data-glance-view="anthropic" data-provider-view="anthropic" aria-label="Anthropic · 学校与个人账户速览" hidden>
+    <section id="anthropic-view" class="glance-shell" data-glance-view="anthropic" data-provider-view="anthropic" aria-label="Anthropic · 机构与个人账户速览" hidden>
       <section id="an-r1a" class="card glance-slot" data-slot="r1a" aria-labelledby="an-r1a-h" aria-busy="true">
-        <div class="card-head"><h2 id="an-r1a-h">学校与个人额度</h2></div>
-        <div class="glance-body" data-live><button type="button" aria-pressed="false" data-slot-account="school" disabled>学校 · 读取中</button><button type="button" aria-pressed="false" data-slot-account="personal" disabled>个人 · 读取中</button></div>
+        <div class="card-head"><h2 id="an-r1a-h">机构与个人额度</h2></div>
+        <div class="glance-body" data-live><button type="button" aria-pressed="false" data-slot-account="school" disabled>机构 · 读取中</button><button type="button" aria-pressed="false" data-slot-account="personal" disabled>个人 · 读取中</button></div>
       </section>
       <section id="an-r1b" class="card glance-slot" data-slot="r1b" aria-labelledby="an-r1b-h" aria-busy="true">
         <div class="card-head"><h2 id="an-r1b-h">近 48 小时用量</h2></div>
@@ -330,7 +329,7 @@
         <div id="usage-capacity-estimate" class="usage-capacity-estimate" aria-label="已发生用量与额度周期">
           <div data-capacity-metric="rolling48"><span>近 48 小时精确用量</span><strong>读取中</strong><small>等待读取</small></div>
           <div data-capacity-metric="quota-delta" title="日历“今日”与额度周期是不同时间窗，不能直接相除"><span>本周期已用</span><strong>读取中</strong><small>官方窗口</small></div>
-          <div data-capacity-metric="capacity"><span>近期满额用量</span><strong>读取中</strong><small>已触顶周期</small></div>
+          <div data-capacity-metric="capacity"><span>近期满额用量</span><strong>读取中</strong><small>用满过的轮次</small></div>
         </div>
         <p id="usage-capacity-note" class="usage-capacity-note"></p>
         <details id="codex-sources" class="oa-disclosure" hidden>
@@ -343,8 +342,8 @@
         <div class="card-head">
           <div><h2>额度消耗与重置历史</h2></div>
           <div class="card-tools">
-            <label class="inline-select">额度窗口
-              <select id="quota-history-window"><option value="primary">主窗口</option><option value="secondary">次窗口</option></select>
+            <label class="inline-select">额度
+              <select id="quota-history-window"><option value="primary">当前额度</option><option value="secondary">另一份额度</option></select>
             </label>
             <label class="inline-select">范围
               <select id="quota-history-range">
@@ -381,7 +380,7 @@
           <div class="quota-reset-points" aria-hidden="true"></div>
           <div class="quota-local-points" aria-hidden="true"></div>
           <span class="quota-history-point" hidden aria-hidden="true"></span>
-          <div class="empty-state">尚无可展示的额度历史；未知区间不会填成 100%。</div>
+          <div class="empty-state">正在读额度历史…</div>
         </div>
         <div class="chart-context">
           <details class="oa-disclosure">
@@ -405,16 +404,16 @@
           <div><h2 id="history-title">1 小时完整 Token 流</h2></div>
           <div class="card-tools history-card-tools">
             <div class="history-range-switcher" role="group" aria-label="Token 流时间范围">
-              <button type="button" data-history-range="1" class="active" aria-pressed="true">1h</button>
-              <button type="button" data-history-range="6" aria-pressed="false">6h</button>
-              <button type="button" data-history-range="24" aria-pressed="false">24h</button>
-              <button type="button" data-history-range="168" aria-pressed="false">7d</button>
-              <button type="button" data-history-range="720" aria-pressed="false">30d</button>
-              <button type="button" data-history-range="2160" aria-pressed="false">90d</button>
+              <button type="button" data-history-range="1" class="active" aria-pressed="true">1 小时</button>
+              <button type="button" data-history-range="6" aria-pressed="false">6 小时</button>
+              <button type="button" data-history-range="24" aria-pressed="false">24 小时</button>
+              <button type="button" data-history-range="168" aria-pressed="false">7 天</button>
+              <button type="button" data-history-range="720" aria-pressed="false">30 天</button>
+              <button type="button" data-history-range="2160" aria-pressed="false">90 天</button>
               <button type="button" data-history-range="all" aria-pressed="false">全部</button>
               <button type="button" data-history-range="custom" aria-pressed="false">自定义</button>
             </div>
-          <button id="history-backfill-now" type="button" class="secondary-action" title="运行一次有界快速回填；不会改写源会话文件">立即回填一批</button>
+          <button id="history-backfill-now" type="button" class="secondary-action" title="补读一批还没读过的旧记录；不会改写源会话文件">补读一批旧记录</button>
           <span id="history-badge" class="source-badge partial">等待读取</span>
           </div>
         </div>
@@ -442,6 +441,7 @@
             <path class="gap-path"></path>
             <g class="gap-markers"></g>
             <g class="history-singletons"></g>
+            <g class="history-running"></g>
             <line class="hover-crosshair" x1="0" y1="10" x2="0" y2="220"></line>
           </svg>
           <span id="history-unknown-tail-label" class="token-flow-unknown-tail-label" hidden aria-hidden="true">精确观测截至</span>
@@ -458,7 +458,7 @@
               <div id="history-meta" class="history-meta" role="status" aria-live="polite">1 分钟/点 · 等待序列</div>
               <div id="history-coverage" class="history-coverage" role="status" aria-live="polite">正在读取记录</div>
             </div>
-            <p class="oa-chart-help">已确认无事件记 0。未观测断线 · 虚线边界表示已确认的来源缺口。</p>
+            <p class="oa-chart-help">已确认无事件记 0。未观测断线 · 虚线边界表示已确认的来源缺口 · 末尾的空心点和虚线是还没过完的一格。</p>
           </details>
           <div id="history-tooltip" class="plot-readout" aria-atomic="true" role="status" hidden></div>
         </div>
@@ -553,7 +553,7 @@
         </div>
       </section>
 
-      <section class="card metric-card span-4" data-card-id="live">
+      <section class="card metric-card span-6" data-card-id="live">
         <div class="card-head">
           <div><h2>进行中的任务</h2></div>
           <span class="pulse-dot" aria-label="活动状态"></span>
@@ -568,7 +568,7 @@
         </div>
       </section>
 
-      <section class="card metric-card span-4" data-card-id="runtime">
+      <section class="card metric-card span-6" data-card-id="runtime">
         <div class="card-head">
           <div><h2>Codex 程序资源占用</h2></div>
           <span id="process-source-badge" class="source-badge partial">等待读取</span>
@@ -630,7 +630,7 @@
               <th scope="col" aria-sort="none"><button type="button" class="session-sort-button" data-session-sort="title">任务名称</button></th>
               <th scope="col" aria-sort="none"><button type="button" class="session-sort-button" data-session-sort="project">项目</button></th>
               <th scope="col" aria-sort="none"><button type="button" class="session-sort-button" data-session-sort="model">模型</button></th>
-              <th scope="col" aria-sort="none"><button type="button" class="session-sort-button" data-session-sort="tokens">真实监测增量</button></th>
+              <th scope="col" aria-sort="none"><button type="button" class="session-sort-button" data-session-sort="tokens">Token 用量</button></th>
               <th scope="col" aria-sort="none"><button type="button" class="session-sort-button" data-session-sort="context">上下文占用</button></th>
               <th scope="col" aria-sort="descending"><button type="button" class="session-sort-button active" data-session-sort="lastEventAt">最近活动</button></th>
               <th scope="col" aria-sort="none"><button type="button" class="session-sort-button" data-session-sort="coverage">数据完整性</button></th>
@@ -773,9 +773,9 @@
           <div><h2>使用归属：项目、模型、工具与子代理</h2></div>
           <div class="card-tools usage-window-tools">
             <div class="usage-range-switcher" role="group" aria-label="项目榜统计范围">
-              <button type="button" data-usage-range="24" class="active" aria-pressed="true">24h</button>
-              <button type="button" data-usage-range="168" aria-pressed="false">7d</button>
-              <button type="button" data-usage-range="720" aria-pressed="false">30d</button>
+              <button type="button" data-usage-range="24" class="active" aria-pressed="true">24 小时</button>
+              <button type="button" data-usage-range="168" aria-pressed="false">7 天</button>
+              <button type="button" data-usage-range="720" aria-pressed="false">30 天</button>
               <button type="button" data-usage-range="0" aria-pressed="false">全部</button>
             </div>
             <button id="usage-analytics-refresh" type="button" class="secondary-action">刷新归属</button>
@@ -998,7 +998,7 @@
           <button type="button" data-retry-claude hidden>重试额度</button>
         </div>
         <div class="claude-section-head">
-          <h3 id="claude-recent-title" tabindex="-1">原生模型分项</h3>
+          <h3 id="claude-recent-title" tabindex="-1">各模型用量</h3>
           <a class="cf-link" href="#claude-forecast-title">整轮与剩余容量 ↓</a>
           <button type="button" id="claude-precision" class="secondary-action" aria-pressed="false">精确数</button>
         </div>
@@ -1034,7 +1034,7 @@
       <section class="card claude-card claude-window-card">
         <div class="card-head">
           <div>
-            <h2>5 小时窗口 · 本机用量与预算</h2>
+            <h2>本机 5 小时用量与预算</h2>
             <p class="claude-subtitle">金额为 API 等价美元；手动预算仅用于本机记账。</p>
           </div>
           <span id="claude-block-badge" class="source-badge derived">本机记录</span>
@@ -1301,7 +1301,7 @@
           <label>读取块大小<input id="setting-backfill-chunk" type="number" min="1" max="64"><span>MiB</span></label>
           <label>块间延迟<input id="setting-backfill-delay" type="number" min="0" max="10000" step="50"><span>ms</span></label>
         </div>
-        <p class="settings-hint">后台仍按设置保持低开销；历史图中的“立即回填一批”可显式运行一次 4 文件 / 64 MiB 上限的快速批次。两条路径共用同一互斥门。</p>
+        <p class="settings-hint">后台仍按设置保持低开销；历史图中的“补读一批旧记录”可显式运行一次 4 文件 / 64 MiB 上限的快速批次。两条路径共用同一互斥门。</p>
         <div class="dialog-actions"><button id="settings-cancel" type="button" class="secondary">取消</button><button id="settings-save" type="submit">保存设置</button></div>
       </form>
     </dialog>

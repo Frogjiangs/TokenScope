@@ -6,8 +6,9 @@ namespace TokenScope.Core.ClaudeCode;
 
 public sealed partial class ClaudeQuotaSignalStore
 {
-    // One read transaction for the links, decisions, readings and charges. Never
-    // send the local projection, aliases table, or complete handles over HTTP.
+    // One read transaction (or WAL data_version-fenced parallel snapshot group)
+    // for the links, decisions, readings and charges. Never send the local
+    // projection, aliases table, or complete handles over HTTP.
     internal async Task<ClaudeForecastInput> ReadForecastInputAsync(
         DateTimeOffset generatedAt, DateTimeOffset recordedThrough, bool live, CancellationToken token,
         bool requireCurrent = false)
@@ -19,19 +20,161 @@ public sealed partial class ClaudeQuotaSignalStore
         var input = new ClaudeForecastInput(t, k) { Live = live };
         var bindings = ForecastBindings;
         if (bindings is null) return input;
-        await using var connection = await OpenAsync(token, readOnly: true);
-        await using var tx = connection.BeginTransaction(deferred: true);
-        var db = new NativeRead(connection, tx, t, k, bindings.Identities);
-        var links = await db.LinksAsync(token);
-        var bridges = await db.BridgesAsync(links, live || requireCurrent ? bindings.Logins : null, token);
-        var (profiles, readings) = await db.SignalsAsync(links, token);
-        var (calls, decisions, side) = await db.MeterAsync(live, token);
-        await tx.CommitAsync(token);
+
+        await using var group = await OpenSnapshotGroupAsync(4, token);
+        var db = new NativeRead(group.Primary.Db, group.Primary.Tx, t, k, bindings.Identities);
+        List<ClaudeIdentityLink> links;
+        List<ClaudeIdentityBridge> bridges;
+        List<ClaudePlanFact> profiles;
+        List<ClaudeReadingFact> readings;
+        List<(ClaudeSideFact Fact, string Session)> side;
+        NativeRead.Meter meter;
+        if (group.Parallel is { Length: 3 } extra)
+        {
+            var metaTask = Task.Run(async () =>
+            {
+                var l = await db.LinksAsync(token);
+                var b = await db.BridgesAsync(l, live || requireCurrent ? bindings.Logins : null, token);
+                var (p, r) = await db.SignalsAsync(l, token);
+                var s = await db.SideAsync(live, token);
+                return (l, b, p, r, s);
+            }, token);
+            var meterTask = new NativeRead(extra[0].Db, extra[0].Tx, t, k, bindings.Identities)
+                .ResponsesParallelAsync(
+                    new NativeRead(extra[1].Db, extra[1].Tx, t, k, bindings.Identities),
+                    new NativeRead(extra[2].Db, extra[2].Tx, t, k, bindings.Identities),
+                    includeMessages: false,
+                    token);
+            await Task.WhenAll(metaTask, meterTask);
+            (links, bridges, profiles, readings, side) = await metaTask;
+            meter = await meterTask;
+        }
+        else
+        {
+            links = await db.LinksAsync(token);
+            bridges = await db.BridgesAsync(links, live || requireCurrent ? bindings.Logins : null, token);
+            (profiles, readings) = await db.SignalsAsync(links, token);
+            meter = await db.ResponsesAsync(token);
+            side = await db.SideAsync(live, token);
+        }
+        await group.CommitAsync(token);
         return input with
         {
             Links = links, Bridges = bridges, Profiles = profiles, Readings = readings,
-            Calls = calls, Decisions = decisions, SideCalls = side
+            Calls = meter.Calls, Decisions = meter.Decisions,
+            SideCalls = side.ConvertAll(call => NativeRead.Estimated(call.Fact, meter.Main.GetValueOrDefault(call.Session)))
         };
+    }
+
+    internal readonly record struct PinnedSnapshot(SqliteConnection Db, SqliteTransaction Tx) : IAsyncDisposable
+    {
+        public async ValueTask DisposeAsync()
+        {
+            await Tx.DisposeAsync();
+            await Db.DisposeAsync();
+        }
+    }
+
+    internal sealed class SnapshotGroup(PinnedSnapshot primary, PinnedSnapshot[]? parallel) : IAsyncDisposable
+    {
+        public PinnedSnapshot Primary { get; } = primary;
+        public PinnedSnapshot[]? Parallel { get; } = parallel;
+
+        public async Task CommitAsync(CancellationToken token)
+        {
+            await Primary.Tx.CommitAsync(token);
+            if (Parallel is not null)
+            {
+                foreach (var snap in Parallel)
+                    await snap.Tx.CommitAsync(token);
+            }
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            if (Parallel is not null)
+            {
+                foreach (var snap in Parallel)
+                    await snap.DisposeAsync();
+            }
+            await Primary.DisposeAsync();
+        }
+    }
+
+    internal async Task<SnapshotGroup> OpenSnapshotGroupAsync(int count, CancellationToken token)
+    {
+        bool canParallel = count > 1
+            && !_readOnlyConnectionString.Contains(":memory:", StringComparison.OrdinalIgnoreCase)
+            && !_readOnlyConnectionString.Contains("Mode=Memory", StringComparison.OrdinalIgnoreCase);
+
+        if (!canParallel)
+        {
+            var singleDb = await OpenAsync(token, readOnly: true);
+            try
+            {
+                return new SnapshotGroup(await PinReadSnapshotAsync(singleDb, token), null);
+            }
+            catch
+            {
+                await singleDb.DisposeAsync();
+                throw;
+            }
+        }
+
+        await using var observer = await OpenAsync(token, readOnly: true);
+        var connections = new List<SqliteConnection>(count);
+        var pinned = new List<PinnedSnapshot>(count);
+        try
+        {
+            for (int i = 0; i < count; i++)
+                connections.Add(await OpenAsync(token, readOnly: true));
+
+            var before = await ReadDataVersionAsync(observer, token);
+            for (int i = 0; i < count; i++)
+                pinned.Add(await PinReadSnapshotAsync(connections[i], token));
+            var unchanged = before == await ReadDataVersionAsync(observer, token);
+
+            if (unchanged)
+                return new SnapshotGroup(pinned[0], pinned.Skip(1).ToArray());
+
+            for (int i = 1; i < pinned.Count; i++)
+                await pinned[i].DisposeAsync();
+            return new SnapshotGroup(pinned[0], null);
+        }
+        catch
+        {
+            foreach (var p in pinned)
+                await p.DisposeAsync();
+            for (int i = pinned.Count; i < connections.Count; i++)
+                await connections[i].DisposeAsync();
+            throw;
+        }
+    }
+
+    private static async Task<PinnedSnapshot> PinReadSnapshotAsync(SqliteConnection db, CancellationToken token)
+    {
+        var tx = db.BeginTransaction(deferred: true);
+        try
+        {
+            await using var cmd = db.CreateCommand();
+            cmd.Transaction = tx;
+            // BEGIN DEFERRED alone has not established the WAL read snapshot.
+            cmd.CommandText = "SELECT rowid FROM sqlite_schema LIMIT 1;";
+            await cmd.ExecuteScalarAsync(token);
+            return new PinnedSnapshot(db, tx);
+        }
+        catch
+        {
+            await tx.DisposeAsync();
+            throw;
+        }
+    }
+
+    private static async Task<long> ReadDataVersionAsync(SqliteConnection db, CancellationToken token)
+    {
+        await using var cmd = db.CreateCommand();
+        cmd.CommandText = "PRAGMA data_version;";
+        return Convert.ToInt64(await cmd.ExecuteScalarAsync(token));
     }
 
     private sealed partial class NativeRead(
@@ -70,7 +213,7 @@ public sealed partial class ClaudeQuotaSignalStore
 
         private static string? Alias(string? value) => value?.Trim().ToLowerInvariant() switch
         {
-            "school" or "学校" => "school",
+            "school" or "机构" => "school",
             "personal" or "个人" => "personal",
             _ => null
         };

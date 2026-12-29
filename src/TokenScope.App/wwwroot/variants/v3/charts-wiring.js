@@ -1,39 +1,49 @@
 import {
   expandQuotaCoverage, localQuotaGapReadings, quotaHistoryHasGap, loadQuotaInterruptions, markServiceBreaks,
 } from "../../quota-history-coverage.js";
+import { googleFamily } from "../../t3-dashboard.js";
+import { listedClaudeScope } from "../../quota-figures.js";
 
 const HOUR = 3600000;
 // The Google observation store permits two minutes of clock drift.
 const googleResetTolerance = 120000;
+// Claude's backend pool matcher permits three minutes of reset-timestamp drift.
+const claudeResetTolerance = 180000;
+const SHARED_ANTHROPIC_SCOPES = new Set(["five_hour", "weekly_all"]);
 const quotaVendors = { openai: "OpenAI", anthropic: "Anthropic", google: "Google" };
 const vendors = { ...quotaVendors, deepseek: "DeepSeek" };
-const accountLabels = { school: "学校", personal: "个人" };
+const accountLabels = { school: "机构", personal: "个人" };
 const provider = { an: "anthropic", gg: "google" };
 const options = labels => [{ key: "all", label: "全部" },
   ...Object.entries(labels).map(([key, label]) => ({ key, label }))];
 const vendorOptions = options(vendors);
 const quotaVendorOptions = options(quotaVendors);
 const accountOptions = options(accountLabels);
+// The longer ranges count Claude as a whole. The buttons stay where they are and say so.
+const accountsForAnHour = "只有近 1 小时分账号";
+const accountOptionsOff = accountOptions.map(option => option.key === "all" ? option : { ...option, unavailable: accountsForAnHour });
+// A span has one name in every chart: hours up to a day, then days.
+const spanName = hours => hours > 24 ? hours / 24 + " 天" : hours + " 小时";
 const ranges = {
-  quota: [1, 7, 14, 30, 90].map(days => ({ key: days + "d", label: days + " 天", days })),
+  quota: [1, 7, 14, 30, 90].map(days => ({ key: days + "d", label: spanName(days * 24), days })),
   flow: [["1h", 1, 60], ["6h", 6, 300], ["24h", 24, 900], ["7d", 168, 3600], ["30d", 720, 14400], ["90d", 2160, 43200]]
-    .map(([key, hours, bucketSeconds]) => ({ key, label: key, range: key, hours, bucketSeconds })),
+    .map(([key, hours, bucketSeconds]) => ({ key, label: spanName(hours), range: key, hours, bucketSeconds })),
 };
 // Appendix B: the one naming rule of V3 for Anthropic pools (cards, pool rows and legends share it).
-// A model-scoped weekly pool takes its family's name ("7 天 Fable 池"); opaque keys never reach the page.
+// A model-scoped weekly pool takes its family's name ("Fable 7 天额度"); opaque keys never reach the page.
 const SCOPE_NAMES = new Map([
-  ["five_hour", "5 小时会话池"], ["weekly_all", "7 天全模型池"], ["weekly_opus", "7 天 Opus 池"],
-  ["weekly_sonnet", "7 天 Sonnet 池"], ["weekly_fable", "7 天 Fable 池"], ["weekly_oauth_apps", "7 天 OAuth 应用池"],
-  ["weekly_cowork", "7 天 Cowork 池"],
+  ["five_hour", "5 小时额度"], ["weekly_all", "7 天额度"], ["weekly_opus", "Opus 7 天额度"],
+  ["weekly_sonnet", "Sonnet 7 天额度"], ["weekly_fable", "Fable 7 天额度"], ["weekly_oauth_apps", "OAuth 应用 7 天额度"],
+  ["weekly_cowork", "Cowork 7 天额度"],
 ]);
 const SCOPED_FAMILY = /(opus|fable|sonnet|haiku)/i;
 
 export function poolName(scope, model) {
   if (scope === "weekly_scoped") {
     const family = SCOPED_FAMILY.exec(typeof model === "string" ? model : "")?.[1];
-    return family ? "7 天 " + family[0].toUpperCase() + family.slice(1).toLowerCase() + " 池" : "7 天专属池";
+    return family ? family[0].toUpperCase() + family.slice(1).toLowerCase() + " 7 天额度" : "专属 7 天额度";
   }
-  return SCOPE_NAMES.get(scope) ?? "7 天额度池";
+  return SCOPE_NAMES.get(scope) ?? "其他 7 天额度";
 }
 
 // Same-name pools of one account are numbered in pool-key order (" · 2", " · 3"), so a card, a pool row
@@ -83,14 +93,12 @@ const findPool = (account, poolKey) => account?.pools?.find(row => row.poolKey =
 const googlePool = (ctx, { pool, scopeKey, poolKey }) => pool
   ?? ctx.panel.googleMeta?.get(JSON.stringify([scopeKey, poolKey]))
   ?? ctx.agObs?.pools?.find(row => row.instanceKey === scopeKey && row.poolKey === poolKey);
-// A model family's own weekly pool ("7 天 Fable 池"), as opposed to an account-wide or product pool.
+// A model family's own weekly pool ("Fable 7 天额度"), as opposed to an account-wide or product pool.
 const modelScoped = scope => typeof scope === "string"
   && (scope === "weekly_scoped" || (scope.startsWith("weekly_") && SCOPED_FAMILY.test(scope)));
 // Overview keeps Google to its Gemini pools; Antigravity's pool for Claude and GPT models stays on the Google page.
 const OTHER_VENDOR_POOL = /claude|gpt|openai/i;
-// Cowork and OAuth pools go unused and stay at 100% remaining, so no quota chart draws them, on any page.
-// A pool without a known scope is matched by its key instead.
-const IGNORED_ANTHROPIC_SCOPES = new Set(["weekly_cowork", "weekly_oauth_apps"]);
+// The limits that no list names (listedClaudeScope) are not drawn either. A pool without a known scope is matched by its key.
 const IGNORED_ANTHROPIC_KEY = /cowork|oauth/i;
 const READING_TAGS = new Set(["partial", "inactive"]);
 
@@ -117,27 +125,28 @@ function openAiCoveragePoints(points, interruptions) {
 }
 
 function inferAnthropicPoolLabel(poolKey) {
-  if (typeof poolKey !== "string") return "7 天额度池";
-  if (/five_hour|5h/i.test(poolKey)) return "5 小时会话池";
-  if (/oauth/i.test(poolKey)) return "7 天 OAuth 应用池";
-  if (/cowork/i.test(poolKey)) return "7 天 Cowork 池";
-  if (/fable/i.test(poolKey)) return "7 天 Fable 池";
-  if (/opus/i.test(poolKey)) return "7 天 Opus 池";
-  if (/sonnet/i.test(poolKey)) return "7 天 Sonnet 池";
-  if (/weekly|all/i.test(poolKey)) return "7 天全模型池";
-  return "7 天额度池";
+  if (typeof poolKey !== "string") return "其他 7 天额度";
+  if (/five_hour|5h/i.test(poolKey)) return "5 小时额度";
+  if (/oauth/i.test(poolKey)) return "OAuth 应用 7 天额度";
+  if (/cowork/i.test(poolKey)) return "Cowork 7 天额度";
+  if (/fable/i.test(poolKey)) return "Fable 7 天额度";
+  if (/opus/i.test(poolKey)) return "Opus 7 天额度";
+  if (/sonnet/i.test(poolKey)) return "Sonnet 7 天额度";
+  if (/weekly|all/i.test(poolKey)) return "7 天额度";
+  return "其他 7 天额度";
 }
 
-function poolStyle(line, ctx, account, names, page) {
+function poolStyle(line, ctx, account, names, page, fiveHour) {
   const { provider: key, scopeKey, poolKey } = line;
+  const openAiName = poolKey === "primary" || poolKey === "secondary" ? fiveHour ? "5 小时额度" : "7 天额度" : "额度";
   if (key === "openai" && scopeKey === "legacy") return {
-    label: "OpenAI · 本机记录（账户未核实） · " + ({ primary: "主窗口", secondary: "周窗口" }[poolKey] ?? "额度池"),
-    shortLabel: poolKey === "secondary" ? "本机周窗·未核" : "本机·未核",
+    label: "OpenAI · 本机记录（账户未核实） · " + openAiName,
+    shortLabel: poolKey === "secondary" ? "本机 7 天·未核" : "本机·未核",
     dash: "2 3",
   };
   if (key === "openai") return {
-    label: "OpenAI · " + ({ primary: "主窗口", secondary: "周窗口" }[poolKey] ?? "额度池"),
-    shortLabel: poolKey === "secondary" ? "OpenAI 周窗" : "OpenAI",
+    label: "OpenAI · " + openAiName,
+    shortLabel: poolKey === "secondary" ? "OpenAI 7 天" : "OpenAI",
     dash: poolKey === "secondary" ? "6 4" : undefined,
   };
   // Overview draws every Anthropic and Google line solid and names the vendor first; the provider pages keep
@@ -150,11 +159,11 @@ function poolStyle(line, ctx, account, names, page) {
     const poolLabel = names?.get(poolKey) ?? (pool ? poolName(scope, pool.model) : inferAnthropicPoolLabel(poolKey));
     const slot = slotName(ctx, account?.slot);
     const owner = overview ? (slot ? "Anthropic · " + slot : "Anthropic") : slot ?? "Anthropic";
-    const shortPool = scope === "weekly_all" ? "全模型"
+    const shortPool = scope === "weekly_all" ? "7 天"
       : scope === "weekly_oauth_apps" ? "OAuth"
       : scope === "weekly_cowork" ? "Cowork"
-      : scope === "five_hour" ? "5h"
-      : poolLabel.replace(/^7 天\s*/, "").replace(/\s*应用池$/, "").replace(/\s*会话池$/, "").replace(/\s*池$/, "");
+      : scope === "five_hour" ? "5 小时"
+      : poolLabel.replace(/( 应用)? 7 天额度$/, "").replace(/额度$/, "");
     return {
       label: owner + " · " + poolLabel,
       shortLabel: (slot ? slot + " " : "Anthropic ") + shortPool,
@@ -164,11 +173,13 @@ function poolStyle(line, ctx, account, names, page) {
   }
   const meta = googlePool(ctx, line);
   const seconds = meta?.windowSeconds;
-  const windowLabel = seconds === 604800 ? " · 7 天" : seconds === 18000 ? " · 5 小时" : "";
-  const gName = meta?.groupName || meta?.poolName || "Gemini 额度池";
+  const windowLabel = seconds === 604800 ? " · 7 天额度" : seconds === 18000 ? " · 5 小时额度" : "";
+  // The names of the cells beside the chart: what T3 only calls "Weekly" is the limit of Gemini where that is proven.
+  const gName = googleFamily({ ...meta }, ctx.agObs?.pools?.filter(row => row.instanceKey === scopeKey))
+    ?? (meta?.groupName || meta?.poolName || "Gemini 额度");
   const gShort = overview ? "Google"
     : gName.replace(/\s+(models?|session|weekly)$/i, "").replace(/^Claude and GPT$/i, "Claude/GPT").trim()
-      + (seconds === 18000 ? " 5h" : seconds === 604800 ? " 周窗" : "");
+      + (seconds === 18000 ? " 5 小时" : seconds === 604800 ? " 7 天" : "");
   return {
     label: "Google · " + gName + windowLabel,
     shortLabel: gShort,
@@ -194,10 +205,15 @@ function isFiveHourCadence(points) {
 const isFiveHourPool = (pool, points) => pool?.scope === "five_hour" || (!pool?.scope && isFiveHourCadence(points));
 
 // Some Claude model limits are tagged inactive even as their usage rises.
-// Keep those observations, including the first zero of a used round. Never
-// borrow activity from the previous round to manufacture a full balance.
-function inactiveSamples(points) {
+// Shared account pools (5h / 7d all-models) stay active at 0% after a reset
+// whenever any active reading exists in the series; scoped pools recover
+// earlier inactive 0% readings once active usage or an active 0% follows in
+// the same round. Never borrow activity across a reset.
+function inactiveSamples(points, shared = false) {
   const off = new Set();
+  if (shared && points.some(p => Number.isFinite(p.usedPercent) && (p.gap !== "inactive" || p.usedPercent > 0))) {
+    return off;
+  }
   const pending = [];
   for (const point of points) {
     if (point.reset) pending.length = 0;
@@ -205,7 +221,7 @@ function inactiveSamples(points) {
     if (point.gap === "inactive" && point.usedPercent === 0) {
       off.add(point);
       pending.push(point);
-    } else if (point.usedPercent > 0) {
+    } else if (point.usedPercent > 0 || point.gap !== "inactive") {
       for (const earlier of pending) off.delete(earlier);
       pending.length = 0;
     }
@@ -305,7 +321,7 @@ function quotaSeries(lines, ctx, page, interruptions) {
     // W4 sends one keyless, pointless line for a provider without any pool history. It is not a pool:
     // it gets no legend entry and no count, only a caption note.
     if (poolKey == null && !points.length) {
-      notes.add((vendors[key] ?? "来源") + " 尚无池线历史");
+      notes.add((vendors[key] ?? "来源") + " 还没有额度历史");
       continue;
     }
     // Skip dead historical pools with zero observed readings so the legend stays clean.
@@ -315,13 +331,13 @@ function quotaSeries(lines, ctx, page, interruptions) {
     if (account && !named.has(account)) named.set(account, poolNames(account.pools));
     const pool = findPool(account, poolKey);
     if (key === "anthropic") {
-      if (IGNORED_ANTHROPIC_SCOPES.has(pool?.scope)
+      if (!listedClaudeScope(null, pool?.scope)
         || (!pool?.scope && typeof poolKey === "string" && IGNORED_ANTHROPIC_KEY.test(poolKey))) continue;
-      // School's only real limit is its 5-hour pool: its weekly pools always read 100%, so they leave every page.
-      // Overview drops 5-hour pools as well, so no School line reaches it.
+      // Organization's only real limit is its 5-hour pool: its weekly pools always read 100%, so they leave every page.
+      // Overview drops 5-hour pools as well, so no Organization line reaches it.
       if (account?.slot === "school" && !isFiveHourPool(pool, points)) continue;
     }
-    const inactive = key === "anthropic" ? inactiveSamples(points) : null;
+    const inactive = key === "anthropic" ? inactiveSamples(points, SHARED_ANTHROPIC_SCOPES.has(pool?.scope)) : null;
     const seconds = (key === "google" ? googlePool(ctx, line) : line.pool)?.windowSeconds;
     const fiveHour = seconds != null ? seconds === 18000 : isFiveHourPool(pool, points);
     if (page === "ov") {
@@ -344,7 +360,7 @@ function quotaSeries(lines, ctx, page, interruptions) {
     if (!localOpenAi) counts.set(hue, i + 1);
     const checks = key === "google" && poolKey ? googleChecks.get(scopeKey) : null;
     let lastCheck = 0, skippedCheck = false;
-    let lastObserved = null, afterGap = false;
+    let lastObserved = null, lastUsed = null, lastReset = NaN, afterGap = false;
     const mapped = points.map((p, index) => {
       const at = history ? p.time : toMs(p.at);
       const isInactive = inactive?.has(p);
@@ -366,11 +382,22 @@ function quotaSeries(lines, ctx, page, interruptions) {
       const previous = points[index - 1];
       const resetAt = toMs(p.resetAt);
       const flat = key === "google" && observed && !absentBefore && flatGoogleInterval(previous, p, at, resetAt, seconds);
-      const breakBefore = Boolean(absentBefore || afterGap || p.breakBefore
+      const sameClaudeCycle = (!Number.isFinite(lastReset) && !Number.isFinite(resetAt))
+        || (Number.isFinite(lastReset) && Number.isFinite(resetAt)
+          && Math.abs(lastReset - resetAt) <= claudeResetTolerance
+          && at < Math.min(lastReset, resetAt));
+      const claudePauseGap = key === "anthropic" && observed && lastObserved != null
+        && !p.reset && at - lastObserved > HOUR
+        && (p.usedPercent !== lastUsed || !sameClaudeCycle);
+      const breakBefore = Boolean(absentBefore || afterGap || p.breakBefore || claudePauseGap
         || (!flat && p.gap != null && p.gap !== "reset" && !READING_TAGS.has(p.gap))
         || (key === "openai" && lastObserved != null && quotaHistoryHasGap(lastObserved, at, p.continuousSince)));
       afterGap = isGap;
-      if (!isGap) lastObserved = at;
+      if (!isGap) {
+        lastObserved = at;
+        lastUsed = p.usedPercent;
+        lastReset = resetAt;
+      }
       return { at, remainingPercent: remaining, resetAt, isGap, isReset: Boolean(p.reset && !localOpenAi),
         ...(absentBefore ? { absentBefore: true } : {}),
         ...(p.gap === "conflict" ? { conflict: true } : {}),
@@ -378,10 +405,10 @@ function quotaSeries(lines, ctx, page, interruptions) {
         ...(isInactive ? { isInactive: true } : {}), breakBefore: breakBefore || Boolean(p.reset && localOpenAi) };
     });
     const historyOnly = lastCheck > 0 && lastCheck < checks.size;
-    const style = poolStyle(line, ctx, account, named.get(account), page);
+    const style = poolStyle(line, ctx, account, named.get(account), page, fiveHour);
     if (historyOnly) {
-      style.label += " · 历史";
-      style.shortLabel += "·旧";
+      style.label += " · 以前的记录";
+      style.shortLabel += "·以前";
     }
     series.push({
       id: JSON.stringify([key, scopeKey, poolKey]),
@@ -389,6 +416,7 @@ function quotaSeries(lines, ctx, page, interruptions) {
       ...style,
       historyOnly,
       ...(key === "google" ? { resetToleranceMs: googleResetTolerance } : {}),
+      ...(key === "anthropic" ? { resetToleranceMs: claudeResetTolerance } : {}),
       color: localOpenAi ? "var(--accent-2)" : shade(hue, i),
       localObservations: localOpenAi,
       fiveHour,
@@ -398,16 +426,25 @@ function quotaSeries(lines, ctx, page, interruptions) {
   // Disambiguate identities, never merge observations by display name.
   // Keep the provider's ordering but assign suffixes and colours by identity.
   const labels = new Map(), shorts = new Map(), colors = new Map();
+  // Which record it is, by its days: a former one always, a local one if there are several.
+  const day = new Intl.DateTimeFormat("en-US", { timeZone: ctx.tz, month: "2-digit", day: "2-digit" });
+  const days = line => {
+    const read = line.points.filter(p => !p.isGap && Number.isFinite(p.at));
+    return read.length ? " " + [...new Set([day.format(read[0].at), day.format(read.at(-1).at)])].join("–") : "";
+  };
+  const names = series.map(line => line.label);
+  const dated = new Map(series.map(line => [line, line.historyOnly
+    || line.localObservations && names.indexOf(line.label) !== names.lastIndexOf(line.label) ? days(line) : ""]));
   const numbered = (map, name) => {
     const n = (map.get(name) || 0) + 1;
     map.set(name, n);
     return n === 1 ? name : name + " · " + n;
   };
   for (const line of [...series].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0)) {
-    line.label = numbered(labels, line.label);
+    line.label = numbered(labels, line.label + dated.get(line));
     line.shortLabel = numbered(shorts, line.shortLabel);
     if (line.provider !== "google") continue;
-    if (page === "gg") line.legendLabel = line.shortLabel.replace(/ 5h\b/, " 5 小时").replace("·旧", " · 历史");
+    if (page === "gg") line.legendLabel = line.shortLabel.replace("·以前", " · 以前的记录" + dated.get(line));
     const other = OTHER_VENDOR_POOL.test(line.label);
     const base = other ? (line.fiveHour ? "var(--model-7)" : "var(--v3-pool-scoped)")
       : (line.fiveHour ? "var(--v3-acct-personal)" : "var(--v3-google)");
@@ -431,7 +468,7 @@ function flowSeries(data, ctx, page, opt, filter) {
     : data.filter(row => page === "ov" || row.provider === provider[page]);
   const notes = [], series = [];
   let through;
-  if (page === "an" && !accountFlow) notes.push("近 1 小时可按账户查看");
+  if (page === "an" && !accountFlow) notes.push(accountsForAnHour);
   for (const { provider: key, scopeKey, bucketSeconds, buckets } of rows) {
     const label = accountFlow ? slotName(ctx, key) : page === "an" ? "Anthropic 合计" : vendors[key];
     if (bucketSeconds !== opt.bucketSeconds && bucketSeconds !== 3600) {
@@ -442,9 +479,9 @@ function flowSeries(data, ctx, page, opt, filter) {
     series.push({
       id: accountFlow ? scopeKey : key, provider: key, label, color: colorFor(accountFlow ? "acct-" + key : key), bucketSeconds,
       granularity: bucketSeconds === 3600 && opt.bucketSeconds < 3600 ? "hour" : "line",
-      points: buckets.map(({ from, exact, gap }) => {
+      points: buckets.map(({ from, to, exact, gap }) => {
         const isGap = !Number.isSafeInteger(exact) || exact < 0 || (exact === 0 && gap != null && gap !== "partial");
-        return { at: toMs(from), totalTokens: isGap ? null : exact, isGap, partial: !isGap && gap != null };
+        return { at: toMs(from), to: toMs(to), totalTokens: isGap ? null : exact, isGap, partial: !isGap && gap != null };
       }),
     });
   }
@@ -527,8 +564,8 @@ function update(rec) {
 
   const aggregate = page === "an" && !quota && opt.key !== "1h";
   const filterOptions = page === "ov" ? (quota ? quotaVendorOptions : vendorOptions)
-    : page === "an" && !aggregate ? accountOptions : [];
-  const preferred = page === "ov" ? ctx.filterState[kind + "Provider"] : slotEl.dataset.v3Filter;
+    : page === "an" ? aggregate ? accountOptionsOff : accountOptions : [];
+  const preferred = page === "ov" ? ctx.filterState[kind + "Provider"] : aggregate ? "all" : slotEl.dataset.v3Filter;
   const filter = filterOptions.find(option => option.key === preferred)?.key ?? "all";
 
   // A range request normally changes only controls/status. An account can
@@ -546,17 +583,26 @@ function update(rec) {
   const header = page === "an" && !quota && !aggregate ? ctx.schemeB?.header
     : state[kind + "Header"];
   const endMs = toMs(header?.asOf ?? ctx.panel.header?.asOf);
-  const startMs = endMs - (quota ? opt.days * 24 : opt.hours) * HOUR;
-  // Only old cached packets lack pool identity. Never show a speculative
-  // weekly series while those labels or local service breaks are pending.
+  let startMs = endMs - (quota ? opt.days * 24 : opt.hours) * HOUR;
+  // Only old cached packets lack pool identity. Never hold back already-ready
+  // curves just because OpenAI's local sampling-coverage read is still in flight;
+  // render immediately and apply OpenAI outage breaks in place once it resolves.
   const pending = ctx.panel.pendingQuotaSources ?? [];
+  const awaitingCoverage = Boolean(quota && page === "ov" && rec.loadingCoverage
+    && data?.some(line => line?.points?.length && line.provider === "openai"
+      && (filter === "all" || filter === "openai")));
   const preparing = quota && page === "ov" && (
     (!header && !data?.length && pending.length > 0) ||
     (header?.refreshPending && !data?.some(line => line?.points?.length)) ||
     data?.some(line => line?.points?.length && (filter === "all" || filter === line.provider)
-      && ((!line.pool && pending.includes(line.provider)) || (line.provider === "openai" && rec.loadingCoverage))));
+      && !line.pool && pending.includes(line.provider)));
   const { series, notes, cutoffMs = endMs } = preparing ? { series: [], notes: [] }
     : quota ? quotaSeries(data, ctx, page, rec.interruptions) : flowSeries(data, ctx, page, opt, filter);
+  if (awaitingCoverage && !preparing) notes.push("正在核对停机记录");
+  // Points stand on whole minutes, quarters and hours. The range begins with the one that holds its start.
+  // Curves kept from an earlier version stand anywhere, and are cut where they always were.
+  const width = opt.bucketSeconds * 1000;
+  if (!quota && series.every(line => !(line.points[0]?.at % width))) startMs = Math.floor(startMs / width) * width;
   let status = "尚无观测快照";
   if (loading) status = "读取中…";
   else if (error) status = errors[error] ?? "读取失败 · 等待重试";
@@ -599,15 +645,15 @@ function update(rec) {
   rec.drawnData = identity;
   if (preparing) {
     writeText(rec.status, "读取中…");
-    writeText(rec.caption, "正在匹配额度池与重置记录");
+    writeText(rec.caption, "正在匹配额度与重置记录");
     return;
   }
-  const flowHeadingLabel = { "7d": "7 天", "30d": "30 天", "90d": "90 天" }[opt.key] ?? (opt.hours + " 小时");
-  if (!quota) writeText(rec.heading, "近 " + flowHeadingLabel + " Token 流");
-  else if (page === "an") writeText(rec.heading, "近 " + opt.days + " 天额度历史");
+  const span = "近 " + spanName(quota ? opt.days * 24 : opt.hours);
+  if (!quota) writeText(rec.heading, span + " Token 流");
+  else if (page === "an") writeText(rec.heading, span + "额度历史");
   const fmtBucket = sec => sec > 3600 && sec % 3600 === 0 ? (sec / 3600) + " 小时" : (sec / 60) + " 分钟";
   const bucketLabels = [...new Set(series.map(line => line.bucketSeconds))].sort((a, b) => a - b).map(fmtBucket);
-  const flowUnits = bucketLabels.length ? bucketLabels.join(" / ") + "桶" : "按来源时间桶";
+  const flowUnits = bucketLabels.length ? "每点 " + bucketLabels.join(" / ") : "按来源的时间间隔";
   let caption;
   if (quota) {
     // The plot and caption refer to the same selection. An unverified
@@ -627,9 +673,9 @@ function update(rec) {
         resets.set(line.fiveHour, prior === undefined ? count : prior + count);
       }
     }
-    caption = ["近 " + opt.days + " 天", shown.length + " 条池线", samples + " 个样本",
-      ...[["周池", false], ["5 小时池", true]].filter(([, key]) => resets.has(key))
-        .map(([name, key]) => name + " " + resets.get(key) + " 次重置")].join(" · ");
+    caption = [span, shown.length + " 条线", samples + " 次读数",
+      ...[["7 天额度", false], ["5 小时额度", true]].filter(([, key]) => resets.has(key))
+        .map(([name, key]) => name + "重置 " + resets.get(key) + " 次")].join(" · ");
   } else {
     const activeSeries = filter === "all" ? series : series.filter(line => line.provider === filter);
     const fine = activeSeries.filter(line => line.bucketSeconds === opt.bucketSeconds);
@@ -643,14 +689,15 @@ function update(rec) {
       if (!point.isGap && point.totalTokens > 0) active.add(point.at);
     }
     const stats = sampleBuckets.length
-      ? " · " + observed.size + " 个时间桶（" + active.size + " 活跃）"
+      ? " · " + observed.size + " 个点（" + active.size + " 个有用量）"
       : "";
     caption = flowUnits + stats;
     const quiet = page !== "ov" && !loading && !error && !header?.refreshPending && header?.refreshState !== "failed"
       && !(page === "an" && !aggregate && filter === "all" && activeSeries.length < 2)
       && activeSeries.length > 0 && activeSeries.every(line => {
         const width = line.bucketSeconds * 1000;
-        return line.points.length > 0 && line.points.length * width === endMs - startMs
+        const last = line.points.at(-1)?.at;
+        return last < endMs && last + width >= endMs
           && line.points.every((point, i) => !point.isGap && !point.partial && point.totalTokens === 0
             && Number.isFinite(point.at) && (i === 0
               ? Math.abs(point.at - startMs) < width : point.at - line.points[i-1].at === width));
@@ -660,7 +707,12 @@ function update(rec) {
       host.setAttribute("data-quiet", "本时段用量 0 Token");
     } else host.removeAttribute("data-quiet");
     const partial = activeSeries.reduce((sum, line) => sum + line.points.filter(p => p.partial).length, 0);
-    if (partial) notes.push(partial + " 个桶部分覆盖，显示已记录量");
+    if (partial) notes.push(partial + " 个点只记到一部分，画的是已记到的量");
+    // A curve kept from before still ends with the point that was running when it was read.
+    if (activeSeries.some(line => {
+      const last = line.points.at(-1);
+      return last && !last.isGap && last.to < last.at + line.bucketSeconds * 1000;
+    })) notes.push("最后一点还没过完");
   }
   writeText(rec.caption, [caption, ...notes].join(" · "));
 }

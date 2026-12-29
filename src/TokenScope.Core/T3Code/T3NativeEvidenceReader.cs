@@ -1,5 +1,6 @@
 using TokenScope.Core.Configuration;
 using System.Text.Json;
+using TokenScope.Core.Harnesses;
 using TokenScope.Core.IO;
 
 namespace TokenScope.Core.T3Code;
@@ -24,10 +25,12 @@ internal sealed record T3NativeEvidenceRead(IReadOnlyDictionary<string, T3Native
 /// Follows only native files named by T3's native identities. Cache state is
 /// metadata and byte offsets; neither message bodies nor provider ledgers are stored.
 /// </summary>
-internal sealed class T3NativeEvidenceReader(FixtureSources? fixture = null)
+internal sealed class T3NativeEvidenceReader(FixtureSources? fixture = null, WslLocalHomeResolver? wslResolver = null)
 {
     private const int ChunkBytes = 32 * 1024 * 1024;
     private const int MaximumLineBytes = 16 * 1024 * 1024;
+    private readonly WslLocalHomeResolver? _wslResolver =
+        fixture is null ? (wslResolver ?? WslLocalHomeResolver.Shared) : null;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly Dictionary<string, FileState> _files = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, string[]> _paths = new(StringComparer.OrdinalIgnoreCase);
@@ -128,7 +131,7 @@ internal sealed class T3NativeEvidenceReader(FixtureSources? fixture = null)
         {
             try
             {
-                if ((fixture is not null && !fixture.AllowsSourcePath(root)) || !LocalDirectory(root)) continue;
+                if ((fixture is not null && !fixture.AllowsSourcePath(root)) || !TryResolveLocalDirectory(root, out var resolvedRoot)) continue;
                 var options = new EnumerationOptions
                 {
                     IgnoreInaccessible = true, AttributesToSkip = FileAttributes.ReparsePoint,
@@ -136,8 +139,8 @@ internal sealed class T3NativeEvidenceReader(FixtureSources? fixture = null)
                 };
                 IEnumerable<string> candidates;
                 if (target.Driver == "claudeAgent")
-                    candidates = Directory.EnumerateDirectories(root, "*", options)
-                        .Select(directory => Path.Combine(directory, target.SessionId + ".jsonl"));
+                    candidates = Directory.EnumerateDirectories(resolvedRoot, "*", options)
+                        .Select(directory => WslLocalHomeResolver.CombinePath(directory, target.SessionId + ".jsonl"));
                 else
                     // Paginated rollouts end in <thread>_<page>.jsonl and archived
                     // ones are compressed (.jsonl.zst); all are read (ACC-16, C-40).
@@ -146,9 +149,13 @@ internal sealed class T3NativeEvidenceReader(FixtureSources? fixture = null)
                             "*" + target.SessionId + ".jsonl", "*" + target.SessionId + "_*.jsonl",
                             "*" + target.SessionId + ".jsonl.zst", "*" + target.SessionId + "_*.jsonl.zst"
                         }
-                        .SelectMany(pattern => Directory.EnumerateFiles(root, pattern, options));
+                        .SelectMany(pattern => Directory.EnumerateFiles(resolvedRoot, pattern, options));
                 foreach (var path in candidates)
-                    if ((fixture is null || fixture.AllowsSourcePath(path)) && File.Exists(path) && SafePath(root, path)) found.Add(Path.GetFullPath(path));
+                    if ((fixture is null || fixture.AllowsSourcePath(path)) && File.Exists(path) && SafePath(resolvedRoot, path))
+                    {
+                        var normalized = path.StartsWith("\\\\", StringComparison.Ordinal) ? path : Path.GetFullPath(path);
+                        found.Add(normalized);
+                    }
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException
                                                   or ArgumentException or NotSupportedException) { }
@@ -164,21 +171,143 @@ internal sealed class T3NativeEvidenceReader(FixtureSources? fixture = null)
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { return false; }
     }
 
-    private static bool LocalDirectory(string root) => Path.IsPathFullyQualified(root)
-        && !root.StartsWith("\\\\", StringComparison.Ordinal) && Directory.Exists(root)
-        && (File.GetAttributes(root) & FileAttributes.ReparsePoint) == 0;
+    private bool LocalDirectory(string root) => TryResolveLocalDirectory(root, out _);
 
-    private static bool SafePath(string root, string path)
+    internal bool TryResolveLocalDirectory(string root, out string resolvedRoot,
+        Func<string, FileAttributes>? getAttributes = null)
     {
-        var fullRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
-        var fullPath = Path.GetFullPath(path);
-        if (!fullPath.StartsWith(fullRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
-            return false;
-        for (var current = fullPath; current is not null; current = Path.GetDirectoryName(current))
+        resolvedRoot = string.Empty;
+        if (_wslResolver is not null && _wslResolver.TryNormalizeVerifiedLocalPath(root, out var wslRoot))
         {
-            if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0) return false;
-            if (string.Equals(current, fullRoot, StringComparison.OrdinalIgnoreCase)) return true;
+            root = wslRoot;
         }
+        else if (!Path.IsPathFullyQualified(root)
+            || root.StartsWith("\\\\", StringComparison.Ordinal)
+            || root.StartsWith("//", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        // EnumerationOptions skips links below a root, but cannot protect the root itself.
+        try
+        {
+            var attributes = getAttributes is null ? File.GetAttributes(root) : getAttributes(root);
+            if ((attributes & FileAttributes.Directory) == 0 || (attributes & FileAttributes.ReparsePoint) != 0)
+                return false;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException
+                                              or ArgumentException or NotSupportedException)
+        {
+            return false;
+        }
+
+        resolvedRoot = root;
+        return true;
+    }
+
+    private bool SafePath(string root, string path) => IsSafeLocalPath(root, path, _wslResolver);
+
+    internal static bool IsSafeLocalPath(
+        string root,
+        string path,
+        WslLocalHomeResolver? wslResolver,
+        Func<string, FileAttributes>? getAttributes = null)
+    {
+        if (string.IsNullOrWhiteSpace(root) || string.IsNullOrWhiteSpace(path))
+        {
+            return false;
+        }
+
+        var readAttributes = getAttributes ?? File.GetAttributes;
+
+        if (wslResolver is not null && wslResolver.TryNormalizeVerifiedLocalPath(root, out var wslRoot))
+        {
+            if (!wslResolver.TryNormalizeVerifiedLocalPath(path, out var wslPath))
+            {
+                return false;
+            }
+
+            if (!string.Equals(wslPath, wslRoot, StringComparison.OrdinalIgnoreCase)
+                && !wslPath.StartsWith(wslRoot + "\\", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            try
+            {
+                var current = wslPath;
+                while (current.Length >= wslRoot.Length)
+                {
+                    if ((readAttributes(current) & FileAttributes.ReparsePoint) != 0)
+                    {
+                        return false;
+                    }
+
+                    if (string.Equals(current, wslRoot, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+
+                    var separator = current.LastIndexOf('\\');
+                    if (separator < wslRoot.Length)
+                    {
+                        return false;
+                    }
+
+                    current = current[..separator];
+                }
+            }
+            catch (Exception exception) when (exception is IOException
+                                                  or UnauthorizedAccessException
+                                                  or ArgumentException
+                                                  or NotSupportedException)
+            {
+                return false;
+            }
+
+            return false;
+        }
+
+        try
+        {
+            if (!Path.IsPathFullyQualified(root)
+                || !Path.IsPathFullyQualified(path)
+                || root.StartsWith("\\\\", StringComparison.Ordinal)
+                || root.StartsWith("//", StringComparison.Ordinal)
+                || path.StartsWith("\\\\", StringComparison.Ordinal)
+                || path.StartsWith("//", StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            var fullRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
+            var fullPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+            if (!fullPath.StartsWith(fullRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            for (var current = fullPath; current is not null; current = Path.GetDirectoryName(current))
+            {
+                if ((readAttributes(current) & FileAttributes.ReparsePoint) != 0)
+                {
+                    return false;
+                }
+
+                if (string.Equals(current, fullRoot, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+        }
+        catch (Exception exception) when (exception is IOException
+                                              or UnauthorizedAccessException
+                                              or ArgumentException
+                                              or NotSupportedException)
+        {
+            return false;
+        }
+
         return false;
     }
 

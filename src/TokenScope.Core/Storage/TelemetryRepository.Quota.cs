@@ -61,23 +61,67 @@ public sealed partial class TelemetryRepository
         SqliteConnection connection,
         string provider,
         DateTimeOffset now,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool lastOwners = false)
     {
         // Keep the admitted sample and its revocable observation evidence on
         // the same WAL snapshot, including during a collector handoff.
         await using var transaction = connection.BeginTransaction(deferred: true);
         await using var command = connection.CreateCommand();
         command.Transaction = transaction;
+        // Each window and each of its sources is one seek to the next name in the index. DISTINCT walked through every reading.
         command.CommandText =
             """
-            WITH source_windows AS (
-                SELECT DISTINCT
-                    window_name,
-                    source
+            WITH RECURSIVE windows(name) AS (
+                SELECT MIN(window_name)
                 FROM quota_samples
                     INDEXED BY ix_quota_samples_window_source_time
-                WHERE provider = $provider
-                  AND quality_epoch = $quality_epoch
+                WHERE quality_epoch = $quality_epoch
+                  AND provider = $provider
+
+                UNION ALL
+
+                SELECT (
+                    SELECT MIN(later.window_name)
+                    FROM quota_samples AS later
+                        INDEXED BY ix_quota_samples_window_source_time
+                    WHERE later.quality_epoch = $quality_epoch
+                      AND later.provider = $provider
+                      AND later.window_name > windows.name
+                )
+                FROM windows
+                WHERE windows.name IS NOT NULL
+            ),
+            sources(window_name, source) AS (
+                SELECT windows.name, (
+                    SELECT MIN(samples.source)
+                    FROM quota_samples AS samples
+                        INDEXED BY ix_quota_samples_window_source_time
+                    WHERE samples.quality_epoch = $quality_epoch
+                      AND samples.provider = $provider
+                      AND samples.window_name = windows.name
+                )
+                FROM windows
+                WHERE windows.name IS NOT NULL
+
+                UNION ALL
+
+                SELECT sources.window_name, (
+                    SELECT MIN(later.source)
+                    FROM quota_samples AS later
+                        INDEXED BY ix_quota_samples_window_source_time
+                    WHERE later.quality_epoch = $quality_epoch
+                      AND later.provider = $provider
+                      AND later.window_name = sources.window_name
+                      AND later.source > sources.source
+                )
+                FROM sources
+                WHERE sources.source IS NOT NULL
+            ),
+            source_windows AS (
+                SELECT window_name, source
+                FROM sources
+                WHERE source IS NOT NULL
             ),
             candidate_keys(event_key) AS (
                 SELECT (
@@ -191,7 +235,6 @@ public sealed partial class TelemetryRepository
                 || double.IsNaN(usedPercent)
                 || double.IsInfinity(usedPercent)
                 || usedPercent < 0
-                || usedPercent > 100
                 || !TryReadTimestamp(reader, 6, out var observedAt)
                 || !TryReadTimestamp(reader, 8, out var fetchedAt))
             {
@@ -239,14 +282,14 @@ public sealed partial class TelemetryRepository
             if (item.FetchedAt > now && item.FetchedAt <= clock) now = item.FetchedAt;
 
         if (provider == "codex" && candidates.Count != 0)
-            await ResolveLiveQuotaIdentitiesAsync(command, candidates, now, cancellationToken);
+            await ResolveLiveQuotaIdentitiesAsync(command, candidates, now, lastOwners, cancellationToken);
         var waiting = provider == "codex" && candidates.Count != 0
             ? await ReadWaitingQuotaAsync(command, candidates, cancellationToken)
             : [];
 
         return candidates
             .GroupBy(static item => item.WindowName, StringComparer.OrdinalIgnoreCase)
-            .Select(group => SelectQuotaWindow(group, now, waiting.GetValueOrDefault(group.Key)))
+            .Select(group => SelectQuotaWindow(group, now, waiting.GetValueOrDefault(group.Key), lastOwners))
             .OrderBy(static item => WindowOrder(item.WindowName))
             .ThenBy(static item => item.WindowName, StringComparer.OrdinalIgnoreCase)
             .ToArray();
@@ -283,7 +326,7 @@ public sealed partial class TelemetryRepository
             AddParameter(command, "$source", QuotaSources.CodexAppServerV2);
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
             if (await reader.ReadAsync(cancellationToken) && TryReadTimestamp(reader, 0, out var at))
-                waiting[name] = new(at, reader.GetDouble(1), TryReadTimestamp(reader, 2, out var reset) ? reset : null);
+                waiting[name] = new(at, Math.Min(100, reader.GetDouble(1)), TryReadTimestamp(reader, 2, out var reset) ? reset : null);
         }
         return waiting;
     }
@@ -291,8 +334,12 @@ public sealed partial class TelemetryRepository
     private static QuotaWindowStatus SelectQuotaWindow(
         IEnumerable<QuotaSampleCandidate> windowCandidates,
         DateTimeOffset now,
-        QuotaWaitingReading? waiting)
+        QuotaWaitingReading? waiting,
+        bool lastOwners)
     {
+        // An old window is judged as at the last moment that it was current: nothing has been read since.
+        var judgedAt = lastOwners && windowCandidates.Max(static item => item.FetchedAt + FreshFor(item)) is var last && last < now
+            ? last : now;
         var latestBySource = windowCandidates
             .GroupBy(static item => item.Source, StringComparer.OrdinalIgnoreCase)
             .Select(
@@ -300,7 +347,7 @@ public sealed partial class TelemetryRepository
                     .OrderByDescending(static item => item.FetchedAt)
                     .ThenByDescending(static item => item.ObservedAt)
                     .First())
-            .Select(item => new EvaluatedQuotaCandidate(item, IsStale(item, now)))
+            .Select(item => new EvaluatedQuotaCandidate(item, IsStale(item, judgedAt)))
             .ToArray();
         var selected = latestBySource
                            .Where(static item => !item.IsStale)
@@ -331,7 +378,8 @@ public sealed partial class TelemetryRepository
         var lead = selected.Sample;
         var peer = !hasConflict && !selected.IsStale && lead.AccountKey is null &&
             lead.Source is QuotaSources.CodexAppServerV2 or QuotaSources.CodexLocalJsonl
-            ? freshAlternatives.Select(a => a.Sample).FirstOrDefault(a =>
+            ? (lastOwners ? latestBySource.Where(a => a.Sample.Source != lead.Source && !IsStale(a.Sample, lead.FetchedAt))
+                : freshAlternatives).Select(a => a.Sample).FirstOrDefault(a =>
                 a.Source is (QuotaSources.CodexLocalJsonl or QuotaSources.CodexAppServerV2) &&
                 a.AccountKey is not null && !a.AccountConflict &&
                 a.ObservedAt <= lead.ObservedAt && a.WindowMinutes == lead.WindowMinutes &&
@@ -341,11 +389,11 @@ public sealed partial class TelemetryRepository
         // A rollout may have shown the reset before the polls did: then the page has what the waiting poll says.
         if (waiting?.ObservedAt <= lead.ObservedAt
             || (waiting?.ResetsAt - lead.ResetsAt)?.Duration() <= TimeSpan.FromSeconds(120)
-               && Math.Abs(waiting!.UsedPercent - lead.UsedPercent) <= 1) waiting = null;
-        var stale = selected.IsStale || waiting is not null;
+               && Math.Abs(waiting!.UsedPercent - lead.Used) <= 1) waiting = null;
+        var stale = IsStale(lead, now) || waiting is not null;
         return new QuotaWindowStatus(
             selected.Sample.WindowName,
-            selected.Sample.UsedPercent,
+            selected.Sample.Used,
             selected.Sample.WindowMinutes,
             selected.Sample.ResetsAt,
             selected.Sample.PlanType,
@@ -367,12 +415,12 @@ public sealed partial class TelemetryRepository
 
     private static bool IsStale(QuotaSampleCandidate candidate, DateTimeOffset now)
     {
-        var freshnessMinutes = Math.Min(
-            15,
-            Math.Max(2, (candidate.WindowMinutes ?? 150) / 10.0));
-        return now - candidate.FetchedAt > TimeSpan.FromMinutes(freshnessMinutes)
+        return now - candidate.FetchedAt > FreshFor(candidate)
                || candidate.ResetsAt is not null && candidate.ResetsAt <= now;
     }
+
+    private static TimeSpan FreshFor(QuotaSampleCandidate candidate) =>
+        TimeSpan.FromMinutes(Math.Min(15, Math.Max(2, (candidate.WindowMinutes ?? 150) / 10.0)));
 
     private static bool QuotaValuesConflict(
         QuotaSampleCandidate left,
@@ -383,7 +431,7 @@ public sealed partial class TelemetryRepository
             return false;
         }
 
-        if (Math.Abs(left.UsedPercent - right.UsedPercent) > 1)
+        if (Math.Abs(left.Used - right.Used) > 1 && !GrewTo(left, right))
         {
             return true;
         }
@@ -419,9 +467,16 @@ public sealed partial class TelemetryRepository
         return newer.WindowMinutes is { } minutes && older.WindowMinutes == minutes
             && newer.ResetsAt is { } end && older.ResetsAt is { } before
             && ((end - before).Duration() <= tolerance
-                ? newer.UsedPercent < older.UsedPercent - 1 && newer.UsedPercent <= older.UsedPercent / 2
+                ? newer.Used < older.Used - 1 && newer.Used <= older.Used / 2
                 : end > before && end - TimeSpan.FromMinutes(minutes) >= older.ObservedAt - tolerance);
     }
+
+    // The two sources seldom report at the same moment, and what is used in between raises the later one. That is no
+    // contradiction while it is the one shown and both name the same round. Whose they are is compared on its own.
+    private static bool GrewTo(QuotaSampleCandidate shown, QuotaSampleCandidate other) =>
+        shown.ObservedAt > other.ObservedAt && shown.Used > other.Used
+        && shown.WindowMinutes is { } minutes && other.WindowMinutes == minutes
+        && (shown.ResetsAt - other.ResetsAt)?.Duration() <= TimeSpan.FromSeconds(120);
 
     private static int SourcePriority(string source)
     {
@@ -470,6 +525,9 @@ public sealed partial class TelemetryRepository
     {
         public string? AccountKey { get; init; }
         public bool AccountConflict { get; init; }
+
+        /// <summary>A limit that is overdrawn is used up. By how much stays in the ledger, where the account of a reading is found by its raw number.</summary>
+        public double Used => Math.Min(100, UsedPercent);
     }
 
     private sealed record EvaluatedQuotaCandidate(

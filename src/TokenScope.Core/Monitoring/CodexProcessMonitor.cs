@@ -69,6 +69,13 @@ public sealed class CodexProcessMonitor
     // expensive than the token/quota reads. Keep process-tree telemetry responsive
     // without coupling a full system-process enumeration to every 1.5 s UI tick.
     private static readonly TimeSpan MinimumSampleInterval = TimeSpan.FromSeconds(5);
+    private static readonly DateTimeOffset? CurrentProcessStartedAt = TryReadCurrentProcessStartTime();
+    private static readonly HashSet<string> ValueTakingLeadingCodexFlags = new(StringComparer.Ordinal)
+    {
+        "-c", "--config", "-p", "--profile", "-C", "--cd",
+        "-m", "--model", "-s", "--sandbox", "-a", "--ask-for-approval",
+        "--add-dir", "-i", "--image"
+    };
 
     private sealed record PreviousSample(TimeSpan CpuTime, DateTimeOffset ObservedAt);
 
@@ -118,20 +125,26 @@ public sealed class CodexProcessMonitor
                 }
             }
 
+            var effectiveParents = FilterStaleRecycledSelfParentEdges(
+                discovered,
+                parentProcessIds,
+                Environment.ProcessId,
+                CurrentProcessStartedAt);
             var classifications = ClassifyProcessTree(
                 discovered.ToDictionary(
                     static pair => pair.Key,
                     static pair => pair.Value.Name),
-                parentProcessIds,
+                effectiveParents,
                 discovered.Keys,
                 FindTrustedCodexDesktopParents(
                     discovered,
-                    parentProcessIds));
+                    effectiveParents),
+                excludedAncestorProcessId: Environment.ProcessId);
             return CreateOverview(
                 observedAt,
                 discovered,
                 classifications,
-                parentProcessIds);
+                effectiveParents);
         }
         finally
         {
@@ -250,26 +263,48 @@ public sealed class CodexProcessMonitor
     }
 
     /// <summary>
-    /// Classifies a captured process graph without inspecting command lines.
-    /// Nested Codex-name matches are descendants of the highest matched
-    /// ancestor, so one operating-system process tree contributes one root.
+    /// Classifies a captured process graph. Nested Codex-name matches are
+    /// descendants of the highest matched ancestor, so one operating-system
+    /// process tree contributes one root. TokenScope's own spawned
+    /// <c>codex app-server</c>/probe children (identified via
+    /// <paramref name="excludedAncestorProcessId"/>, TokenScope host ancestry,
+    /// and optional <paramref name="commandLines"/>) are excluded so self-probes
+    /// never trigger false-positive active Codex detection.
     /// </summary>
     public static IReadOnlyDictionary<int, ProcessTreeClassification> ClassifyProcessTree(
         IReadOnlyDictionary<int, string> processNames,
         IReadOnlyDictionary<int, int> parentProcessIds,
         IEnumerable<int>? discoveredIds = null,
-        IReadOnlySet<int>? trustedDesktopParentIds = null)
+        IReadOnlySet<int>? trustedDesktopParentIds = null,
+        int? excludedAncestorProcessId = null,
+        IReadOnlyDictionary<int, string?>? commandLines = null)
     {
         ArgumentNullException.ThrowIfNull(processNames);
         ArgumentNullException.ThrowIfNull(parentProcessIds);
 
         var discovered = (discoveredIds ?? processNames.Keys).ToHashSet();
-        var candidates = processNames
-            .Where(pair =>
-                discovered.Contains(pair.Key)
-                && IsTrustedCodexProcessName(pair.Value))
-            .Select(static pair => pair.Key)
-            .ToHashSet();
+        var candidates = new HashSet<int>();
+        var excludedSelfProbeRoots = new HashSet<int>();
+        foreach (var (processId, processName) in processNames)
+        {
+            if (!discovered.Contains(processId) || !IsTrustedCodexProcessName(processName))
+            {
+                continue;
+            }
+
+            if (IsExcludedSelfProcess(
+                    processId,
+                    processNames,
+                    parentProcessIds,
+                    excludedAncestorProcessId,
+                    commandLines))
+            {
+                excludedSelfProbeRoots.Add(processId);
+                continue;
+            }
+
+            candidates.Add(processId);
+        }
         var exactRoots = candidates
             .Where(candidate =>
                 !HasCandidateAncestor(
@@ -330,6 +365,13 @@ public sealed class CodexProcessMonitor
 
             foreach (var childId in childIds)
             {
+                if (excludedSelfProbeRoots.Contains(childId))
+                {
+                    // Prune self-spawned probe subtrees even when nested under
+                    // an outer real Codex process tree (e.g. codex -> TokenScope -> probe codex -> conhost).
+                    continue;
+                }
+
                 var classification = new ProcessTreeClassification(
                     childId,
                     current.RootId,
@@ -524,6 +566,273 @@ public sealed class CodexProcessMonitor
     {
         var normalized = Path.GetFileNameWithoutExtension(processName.Trim());
         return string.Equals(normalized, "codex", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsTokenScopeHostProcessName(string processName)
+    {
+        var fileName = Path.GetFileName(processName.Trim());
+        if (fileName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+        {
+            fileName = fileName[..^4];
+        }
+
+        const string hostPrefix = "TokenScope";
+        return string.Equals(fileName, hostPrefix, StringComparison.OrdinalIgnoreCase)
+            || (fileName.StartsWith(hostPrefix + ".", StringComparison.OrdinalIgnoreCase)
+                && (string.Equals(fileName[(hostPrefix.Length + 1)..], "App", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(fileName[(hostPrefix.Length + 1)..], "Cli", StringComparison.OrdinalIgnoreCase)));
+    }
+
+    private static bool IsExcludedSelfProcess(
+        int processId,
+        IReadOnlyDictionary<int, string> processNames,
+        IReadOnlyDictionary<int, int> parentProcessIds,
+        int? excludedAncestorProcessId,
+        IReadOnlyDictionary<int, string?>? commandLines)
+    {
+        var underExcludedAncestor = excludedAncestorProcessId is > 0
+            && HasAncestor(processId, excludedAncestorProcessId.Value, parentProcessIds);
+        var underTokenScopeHost = HasTokenScopeHostAncestor(
+            processId,
+            processNames,
+            parentProcessIds);
+        if (!underExcludedAncestor && !underTokenScopeHost)
+        {
+            return false;
+        }
+
+        if (commandLines is not null
+            && commandLines.TryGetValue(processId, out var commandLine)
+            && !string.IsNullOrWhiteSpace(commandLine))
+        {
+            return IsCodexAppServerCommandLine(commandLine)
+                || IsCodexProbeCommandLine(commandLine);
+        }
+
+        // Without a command line, any codex child spawned under TokenScope
+        // itself is an internal one-shot probe (app-server / --version).
+        return true;
+    }
+
+    internal static bool IsCodexAppServerCommandLine(string? commandLine)
+    {
+        if (string.IsNullOrWhiteSpace(commandLine))
+        {
+            return false;
+        }
+
+        var tokens = TokenizeCommandLine(commandLine);
+        if (tokens.Count < 2)
+        {
+            return false;
+        }
+
+        var subcommand = FindCodexSubcommand(tokens);
+        return string.Equals(subcommand, "app-server", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsCodexProbeCommandLine(string? commandLine)
+    {
+        if (string.IsNullOrWhiteSpace(commandLine))
+        {
+            return false;
+        }
+
+        var tokens = TokenizeCommandLine(commandLine);
+        if (tokens.Count < 2)
+        {
+            return false;
+        }
+
+        return string.Equals(tokens[1], "--version", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(tokens[1], "-V", StringComparison.Ordinal);
+    }
+
+    private static string? FindCodexSubcommand(IReadOnlyList<string> tokens)
+    {
+        for (var index = 1; index < tokens.Count; index++)
+        {
+            var token = tokens[index];
+            if (token.Length == 0)
+            {
+                continue;
+            }
+
+            if (token[0] == '-')
+            {
+                if (!token.Contains('=', StringComparison.Ordinal)
+                    && ValueTakingLeadingCodexFlags.Contains(token)
+                    && index + 1 < tokens.Count)
+                {
+                    index++;
+                }
+
+                continue;
+            }
+
+            return token;
+        }
+
+        return null;
+    }
+
+    private static List<string> TokenizeCommandLine(string commandLine)
+    {
+        var tokens = new List<string>();
+        var current = new System.Text.StringBuilder();
+        var inQuotes = false;
+        var hasToken = false;
+
+        for (var i = 0; i < commandLine.Length; i++)
+        {
+            var ch = commandLine[i];
+            if (ch == '\\' && i + 1 < commandLine.Length && commandLine[i + 1] == '"')
+            {
+                current.Append('"');
+                hasToken = true;
+                i++;
+                continue;
+            }
+
+            if (ch == '"')
+            {
+                inQuotes = !inQuotes;
+                hasToken = true;
+                continue;
+            }
+
+            if (!inQuotes && char.IsWhiteSpace(ch))
+            {
+                if (hasToken)
+                {
+                    tokens.Add(current.ToString());
+                    current.Clear();
+                    hasToken = false;
+                }
+
+                continue;
+            }
+
+            current.Append(ch);
+            hasToken = true;
+        }
+
+        if (hasToken)
+        {
+            tokens.Add(current.ToString());
+        }
+
+        return tokens;
+    }
+
+    private static bool HasAncestor(
+        int processId,
+        int ancestorId,
+        IReadOnlyDictionary<int, int> parentProcessIds)
+    {
+        var visited = new HashSet<int> { processId };
+        var current = processId;
+        for (var depth = 0; depth < 64; depth++)
+        {
+            if (!parentProcessIds.TryGetValue(current, out var parent)
+                || parent <= 0
+                || !visited.Add(parent))
+            {
+                return false;
+            }
+
+            if (parent == ancestorId)
+            {
+                return true;
+            }
+
+            current = parent;
+        }
+
+        return false;
+    }
+
+    private static bool HasTokenScopeHostAncestor(
+        int processId,
+        IReadOnlyDictionary<int, string> processNames,
+        IReadOnlyDictionary<int, int> parentProcessIds)
+    {
+        var visited = new HashSet<int> { processId };
+        var current = processId;
+        for (var depth = 0; depth < 64; depth++)
+        {
+            if (!parentProcessIds.TryGetValue(current, out var parent)
+                || parent <= 0
+                || !visited.Add(parent))
+            {
+                return false;
+            }
+
+            if (processNames.TryGetValue(parent, out var parentName)
+                && IsTokenScopeHostProcessName(parentName))
+            {
+                return true;
+            }
+
+            current = parent;
+        }
+
+        return false;
+    }
+
+    private static DateTimeOffset? TryReadCurrentProcessStartTime()
+    {
+        try
+        {
+            using var current = Process.GetCurrentProcess();
+            return current.StartTime;
+        }
+        catch (Exception exception) when (
+            exception is InvalidOperationException
+                or System.ComponentModel.Win32Exception
+                or NotSupportedException)
+        {
+            return null;
+        }
+    }
+
+    private static IReadOnlyDictionary<int, int> FilterStaleRecycledSelfParentEdges(
+        IReadOnlyDictionary<int, ObservedProcess> discovered,
+        IReadOnlyDictionary<int, int> parentProcessIds,
+        int currentProcessId,
+        DateTimeOffset? currentStartedAt)
+    {
+        if (currentStartedAt is null || currentProcessId <= 0)
+        {
+            return parentProcessIds;
+        }
+
+        Dictionary<int, int>? filtered = null;
+        var threshold = currentStartedAt.Value.AddSeconds(-1);
+        foreach (var (childId, parentId) in parentProcessIds)
+        {
+            if (parentId != currentProcessId || !discovered.TryGetValue(childId, out var child))
+            {
+                continue;
+            }
+
+            try
+            {
+                if (child.Process.StartTime < threshold)
+                {
+                    filtered ??= new Dictionary<int, int>(parentProcessIds);
+                    filtered.Remove(childId);
+                }
+            }
+            catch (Exception exception) when (
+                exception is InvalidOperationException
+                    or System.ComponentModel.Win32Exception
+                    or NotSupportedException)
+            {
+            }
+        }
+
+        return filtered ?? parentProcessIds;
     }
 
     private static bool HasCandidateAncestor(

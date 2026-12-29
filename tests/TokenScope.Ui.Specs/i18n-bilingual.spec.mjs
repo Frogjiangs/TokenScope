@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { readdir, readFile } from "node:fs/promises";
 import { test } from "node:test";
 import { createContext, runInContext } from "node:vm";
 
 const webRoot = new URL("../../src/TokenScope.App/wwwroot/", import.meta.url);
-const [i18nSource, i18nCss, indexHtml] = await Promise.all([
+const [i18nSource, translateSource, dictCore, dictProviders, dictDev, sentences, i18nCss, indexHtml] = await Promise.all([
   readFile(new URL("i18n.js", webRoot), "utf8"),
+  readFile(new URL("i18n-translate.js", webRoot), "utf8"),
+  ...["core", "providers", "dev", "sentences"].map(name => readFile(new URL(`i18n-dict-${name}.js`, webRoot), "utf8")),
   readFile(new URL("i18n.css", webRoot), "utf8"),
   readFile(new URL("index.html", webRoot), "utf8"),
 ]);
@@ -15,9 +17,11 @@ function createMockEnv({
   search = "",
   storedLang = null,
   dicts = null,
-  hideTopbar = false,
-  overlay = false,
   title = "TokenScope · 本机模型用量",
+  dictionaries = false,
+  english = true, // the English files are there; without them a page has to ask for them
+  defaultLang = null,
+  languages = ["en-US"],
 } = {}) {
   const storage = new Map();
   if (storedLang !== null) storage.set("tokenscope.lang", storedLang);
@@ -82,6 +86,9 @@ function createMockEnv({
       this.parentNode = null;
       this.childNodes = [];
     }
+    get firstChild() { return this.childNodes[0] ?? null; }
+    get lastChild() { return this.childNodes.at(-1) ?? null; }
+    get previousSibling() { return this.parentNode?.childNodes[this.parentNode.childNodes.indexOf(this) - 1] ?? null; }
     get isConnected() {
       let cur = this;
       while (cur) {
@@ -249,12 +256,12 @@ function createMockEnv({
 
   doc.documentElement = new MockElement("HTML", doc);
   doc.documentElement.lang = "zh-CN";
+  if (defaultLang) doc.documentElement.setAttribute("data-default-lang", defaultLang);
   doc.head = new MockElement("HEAD", doc);
   doc.titleEl = new MockElement("TITLE", doc);
   doc.titleEl.appendChild(new MockText(title, doc));
   doc.head.appendChild(doc.titleEl);
   doc.body = new MockElement("BODY", doc);
-  if (overlay) doc.body.dataset.view = "overlay";
   doc.documentElement.appendChild(doc.head);
   doc.documentElement.appendChild(doc.body);
 
@@ -263,7 +270,6 @@ function createMockEnv({
   appShell.id = "app-shell";
   const topbar = doc.createElement("header");
   topbar.className = "topbar";
-  if (hideTopbar) topbar.hidden = true;
   const actions = doc.createElement("div");
   actions.className = "topbar-actions";
   const themeBtn = doc.createElement("button");
@@ -362,6 +368,8 @@ function createMockEnv({
 
   const sandbox = {
     document: doc,
+    console,
+    navigator: { language: languages[0], languages },
     location: { pathname: "/", search, hash: "" },
     history: {
       state: null,
@@ -405,6 +413,8 @@ function createMockEnv({
   }
 
   const context = createContext(sandbox);
+  if (dictionaries) for (const file of [dictCore, dictProviders, dictDev, sentences]) runInContext(file, context);
+  if (english) runInContext(translateSource, context);
   runInContext(i18nSource, context);
 
   return {
@@ -491,7 +501,7 @@ test("shard dictionary contract: core/providers/dev exact & patterns merge and o
 });
 
 test("built-in unit conversions, countdown/time templates, quota prefixes, dates and compound splitting", () => {
-  const { i18n } = createMockEnv();
+  const { i18n } = createMockEnv({ dictionaries: true });
 
   // Compact Chinese number units
   assert.equal(i18n.translateText("1.25 亿"), "125M");
@@ -521,30 +531,20 @@ test("built-in unit conversions, countdown/time templates, quota prefixes, dates
   assert.equal(i18n.translateText("余 <0.1%"), "<0.1% left");
   assert.equal(i18n.translateText("已用 21%"), "21% used");
   assert.equal(i18n.translateText("上次 97.3%"), "Last 97.3%");
-  assert.equal(i18n.translateText("近 7 天"), "Last 7 Days");
-  assert.equal(i18n.translateText("近 48 小时"), "Last 48 Hours");
+  assert.equal(i18n.translateText("近 7 天"), "Last 7d");
+  assert.equal(i18n.translateText("近 48 小时"), "Last 48h");
   assert.equal(i18n.translateText("5 小时"), "5h");
   assert.equal(i18n.translateText("7 天"), "7d");
-  assert.equal(i18n.translateText("重置于 14:30"), "Resets at 14:30");
-  assert.equal(i18n.translateText("3 小时 15 分钟后重置"), "3h 15m until reset");
+  assert.equal(i18n.translateText("重置于 14:30"), "Resets 14:30");
+  assert.equal(i18n.translateText("3 小时 15 分钟后重置"), "Resets in 3h 15m");
 
   // Compound separator recursive decomposition
-  assert.equal(
-    i18n.translateText("总览 · 近 7 天 · 余 82.5%"),
-    "Overview · Last 7 Days · 82.5% left",
-  );
-  assert.equal(
-    i18n.translateText("主力模型｜额度历史 | 模型明细"),
-    "Primary Models | Quota History | Model Details",
-  );
-  assert.equal(i18n.translateText("主进程 / 子进程"), "Main Process / Child Processes");
-  assert.equal(i18n.translateText("模型：GPT-5.4；状态：正常"), "Model: GPT-5.4; Status: Healthy");
-  assert.equal(i18n.translateText("输入、缓存、输出"), "Input, Cache, Output");
-  assert.equal(i18n.translateText("模型用量（近 30 天）"), "Model Usage (Last 30 Days)");
+  assert.equal(i18n.translateText("总览 · 近 7 天 · 余 82.5%"), "Overview · Last 7d · 82.5% left");
+  assert.equal(i18n.translateText("主力模型｜额度历史 | 模型明细"), "Main Models | Quota History | Model Details");
+  assert.equal(i18n.translateText("模型：GPT-5.4；状态：正常"), "Model: GPT-5.4; Status: Normal");
+  assert.equal(i18n.translateText("模型用量（近 30 天）"), "Model Usage (Last 30d)");
   assert.equal(i18n.translateText("12月25日（周五）"), "Dec 25 (Fri)");
-  assert.equal(i18n.translateText("1 分钟/点 · 等待读取"), "1m/pt · Waiting to load");
-  // Adjacent longest-match phrases insert clean English spacing
-  assert.equal(i18n.translateText("历史状态"), "History Status");
+  assert.equal(i18n.translateText("1 分钟/点 · 等待读取"), "1m per point · Waiting to load");
 
   // Pure ASCII passes through untouched
   assert.equal(i18n.translateText("GPT-5.4 · 125.0M tok/s"), "GPT-5.4 · 125.0M tok/s");
@@ -581,9 +581,9 @@ test("lossless bilingual round-trip across HTML, SVG, <option>, attributes, titl
   assert.equal(elements.svgText.textContent, "125M");
   assert.equal(elements.svgTspan.textContent, "23.4K");
   assert.equal(elements.opt1.textContent, "Main Window");
-  assert.equal(elements.opt2.textContent, "Last 7 Days");
+  assert.equal(elements.opt2.textContent, "Last 7d");
   assert.equal(elements.heading.getAttribute("data-label"), "Quota History");
-  assert.equal(elements.heading.getAttribute("data-tooltip"), "Last 7 Days · 82.5% left");
+  assert.equal(elements.heading.getAttribute("data-tooltip"), "Last 7d · 82.5% left");
   assert.equal(elements.searchInput.getAttribute("placeholder"), "Task Name");
   assert.equal(elements.themeBtn.getAttribute("title"), "Toggle theme");
   // <code> is intentionally skipped
@@ -651,83 +651,149 @@ test("MutationObserver re-entrancy guard prevents infinite loops even under sync
   assert.ok(env.getObserverInvocations() <= 3, "must not enter a mutation feedback loop");
 });
 
-test("toggle button injects into .topbar-actions before #theme-toggle, and floats when topbar is hidden", () => {
-  const normal = createMockEnv();
-  const btn = normal.document.querySelector("[data-i18n-toggle]");
-  assert.ok(btn, "toggle button should be injected");
-  assert.equal(btn.parentNode, normal.elements.actions);
-  assert.equal(normal.elements.actions.childNodes[0], btn);
-  assert.equal(normal.elements.actions.childNodes[1], normal.elements.themeBtn);
-  assert.equal(btn.classList.contains("ts-lang-toggle--floating"), false);
-  assert.ok(btn.getAttribute("aria-label"));
-  assert.ok(btn.getAttribute("title"));
-
-  // Clicking toggles language immediately
+test("the button stands first in the heading, and not where the heading is not shown to anybody", () => {
+  const env = createMockEnv();
+  const btn = env.document.querySelector("[data-i18n-toggle]");
+  assert.equal(btn.parentNode, env.elements.actions);
+  assert.deepEqual(env.elements.actions.childNodes.slice(0, 2), [btn, env.elements.themeBtn]);
+  assert.ok(btn.getAttribute("aria-label") && btn.getAttribute("title"));
   btn.click();
-  assert.equal(normal.i18n.getLang(), "en");
+  assert.equal(env.i18n.getLang(), "en");
   btn.click();
-  assert.equal(normal.i18n.getLang(), "zh");
-
-  // Hidden topbar -> floats gracefully on document.body
-  const hiddenTop = createMockEnv({ hideTopbar: true });
-  const floatBtn = hiddenTop.document.querySelector("[data-i18n-toggle]");
-  assert.ok(floatBtn);
-  assert.equal(floatBtn.parentNode, hiddenTop.document.body);
-  assert.equal(floatBtn.classList.contains("ts-lang-toggle--floating"), true);
-
-  // Overlay view -> also floats on document.body
-  const overlayEnv = createMockEnv({ overlay: true });
-  const overlayBtn = overlayEnv.document.querySelector("[data-i18n-toggle]");
-  assert.ok(overlayBtn);
-  assert.equal(overlayBtn.parentNode, overlayEnv.document.body);
-  assert.equal(overlayBtn.classList.contains("ts-lang-toggle--floating"), true);
+  assert.equal(env.i18n.getLang(), "zh");
 });
 
-test("index.html loads i18n.css and dict+engine scripts in order before app/providers without inline scripts", () => {
+test("Chinese stays as it is: nothing is loaded, nothing watches the page, no text is written", async () => {
+  const env = createMockEnv({ english: false });
+  const texts = () => {
+    const out = [];
+    const walk = node => {
+      if (node.hasAttribute?.("data-i18n-toggle")) return;
+      if (node.nodeType === 3) out.push(node.nodeValue);
+      else for (const name of ["title", "aria-label", "placeholder", "data-label", "data-tooltip"]) out.push(node.getAttribute(name));
+      node.childNodes.forEach(walk);
+    };
+    walk(env.document.documentElement);
+    return out;
+  };
+  const before = texts();
+  assert.equal(env.i18n.getLang(), "zh");
+  assert.ok(before.includes("主力模型") && before.includes("切换主题") && before.includes("1.25 亿"));
+  assert.equal(env.observers.length, 0, "no observer in Chinese");
+  assert.equal(env.document.querySelector("script"), null, "no dictionary is asked for in Chinese");
+
+  // What the program writes, and what it asks about what it wrote, passes through.
+  env.elements.heading.childNodes[0].nodeValue = "05:19 的 6.6% − 此后用的 1.81 亿";
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(env.elements.heading.textContent, "05:19 的 6.6% − 此后用的 1.81 亿");
+  assert.equal(env.i18n.sourceText(env.elements.heading), "05:19 的 6.6% − 此后用的 1.81 亿");
+  assert.equal(env.i18n.sameMarkup(env.elements.heading, "x"), false);
+  env.i18n.setLang("zh");
+  env.i18n.apply();
+  env.elements.heading.childNodes[0].nodeValue = "主力模型";
+  assert.deepEqual(texts(), before);
+  assert.equal(env.observers.length, 0);
+});
+
+test("a click on EN asks for the English files in their order", () => {
+  const env = createMockEnv({ english: false });
+  env.document.querySelector("[data-i18n-toggle]").click();
+  const asked = env.document.head.childNodes.filter(node => node.tagName === "SCRIPT").map(node => node.src);
+  assert.deepEqual(asked, ["/i18n-dict-core.js", "/i18n-dict-providers.js", "/i18n-dict-dev.js",
+    "/i18n-dict-sentences.js", "/i18n-translate.js"]);
+  assert.equal(env.elements.heading.textContent, "主力模型", "Chinese until they are there");
+});
+
+test("a new installation follows the browser; every other one is Chinese until somebody chooses", () => {
+  const lang = options => createMockEnv(options).i18n.getLang();
+  assert.equal(lang({ languages: ["en-US"] }), "zh", "TokenScope was used here before");
+  assert.equal(lang({ defaultLang: "auto", languages: ["en-US", "zh-CN"] }), "en");
+  assert.equal(lang({ defaultLang: "auto", languages: ["zh-TW"] }), "zh");
+  assert.equal(lang({ defaultLang: "auto", languages: ["de-DE"] }), "en");
+  assert.equal(lang({ defaultLang: "en", languages: ["zh-CN"] }), "en", "chosen in the tray");
+  assert.equal(lang({ defaultLang: "auto", languages: ["en-US"], storedLang: "zh" }), "zh");
+});
+
+test("a sentence is translated as a whole or not at all", () => {
+  const t = createMockEnv({ dictionaries: true }).i18n.translateText;
+  for (const [zh, en] of [
+    ["05:19 的 6.6% − 此后用的 1.81 亿", "6.6% at 05:19 − 181M used since"],
+    ["05:19 的 6.6%\n− 此后用的 1.81 亿", "6.6% at 05:19\n− 181M used since"],
+    ["上次估算\n12:57 按 27.5%", "Last estimate\n27.5% at 12:57"],
+    ["上次估算 · 12:57 按 27.5%", "Last estimate · 27.5% at 12:57"],
+    ["截至 12/27 02:32", "As of 12/27 02:32"],
+    ["截至\u00a002:32", "As of 02:32"],
+    ["余\u00a0$12.50 / 整\u2060轮\u00a0$29.10", "$12.50 left of $29.10"],
+    ["近 24 小时 · 6 条线 · 412 次读数 · 5 小时额度重置 3 次", "Last 24h · 6 lines · 412 readings · 5h quota resets: 3"],
+    ["只用 Astra 时剩余 Token", "Tokens left, Astra only"],
+    ["约 2.40 亿", "~240M"],
+    ["Google · Weekly · 7 天额度 · 历史：12:09–12:51 没有读数，前后从 74.5% 降到 73.6%",
+      "Google · Weekly · 7d quota · past: no reading 12:09–12:51; fell from 74.5% to 73.6%"],
+    ["今天 16:27（2 小时 57 分钟后）", "today 16:27 (in 2h 57m)"],
+    ["7 天额度 · 25 个读数", "7d quota · 25 readings"],
+    ["1 分钟/点 · 1 个有记录桶 · 7 个无观测桶", "1m per point · 1 with records · 7 unobserved"],
+    ["用了 826,900 Token · 1 次调用", "826,900 tokens used · 1 call"],
+    ["按本轮实测换算：12 个百分点用掉 340 个套餐单位。读数取整的误差已算进范围；还没结算的用量和付费余额另外列出。",
+      "Measured in this period: 12 pts took 340 plan units. The range includes rounding of the readings. Unsettled use and the paid balance are listed apart."],
+    ["最近一次启动尝试：12-28 13:05 冷启动就绪（4.2 秒）。", "Last start: 12-28 13:05 ready after a cold start (4.2s)."],
+    // The title of a task is the user's own and stays.
+    ["给账本加索引 · 二 · 技术标识 9cce24dc", "给账本加索引 · 二 · ID 9cce24dc"],
+  ]) assert.equal(t(zh), en, zh);
+  // Half of it has a rule. All of it stays as it was written.
+  assert.equal(t("截至 02:32 尚无此种情形的说法"), "截至 02:32 尚无此种情形的说法");
+});
+
+test("every text of the desktop windows has its English", async () => {
+  const desktop = new URL("../../src/TokenScope.App/Desktop/", import.meta.url);
+  const names = ["NativeStrings", "NativeCompactWindow", "NativeOverlayWindow", "NativeQuickLookPanel", "TrayIconController",
+    "DashboardWindow", "NativeTelemetryWindowBase"];
+  const [table, ...windows] = await Promise.all([...names.map(name => new URL(name + ".cs", desktop)),
+    new URL("../App.xaml.cs", desktop)].map(file => readFile(file, "utf8")));
+  const bare = text => text.replace(/^[ ·]+| +$/g, "");
+  const known = new Set([...table.matchAll(/^\s+"((?:[^"\\]|\\.)*)" => "/gm)].map(match => bare(match[1])));
+  const asked = windows.flatMap(source => source.split("\n").filter(line => !/^\s*\/\//.test(line) && !/夹具模式/.test(line))
+    .flatMap(line => [...line.matchAll(/(\$?)"((?:[^"\\]|\\.)*[\u4e00-\u9fff](?:[^"\\]|\\.)*)"/g)])
+    .flatMap(([, built, text]) => built ? text.replace(/\{[^{}]*\}/g, " ").match(/[\u4e00-\u9fff]+/g) : [text]));
+  assert.ok(asked.length > 100);
+  const own = new Set(["Language / 语言", "中文", "亿", "万"]); // numbers have a format of their own
+  assert.deepEqual(asked.filter(text => !known.has(bare(text)) && !own.has(text)), []);
+});
+
+test("every Chinese label written by a style sheet has its English", async () => {
+  const web = new URL("../../src/TokenScope.App/wwwroot/", import.meta.url);
+  const last = text => text.replace(/\/\*[\s\S]*?\*\//g, "").split(/[{};]/).at(-1).trim().replace(/^& (?:> )?/, "");
+  const labels = css => [...css.matchAll(/content:\s*"([^"]*[\u4e00-\u9fff（）][^"]*)"/g)]
+    .map(match => last(css.slice(0, css.lastIndexOf("{", match.index))));
+  const files = (await readdir(web)).filter(name => name.endsWith(".css") && name !== "i18n.css");
+  const english = await readFile(new URL("i18n.css", web), "utf8");
+  const asked = (await Promise.all(files.map(async name => labels(await readFile(new URL(name, web), "utf8"))))).flat();
+  assert.ok(asked.length >= 24, String(asked.length));
+  assert.deepEqual(asked.filter(selector => !english.includes(selector)), []);
+  assert.deepEqual(labels(english), []);
+});
+
+test("the page names only what Chinese needs, ahead of the style sheets it would wait for", () => {
   assert.match(indexHtml, /<link rel="stylesheet" href="\/i18n\.css">/);
   assert.doesNotMatch(indexHtml, /<script(?![^>]*\bsrc=)[^>]*>/i, "CSP forbids inline <script>");
-
-  const order = [
-    '<script src="/i18n-dict-core.js"></script>',
-    '<script src="/i18n-dict-providers.js"></script>',
-    '<script src="/i18n-dict-dev.js"></script>',
-    '<script src="/i18n.js"></script>',
-    '<script src="/app.js?v=shell1" type="module"></script>',
-    '<script src="/providers.js?v=ds1" type="module"></script>',
-  ];
-  let prev = -1;
-  for (const tag of order) {
-    const idx = indexHtml.indexOf(tag);
-    assert.ok(idx > prev, `Expected ${tag} in strict load order`);
-    prev = idx;
-  }
-
-  // Original Chinese static copy in index.html remains intact
+  assert.doesNotMatch(indexHtml, /i18n-(?:dict|translate)/);
+  const at = tag => indexHtml.indexOf(tag);
+  assert.ok(at('<script src="/i18n.js"></script>') > 0);
+  assert.ok(at('<script src="/i18n.js"></script>') < at('<link rel="stylesheet"'));
   assert.match(indexHtml, /<title>TokenScope · 本机模型用量<\/title>/);
   assert.match(indexHtml, />主力模型<\/h2>/);
-  assert.match(i18nCss, /\.ts-lang-toggle--floating/);
+  assert.match(i18nCss, /\.ts-lang-toggle/);
 });
 
 test("audited overrides take highest precedence over all 3 shards and preserve whitespace-padded keys", async () => {
-  const [dictCore, dictProviders, dictDev] = await Promise.all([
-    readFile(new URL("i18n-dict-core.js", webRoot), "utf8"),
-    readFile(new URL("i18n-dict-providers.js", webRoot), "utf8"),
-    readFile(new URL("i18n-dict-dev.js", webRoot), "utf8"),
-  ]);
-
-  const env = createMockEnv();
-  const ctx = createContext(env.window);
-  runInContext(dictCore, ctx);
-  runInContext(dictProviders, ctx);
-  runInContext(dictDev, ctx);
-  const { i18n } = env;
+  const { i18n } = createMockEnv({ dictionaries: true });
 
   // Canonical terminology overrides beat core/providers/dev conflicts
   assert.equal(i18n.translateText("次窗口"), "Secondary Window");
   assert.equal(i18n.translateText("近期满额用量"), "Recent Full-Quota Usage");
   assert.equal(i18n.translateText("读取中"), "Loading");
   assert.equal(i18n.translateText("Token 流"), "Token Flow");
-  assert.equal(i18n.translateText("模型容量对照"), "Model Capacity Comparison");
+  assert.equal(i18n.translateText("模型容量对照"), "Model Comparison");
 
   // All 9 intentional whitespace-padded keys match verbatim without .trim()
   const paddedCases = [
@@ -747,18 +813,7 @@ test("audited overrides take highest precedence over all 3 shards and preserve w
 });
 
 test("visual-audit and full-corpus dynamic strings produce zero residual CJK under all 3 shards", async () => {
-  const [dictCore, dictProviders, dictDev] = await Promise.all([
-    readFile(new URL("i18n-dict-core.js", webRoot), "utf8"),
-    readFile(new URL("i18n-dict-providers.js", webRoot), "utf8"),
-    readFile(new URL("i18n-dict-dev.js", webRoot), "utf8"),
-  ]);
-
-  const env = createMockEnv();
-  const ctx = createContext(env.window);
-  runInContext(dictCore, ctx);
-  runInContext(dictProviders, ctx);
-  runInContext(dictDev, ctx);
-  const { i18n } = env;
+  const { i18n } = createMockEnv({ dictionaries: true });
 
   const exactChecks = [
     ["今日占比", "Today's share"],
@@ -767,16 +822,16 @@ test("visual-audit and full-corpus dynamic strings produce zero residual CJK und
     ["仅个人", "Personal only"],
     ["2 条线路", "2 routes"],
     ["3 条线路", "3 routes"],
-    ["对应调用缺少速度档，无法核对套餐扣费。", "Missing speed tier on matching calls; plan billing cannot be reconciled."],
+    ["对应调用缺少速度档，无法核对套餐扣费。", "Speed tier missing, so plan use cannot be checked."],
     ["2 次账户确认重置", "2 account-confirmed resets"],
     ["3 补充观测", "3 supplemental observations"],
-    ["3 个补充观测", "3 supplemental observations"],
+    ["3 个补充观测", "3 extra readings"],
     ["本机缺口观测", "Local gap observation"],
     ["间断处不补 0", "No zero-fill across gaps"],
     ["悬停或按左右键看详情", "Hover or press Left/Right for details"],
     ["历史日志已扫描", "History logs scanned"],
     ["14 时间段有记录", "14 active buckets"],
-    ["14 个时间段有记录", "14 active buckets"],
+    ["14 个时间段有记录", "14 with records"],
     ["校准方式", "Calibration method"],
     ["5 小时会话池", "5h Session Pool"],
     ["5 小时全模型池", "5h All-Model Pool"],
@@ -787,8 +842,8 @@ test("visual-audit and full-corpus dynamic strings produce zero residual CJK und
     ["60 时间桶", "60 buckets"],
     ["60 个时间桶", "60 buckets"],
     ["已连 2 对话目录", "2 transcript folders connected"],
-    ["已接入 2 个对话目录", "2 transcript folders connected"],
-    ["已记吞吐", "Recorded throughput"],
+    ["已接入 2 个对话目录", "2 conversation folders connected"],
+    ["已记吞吐", "Throughput"],
     ["按本池估算", "Estimated from this pool"],
     ["周窗", "Weekly"],
     ["Gemini 周窗", "Gemini Weekly"],
@@ -829,4 +884,62 @@ test("visual-audit and full-corpus dynamic strings produce zero residual CJK und
     assert.doesNotMatch(actual, cjkRe, `Residual CJK in ${JSON.stringify(zh)} => ${JSON.stringify(actual)}`);
     assert.doesNotMatch(actual, /\$\d+|\bundefined\b|\bNaN\b/);
   }
+});
+
+test("r58-pages wording changes translate cleanly with zero residual CJK and cover data-why", async () => {
+  const { i18n, document } = createMockEnv({ dictionaries: true });
+  const cjkRe = /[\u4e00-\u9fff]/;
+
+  const cases = [
+    ["眼下受 7 天额度限制，最多约 2.04 亿", "Capped by 7d quota at ~204M"],
+    ["眼下受 5 小时额度限制，最多约 12.69 亿", "Capped by 5h quota at ~1.27B"],
+    ["7 天额度已用完，眼下用不了", "7d quota used up; unavailable now"],
+    ["5 小时额度已用完，眼下用不了", "5h quota used up; unavailable now"],
+    ["更新于 13:53 · 没有 5 小时读数", "Updated 13:53 · no 5h reading"],
+    ["缺新的 5 小时额度读数、缺新的专用额度读数 · 13:53", "5h quota reading old, dedicated quota reading old · 13:53"],
+    ["缺 Gemini 额度读数 · 快照 13:53", "Gemini quota reading missing · Snapshot 13:53"],
+    ["机构缺新的 5 小时额度读数", "Organization: 5h quota reading old"],
+    ["个人缺 7 天额度读数", "Personal: 7d quota reading missing"],
+    ["机构部分读数", "Organization: partial readings"],
+    ["今天没用", "Not used today"],
+    ["占今天用量 12.3%", "12.3% of today"],
+    ["占今天用量 —", "— of today"],
+    ["还受共用的 26.4% 限制", "also capped by shared 26.4%"],
+    ["所有账号今日共 ", "All accounts today: "],
+    ["所有账号今日共 精确 1,234,567 Token", "All accounts today: exactly 1,234,567 tokens"],
+    ["其中 T3 主对话", "T3 main chat"],
+    ["本机 5 小时用量与预算", "Local 5h Usage & Budget"],
+    ["本机按首个请求自己划的 5 小时，不是官方重置。官方重置见各账户额度。", "Local 5h window from the first request, not an official reset. Official resets are in Quotas by account."],
+    ["最近的本机 5 小时", "Latest local 5h windows"],
+    ["最近的本机 5 小时 · 已读部分", "Latest local 5h windows · Read portion"],
+    ["近 6 小时 Token 流", "Token Flow · Last 6h"],
+    ["近 7 天 Token 流", "Token Flow · Last 7d"],
+    ["只有近 1 小时分账号", "By account in last 1h only"],
+    ["机构，只有近 1 小时分账号", "Organization, by account in last 1h only"],
+    ["官方活动：到 01/03 19:00 前，用量只算一半", "Official offer: use counts half until 01/03 19:00"],
+    ["官方活动：到 01/03 19:00 前，用量只算 40%", "Official offer: use counts 40% until 01/03 19:00"],
+    ["排查用", "Diagnostics"],
+    ["个人 7 天 · 以前的记录 12/27–12/28", "Personal 7d · past 12/27–12/28"],
+    ["Gemini 7 天·以前 12/27", "Gemini 7d · past 12/27"],
+    ["这一轮用得还少，先按上一轮取样：额度每降 1 个百分点，约用 12.5 个套餐单位。", "Little used in this period, so the last one counts: ~12.5 plan units per 1% used."],
+    ["按两轮取样（本轮 10 个百分点，上一轮 20 个百分点）：额度每降 1 个百分点，约用 12.5 个套餐单位。", "From two periods (10 pts now, 20 pts before): ~12.5 plan units per 1% used."],
+    ["按本轮取样：额度每降 1 个百分点，约用 12.5 个套餐单位。", "From this period: ~12.5 plan units per 1% used."],
+  ];
+  for (const [zh, expected] of cases) {
+    const actual = i18n.translateText(zh);
+    assert.equal(actual, expected, `r58-pages wording mismatch for ${JSON.stringify(zh)}`);
+    assert.doesNotMatch(actual, cjkRe);
+  }
+
+  // Verify data-why attribute translates in English and restores in Chinese.
+  const btn = document.createElement("button");
+  btn.setAttribute("data-why", "只有近 1 小时分账号");
+  btn.setAttribute("aria-label", "机构，只有近 1 小时分账号");
+  document.body.appendChild(btn);
+  await i18n.setLang("en", { persist: false, silent: true });
+  assert.equal(btn.getAttribute("data-why"), "By account in last 1h only");
+  assert.equal(btn.getAttribute("aria-label"), "Organization, by account in last 1h only");
+  await i18n.setLang("zh", { persist: false, silent: true });
+  assert.equal(btn.getAttribute("data-why"), "只有近 1 小时分账号");
+  assert.equal(btn.getAttribute("aria-label"), "机构，只有近 1 小时分账号");
 });

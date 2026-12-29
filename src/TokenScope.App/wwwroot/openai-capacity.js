@@ -1,6 +1,9 @@
 // Capacity and the selected history sample come only from the versioned
 // quota payload. Ledger usage and actual charges stay separate.
 import { known, formatTokens, formatUsd, modelSeries, number, reasonText } from "./t3-dashboard.js";
+import { codexLimit, leftText, pageFigures, quotaWords } from "./quota-figures.js";
+import { tierLabel, basisLabel, priceTierLabel, formatRoundUsdInterval, formatForecastUsd, unavailableReasonLabel,
+  formatExclusiveNotice, formatDualWindowNotice } from "./unified-forecast.js";
 
 const html = value => String(value ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;")
   .replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;");
@@ -213,12 +216,12 @@ export function capacityBounds(bounds) {
   return bounds.high === null ? "≥ " + low : bounds.low === bounds.high ? low : low + " – " + tokenBoundary.format(bounds.high);
 }
 
+// A limit is called by its length, as on every other page. Its place in the reply names it only when no length is known.
 export function capacityWindowLabel(win) {
   const minutes = win?.windowMinutes;
-  const span = !nonnegative(minutes) || minutes === 0 ? "" : minutes % 1440 === 0 ? minutes/1440 + " 天" :
-    minutes % 60 === 0 ? minutes/60 + " 小时" : minutes + " 分钟";
-  const name = win?.windowName === "primary" ? "主窗" : win?.windowName === "secondary" ? "次窗" : "额度窗口";
-  return [name, span].filter(Boolean).join(" · ");
+  if (nonnegative(minutes) && minutes > 0) return (minutes % 1440 === 0 ? minutes/1440 + " 天" :
+    minutes % 60 === 0 ? minutes/60 + " 小时" : minutes + " 分钟") + "额度";
+  return win?.windowName === "primary" ? "当前额度" : win?.windowName === "secondary" ? "另一份额度" : "其他额度";
 }
 
 const labels = data => new Map((Array.isArray(data?.models) ? data.models : []).filter(row => text(row?.modelId))
@@ -256,17 +259,22 @@ function meteredEvidence(metered) {
 function quoteValue(bounds, cls, row, field, expanded) {
   const mix = row.selectedMix;
   const metered = row.selectedMetered;
-  const estimated = mix || metered;
+  const forecast = row.selectedForecast;
+  const estimated = mix || metered || forecast;
   const exact = estimated ? tokenBoundary.format(bounds.value) : capacityBounds(bounds);
-  const display = estimated ? bounds.high === 0 ? "0" : "约 " + formatTokens(bounds.value) : shortRange(bounds);
+  const zero = forecast ? bounds.value === 0 : bounds.high === 0;
+  const display = estimated ? zero ? "0" : "约 " + formatTokens(bounds.value) : shortRange(bounds);
   const key = row.modelId + ":" + cls + ":" + field;
   const point = metered ? ' data-metered="true"' : "";
-  const range = metered ? "" : ` data-low="${bounds.low}" data-high="${bounds.high ?? ""}"`;
-  const precision = mix
+  const range = metered || forecast ? "" : ` data-low="${bounds.low}" data-high="${bounds.high ?? ""}"`;
+  const precision = forecast ? `<div class="balance-mix-rate">${html(priceTierLabel(forecast.priceTier))} · ${html(basisLabel(forecast.basisCode))}
+    <br>每百万 Token 的 API 等值 ${html(formatForecastUsd(forecast.usdPerMillion))}
+    <br>剩余 API 等值 ${html(formatForecastUsd(forecast.leftUsd))}
+    <br>整轮折合 API 价（90% 可能的范围） ${html(formatRoundUsdInterval(forecast.roundUsd))}</div>` : mix
     ? `${row.meteredFallback ? `<div class="balance-history-note"><b class="balance-no-history">${html(row.basisText)}</b></div>` : ""}${historyEvidence(mix,bounds)}`
     : metered ? meteredEvidence(metered) : "<br>" + html(row.basisText);
   return `<details class="balance-reading" data-quote="${html(key)}"${expanded?.has(key) ? " open" : ""}>
-    <summary aria-label="${field} ${estimated && bounds.high !== 0 ? "约 " : ""}${exact} Token，查看精确值与计费依据"><strong class="${cls}" title="${exact}"${estimated ? ` data-value="${bounds.value}"` : ""}${point}${range}>${display}</strong></summary>
+    <summary aria-label="${field} ${estimated && !zero ? "约 " : ""}${exact} Token，查看精确值与计费依据"><strong class="${cls}" title="${exact}"${estimated ? ` data-value="${bounds.value}"` : ""}${point}${range}>${display}</strong></summary>
     <div class="balance-precision"><b>${exact} Token</b>${precision}</div>
   </details>`;
 }
@@ -288,7 +296,7 @@ function spotlight(rows, names, expanded, ended, basis) {
       ? `<p class="balance-history-note"><b class="balance-no-history">${html(r.basisText)}</b></p>` : "";
     return `<article class="balance-feature ${modelSeries(r.modelId)}">
       <h3><i class="model-dot" aria-hidden="true"></i>${html(label)}</h3>
-      <div class="balance-forecast"><span>预计剩余 Token${note ? "（" + html(note) + "）" : ""}</span>${r.remainingTokens
+      <div class="balance-forecast"><span>只用 ${isAstra ? "Astra" : "Sol"} 时剩余 Token${note ? "（" + html(note) + "）" : ""}</span>${r.remainingTokens
         ? quoteValue(r.remainingTokens,"balance-primary",r,"预计剩余",expanded) : missing || '<b class="balance-no-rate">暂缺换算依据</b>'}</div>
       <div class="balance-total"><span>整轮</span>${r.fullTokens
         ? quoteValue(r.fullTokens,"balance-full",r,"整轮可用",expanded) : '<span>未换算</span>'}</div>
@@ -296,6 +304,20 @@ function spotlight(rows, names, expanded, ended, basis) {
       ${fallback}
     </article>`;
   }).join("")}</div>`;
+}
+
+// Until the first conversion comes, the cards already stand in their places and say what is known: the percentage of the
+// figure that every page shows. The rows are those of a finished card, so that nothing moves when the Tokens arrive.
+function waitingSpotlight(pending) {
+  const figure = pageFigures.current && codexLimit(pageFigures.current);
+  const { shown, ring } = quotaWords(figure, String);
+  if (!shown) return "";
+  return `<div class="balance-spotlight">${[["gpt-6.3-astra","GPT-6.3 Astra"],["gpt-6.2-sol","GPT-6.2 Sol"]].map(([id,label]) =>
+    `<article class="balance-feature ${modelSeries(id)}" data-waiting>
+      <h3><i class="model-dot" aria-hidden="true"></i>${label}</h3>
+      <div class="balance-forecast"><span>${ring === "live" ? "" : "上次"}额度剩余</span><strong class="balance-primary">${html(leftText(figure.left))}</strong></div>
+      <div class="balance-total"><span>预计剩余 Token</span><span class="balance-full">${pending ? "换算中" : "未换算"}</span></div>
+    </article>`).join("")}</div>`;
 }
 
 function spread(bounds, limit, floor) {
@@ -315,7 +337,7 @@ export function capacityOverview(official, label, clock, reset = clock) {
       <circle cx="22" cy="22" r="18" pathLength="100" stroke-dasharray="${remaining} 100" transform="rotate(-90 22 22)"${
         official.last ? ' style="stroke:var(--muted)"' : ""}/></svg>`;
   return `<div class="balance-meter${remaining<=10 ? " low" : ""}">${ring}<div><strong>${html(label)}</strong>
-    ${w ? `<span>${html(capacityWindowLabel(w))} · ${plan ? html(plan) + " · " : ""}${html(clock(w.observedAt))} 读数${official.last ? " · 等新读数" : ""}</span>` : ""}</div></div>
+    ${w ? `<span>共用一份${/^\d/.test(capacityWindowLabel(w)) ? " " : ""}${html(capacityWindowLabel(w))} · ${plan ? html(plan) + " · " : ""}${html(clock(w.observedAt))} 读数${official.last ? " · 等新读数" : ""}</span>` : ""}</div></div>
     ${w?.resetsAt ? `<div class="balance-reset" title="${html(reset(w.resetsAt))}"><span>下次重置</span><b>${html(clock(w.resetsAt))}</b></div>` : ""}`;
 }
 
@@ -353,12 +375,52 @@ export function capacityTable(...args) {
 
 export const ratedModel = row => Boolean(row?.fullTokens || row?.remainingTokens || row?.metered || row?.historyMix);
 
+// Keep the two limits separate, even if the meter happens to show the same percentage.
+// A Token point has no Token bounds. The forecast interval is denominated in API dollars.
+function unifiedSections({ windows, failed, clock, opened }, title, names, expanded) {
+  const rows = selected => (selected?.models ?? []).filter(m => m.confidenceTier !== "T4").map(m => ({
+    modelId: m.modelId, selectedForecast: m,
+    fullTokens: { value: m.roundTokens }, remainingTokens: { value: m.leftTokens },
+  }));
+  const leading = windows[0]?.selected;
+  const top = rows(leading);
+  const reason = pool => pool?.state === "pool_only" && pool.poolRoundUsd
+    ? "整轮折合 API 价（90% 可能的范围） " + formatRoundUsdInterval(pool.poolRoundUsd)
+    : pool?.state === "t4" ? unavailableReasonLabel(pool.unavailableReason)
+    : failed ? "本次换算失败" : "等待本轮已核实的模型估算";
+  const note = item => tierLabel(item.selectedForecast.confidenceTier);
+  const headline = title + (spotlight(top,names,expanded,"",note) || (!leading && !failed && waitingSpotlight(true))
+    || `<p class="oa-cap-note">${html(top.length ? "全部模型见下方容量对照" : reason(leading))}</p>`);
+  const comparison = windows.map(({ figure, selected }) => {
+    const window = figure.minutes === 300 ? "5 小时额度" : "7 天额度";
+    const details = [selected?.previous && "上次预估", selected?.observedAt && "按 " + shownPercent(selected.remainingPercent)
+      + " · " + clock(selected.observedAt) + " 读数", selected?.asOf && "估算截止 " + clock(selected.asOf),
+      figure.resetsAt && "重置 " + clock(figure.resetsAt)].filter(Boolean);
+    const items = rows(selected);
+    const cell = (label, value, row) => `<td data-cap-label="${label}">${quoteValue(value,"oa-cap-bound",row,label,opened.get(figure.id))}</td>`;
+    return `<section data-cap-window="${html(figure.id)}" class="oa-forecast-pool">
+      <div class="balance-caption"><h3>${window}</h3><span>${html(details.join(" · "))}</span></div>
+      ${items.length ? `<table class="oa-cap-table" aria-label="${window}逐模型容量">
+        <thead><tr><th scope="col">模型</th><th scope="col">整轮 Token</th><th scope="col">预计剩余 Token</th><th scope="col">整轮折合 API 价（90% 可能的范围）</th></tr></thead>
+        <tbody>${items.map(row => `<tr class="${modelSeries(row.modelId)}">
+          <th scope="row"><strong tabindex="0" data-model-reading="${html(row.modelId)}">${html(names.get(row.modelId) || row.modelId)}</strong>
+          <br>${html(note(row))}</th>${cell("整轮 Token",row.fullTokens,row)}${cell("预计剩余 Token",row.remainingTokens,row)}
+          <td class="oa-cap-basis" data-cap-label="整轮折合 API 价（90% 可能的范围）">${html(formatRoundUsdInterval(row.selectedForecast.roundUsd))}
+          <br>${html(basisLabel(row.selectedForecast.basisCode))}</td></tr>`).join("")}</tbody></table>`
+        : `<p class="oa-cap-note">${html(reason(selected))}</p>`}</section>`;
+  }).join("");
+  return { headline, comparison: comparison + `<p class="oa-cap-note">${html(formatExclusiveNotice())}
+    ${windows.length > 1 ? html(formatDualWindowNotice()) : ""}</p>`, available: top.length > 0, shown: new Map(),
+    unified: true, status: leading?.previous ? "上次预估 · " + clock(leading.asOf)
+      : top.length ? "额度预估 · " + clock(leading.asOf) : reason(leading) };
+}
+
 // "ended" is the reason why the numbers of this reply belong to another account, plan or period. Only then do
 // they leave the page. With "standing" a reply keeps the lens it was first drawn with: its age alone must not
 // exchange its numbers for others. "kept" has the last numbers of models that this reply says nothing about,
 // and "basis" what a number was converted from when that is not the percentage shown.
 export function capacitySections(data, ended, pending, main = true, requested, overview = "", expanded,
-  { standing = false, kept = null, basis = () => "", waiting = "正在读取容量…" } = {}) {
+  { standing = false, kept = null, basis = () => "", waiting = "正在读取容量…", unified = null } = {}) {
   const given = data?.capacity?.models || [];
   const earlier = new Map();
   const old = (id, row) => {
@@ -376,10 +438,16 @@ export function capacitySections(data, ended, pending, main = true, requested, o
   const hasPrices = main && !ended && original.some(row => row.byPrice);
   const metered = reply => meteredWindow(reply, ended, standing ? Date.parse(reply?.generatedAt) : Date.now());
   const hasMetered = main && original.some(row => validMetered(row?.metered, metered(source(row))));
-  const options = hasMetered
+  const legacy = hasMetered
     ? { metered:"按模型估算", ...(hasHistory ? {mix:"历史构成"} : {}), ...comparisonTariffs }
     : hasHistory ? {mix:"历史构成",...comparisonTariffs} : hasPrices ? comparisonTariffs : null;
-  const kind = options ? Object.hasOwn(options,requested) ? requested : hasMetered ? "metered" : hasHistory ? "mix" : "input" : "all";
+  const options = unified ? { unified:"额度预估", ...legacy, ...(hasMetered ? {metered:"旧版按模型估算"} : {}) } : legacy;
+  const kind = options ? Object.hasOwn(options,requested) ? requested : unified ? "unified" : hasMetered ? "metered" : hasHistory ? "mix" : "input" : "all";
+  const choose = options ? `<label class="oa-cap-tariff"><span class="sr-only">换算口径</span>
+    <select id="capacity-tariff">${Object.entries(options).map(([k,v]) =>
+      `<option value="${k}"${k===kind ? " selected" : ""}>${v}</option>`).join("")}</select></label>` : "";
+  const title = main ? `<div class="balance-overview" id="forecast-table-title" tabindex="-1">${overview}${choose}</div>` : "";
+  if (kind === "unified") return unifiedSections(unified, title, labels(data), expanded);
   const shown = new Map();
   const rows = original.map(row => {
     const reply = source(row), drawn = capacityForTariff(row,kind,reply?.window);
@@ -394,22 +462,20 @@ export function capacitySections(data, ended, pending, main = true, requested, o
   };
   const hasOpenBound = !ended && rows.some(row => row.fullTokens?.high === null || row.remainingTokens?.high === null);
   const explanatory = data && (!ended || data.window?.phase === "no_window");
-  const choose = options ? `<label class="oa-cap-tariff"><span class="sr-only">换算口径</span>
-    <select id="capacity-tariff">${Object.entries(options).map(([k,v]) =>
-      `<option value="${k}"${k===kind ? " selected" : ""}>${v}</option>`).join("")}</select></label>` : "";
   const limit = Math.max(0,...rows.map(r=>r.remainingTokens?.high ?? r.remainingTokens?.low ?? 0));
   const available = shown.size > 0;
   const minimum = Math.min(...rows.map(r=>r.remainingTokens?.low ?? 0));
   const floor = available && !hasOpenBound && minimum > 0 && limit / minimum >= 32 ? minimum : 0;
-  const headline = `${main ? `<div class="balance-overview" id="forecast-table-title" tabindex="-1">${overview}${choose}</div>` : ""}
-    ${main && (available || ended || kind === "mix") ? spotlight(rows,names,expanded,ended,basis) : ""}`;
+  const headline = `${title}
+    ${main && (available || ended || kind === "mix") ? spotlight(rows,names,expanded,ended,basis)
+      : main && !data ? waitingSpotlight(pending) : ""}`;
   const comparison = `<div class="balance-caption"><h3>${main ? "全部模型" : "按模型"}<small> · 标准档</small></h3>
       <span>共享额度，各行不可相加${hasOpenBound ? " · ≥ 表示下界" : ""}</span></div>
     <table class="oa-cap-table" aria-label="按模型换算整轮及剩余 Token" role="table">
       <thead role="rowgroup"><tr role="row"><th scope="col" role="columnheader">模型</th><th scope="col" role="columnheader">整轮可用<small>Token</small></th>
-      <th scope="col" role="columnheader">末报剩余<small>Token</small></th><th scope="col" role="columnheader">${kind === "metered" ? "换算依据" : `余量区间<small>${floor ? "对数刻度" : "线性刻度"}</small>`}</th></tr></thead>
+      <th scope="col" role="columnheader">剩余可用<small>Token</small></th><th scope="col" role="columnheader">${kind === "metered" ? "换算依据" : `余量区间<small>${floor ? "对数刻度" : "线性刻度"}</small>`}</th></tr></thead>
       <tbody role="rowgroup">${rows.map(row => `<tr role="row" class="${modelSeries(row.modelId)}"><th scope="row" role="rowheader"><strong tabindex="0" data-model-reading="${html(row.modelId)}"><i class="model-dot" aria-hidden="true"></i>${html(names.get(row.modelId) || row.modelId)}</strong></th>
-        ${cell("整轮可用", row.fullTokens,row)}${cell("末报剩余", row.remainingTokens,row)}
+        ${cell("整轮可用", row.fullTokens,row)}${cell("剩余可用", row.remainingTokens,row)}
         <td role="cell" class="oa-cap-basis" title="${html(explanatory ? row.basisText : ended)}">${!ended && basis(row)
           ? html(basis(row)) + " 换算" : row.mixMissing || row.meteredFallback
           ? `<span class="balance-no-history">${html(row.basisText)}</span>` : row.selectedMetered
@@ -455,6 +521,13 @@ export function capacityWindows(data, clock, status, openSlots, expanded) {
 
 const priceAmount = value => nonnegative(value)
   ? value.toLocaleString("zh-CN", { maximumFractionDigits: 8 }) : "未报告";
+// A pace or a span is a quotient, not a price: eight decimals of it only hide the number.
+const paceAmount = value => nonnegative(value) ? value.toLocaleString("zh-CN", value >= 100 ? { maximumFractionDigits: 0 }
+  : value >= 1 ? { maximumFractionDigits: 2 } : { maximumSignificantDigits: 2 }) : "未报告";
+
+// The sum of many calls: rounded like a pace, with the exact figure under the pointer.
+const summed = value => nonnegative(value) && paceAmount(value) !== priceAmount(value)
+  ? `<span title="${priceAmount(value)}">${paceAmount(value)}</span>` : priceAmount(value);
 
 function publicPriceUrl(url) {
   try {
@@ -478,22 +551,23 @@ export function capacityEvidence(data, ledger, clock, open) {
   const pairs = Array.isArray(meter?.pairedTokensByModel) ? meter.pairedTokensByModel : [];
   const reported = known(meter?.pairedPoints) && meter.pairedPoints > 0 && known(meter.pairedTokens);
   const billed = (data?.models || []).filter(row => row.recent?.calls > 0);
-  const rate = v => known(v) ? priceAmount(v) : "未核实";
-  const observed = span => span ? rate(span.tokensPerHour) + " Token/h · " + rate(span.unitsPerHour) + " 套餐单位/h" : "未报告";
+  const rate = v => known(v) ? summed(v) : "未核实";
+  const pace = v => known(v) ? paceAmount(v) : "未核实";
+  const observed = span => span ? pace(span.tokensPerHour) + " Token/h · " + pace(span.unitsPerHour) + " 套餐单位/h" : "未报告";
   const coverage = data?.quality?.methodVersion === "codex-capacity-v1" ? data.pace?.officialTrend24h : null;
   const rows = (title, values, markup) => values.length ? `<section class="oa-cap-evidence-section"><h4>${title}</h4>
     <ul>${values.map(markup).join("")}</ul></section>` : "";
   return `<details class="oa-cap-evidence"${open ? " open" : ""}>
     <summary>来源、费率与实账 · ${number(sources.length)} 个来源 · ${number(priced.length)} 项费率${unsettled ? " · 未结算 " + number(unsettled.tokens) + " Token" : ""}</summary>
     ${rows("官方读数来源", sources, row => `<li>${html(sourceName(row.source))} · ${html(clock(row.lastAt))}</li>`)}
-    ${coverage?.firstObservedAt && coverage.lastObservedAt ? `<p class="oa-cap-note">本窗观测跨度 · ${html(clock(coverage.firstObservedAt))} 至 ${html(clock(coverage.lastObservedAt))}${known(coverage.coverageHours) ? " · " + priceAmount(coverage.coverageHours) + " 小时" : ""}${nonnegative(coverage.pointsPerHour) ? " · 实测 " + priceAmount(coverage.pointsPerHour) + " 个百分点/h" : ""}</p>` : ""}
+    ${coverage?.firstObservedAt && coverage.lastObservedAt ? `<p class="oa-cap-note">本窗观测跨度 · ${html(clock(coverage.firstObservedAt))} 至 ${html(clock(coverage.lastObservedAt))}${known(coverage.coverageHours) ? " · " + paceAmount(coverage.coverageHours) + " 小时" : ""}${nonnegative(coverage.pointsPerHour) ? " · 实测 " + paceAmount(coverage.pointsPerHour) + " 个百分点/h" : ""}</p>` : ""}
     ${gaps.length ? `<p class="oa-cap-note">${html(gaps.map(line => line.replace(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)/g, value => clock(value))).join(" "))}</p>` : ""}
     ${unsettled ? `<p class="oa-cap-note">本机未结算 · ${html(clock(unsettled.from))} 至 ${html(clock(unsettled.through))}
-      · ${number(unsettled.calls)} 笔 · ${number(unsettled.tokens)} Token · 套餐单位 ${priceAmount(unsettled.units)}
+      · ${number(unsettled.calls)} 笔 · ${number(unsettled.tokens)} Token · 套餐单位 ${summed(unsettled.units)}
       ${unsettled.unpricedTokens > 0 ? " · 未定价 " + number(unsettled.unpricedTokens) + " Token" : ""}</p>` : ""}
     ${balanceCheck ? `<p class="oa-cap-note">付费余额对账 · ${html(clock(balanceCheck.from))} 至 ${html(clock(balanceCheck.to))}
       · 官读净扣减 ${known(balanceCheck.netDecrease) ? number(balanceCheck.netDecrease) : "未报告"} credits
-      · ${number(balanceCheck.increases)} 次升、${number(balanceCheck.decreases)} 次降 · 本机调用按付费价卡 ${priceAmount(balanceCheck.paidScenario)} credits</p>` : ""}
+      · ${number(balanceCheck.increases)} 次升、${number(balanceCheck.decreases)} 次降 · 本机调用按付费价卡 ${summed(balanceCheck.paidScenario)} credits</p>` : ""}
     ${reported ? `<p class="oa-cap-note">本窗已配对 · ${number(meter.pairedTokens)} Token / ${number(meter.pairedPoints)} 个百分点 · 同段 ${rate(meter.pairedUnits)} 套餐单位。仅为已发生量。</p>` : ""}
     ${rows("配对段 · 模型与速度档", pairs, row => `<li><b>${html(modelLabels.get(row.model) || row.model)}</b> ${html(row.tier || "未知档")} · ${number(row.tokens)} Token</li>`)}
     ${rows("已发生吞吐与套餐计价", billed, row => `<li><b>${html(row.label || row.modelId)}</b><span>24 小时 ${number(row.recent.tokens)} Token · ${rate(row.recent.units)} 套餐单位<br>近 60 分钟 ${observed(row.recent.wall60m)} · 近 24 小时 ${observed(row.recent.wall24h)}</span></li>`)}
@@ -506,7 +580,7 @@ export function capacityEvidence(data, ledger, clock, open) {
     ${rows(`本窗实账 · 截至 ${html(clock(data?.generatedAt))}`, costs, row => {
       const url = publicPriceUrl(row.apiUrl);
       return `<li><b>${html(modelLabels.get(row.modelId) || row.modelId)}</b>
-        <span>${number(row.tokens)} Token · ${number(row.calls)} 笔 · 套餐 ${priceAmount(row.includedUnits)} 单位 · 按付费价折合 ${priceAmount(row.paidCredits)} credits · API 等价 ${html(formatUsd(row.apiUsd))}${url ? ` · <a href="${url}" target="_blank" rel="noopener noreferrer">API 价卡</a>` : ""}${row.checkedOn ? " · " + html(row.checkedOn) : ""}</span></li>`;
+        <span>${number(row.tokens)} Token · ${number(row.calls)} 笔 · 套餐 ${summed(row.includedUnits)} 单位 · 按付费价折合 ${summed(row.paidCredits)} credits · API 等价 ${html(formatUsd(row.apiUsd))}${url ? ` · <a href="${url}" target="_blank" rel="noopener noreferrer">API 价卡</a>` : ""}${row.checkedOn ? " · " + html(row.checkedOn) : ""}</span></li>`;
     })}
     ${known(unknownTierTokens) || known(unpricedTokens) ? `<p class="oa-cap-note">本窗计价缺项 · 未知档 ${number(unknownTierTokens)} Token · 未定价 ${number(unpricedTokens)} Token</p>` : ""}
     ${ledger ? `<p class="oa-cap-note">整机精确账 · 全部账户 · ${html(clock(ledger.from))} 至 ${html(clock(ledger.to))}（不含结束时刻）</p>
@@ -522,10 +596,10 @@ export function capacityRates(data, clock) {
     + [["wall60m","近 60 分钟"],["wall24h","近 24 小时"]].map(([key,label]) => {
       const row = pace[key];
       const token = nonnegative(row?.tokensPerHour) ? formatTokens(row.tokensPerHour) + " Token/h" : "吞吐未报告";
-      const charged = nonnegative(row?.unitsPerHour) ? priceAmount(row.unitsPerHour) + " 套餐单位/h" : "已计价速率未报告";
+      const charged = nonnegative(row?.unitsPerHour) ? paceAmount(row.unitsPerHour) + " 套餐单位/h" : "已计价速率未报告";
       const excluded = row?.postLimitTokens > 0 ? " · 套餐计价剔除触顶后 " + number(row.postLimitTokens) + " Token" : "";
       const paid = data.quality?.methodVersion === "codex-capacity-v1" ? data.credits?.burn?.[key]?.creditsPerHour : null;
-      const chargedAfter = nonnegative(paid) ? " · 触顶后按卡价 " + priceAmount(paid) + " credits/h"
+      const chargedAfter = nonnegative(paid) ? " · 触顶后按卡价 " + paceAmount(paid) + " credits/h"
         : paid?.unavailable ? " · " + html(reasonText(paid,"付费扣减未报告")) : "";
       return `<div><strong>${label}</strong><span>${token} · ${charged}${excluded}${chargedAfter}</span></div>`;
     }).join("");

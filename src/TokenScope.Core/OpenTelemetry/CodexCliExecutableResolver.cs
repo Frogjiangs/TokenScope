@@ -321,7 +321,7 @@ public sealed partial class CodexCliExecutableResolver
             {
                 foreach (var path in Directory
                              .EnumerateDirectories(installRoot)
-                             .Select(directory => Path.Combine(directory, "codex.exe"))
+                             .Select(directory => Path.Combine(directory, OperatingSystem.IsWindows() ? "codex.exe" : "codex"))
                              .Where(File.Exists)
                              .OrderByDescending(GetLastWriteAtUtcSafely))
                 {

@@ -50,6 +50,8 @@ public sealed record ClaudeTranscriptRecord(
     public string? Text { get; init; }
     public decimal? ReportedCostUsd { get; init; }
     public string? ReportedModelUsageJson { get; init; }
+    // Only the counter can borrow a timestamp. It cannot open an owner segment.
+    internal DateTimeOffset? CostStateFallbackAt { get; init; }
     public string? LimitKind { get; init; }
     public DateTimeOffset? LimitResetsAt { get; init; }
 
@@ -70,6 +72,9 @@ public sealed record ClaudeTranscriptRecord(
     /// uuid of one assistant line, so it links T3 turns to message ids.
     /// </summary>
     public string? RecordUuid { get; init; }
+
+    /// <summary>Searches and pages this line asks for. Claude Code answers each with a call of its own.</summary>
+    internal IReadOnlyList<(string Id, string Name)> SideTools { get; init; } = [];
 }
 
 public static partial class ClaudeCodeTranscriptParser
@@ -262,8 +267,21 @@ public static partial class ClaudeCodeTranscriptParser
             Version = GetString(root, "version"),
             Speed = GetString(usage, "speed"),
             ServiceTier = GetString(usage, "service_tier"),
-            RecordUuid = messageId is not null ? GetString(root, "uuid") : null
+            RecordUuid = messageId is not null ? GetString(root, "uuid") : null,
+            SideTools = SideTools(message)
         };
+    }
+
+    private static IReadOnlyList<(string Id, string Name)> SideTools(JsonElement message)
+    {
+        List<(string, string)>? tools = null;
+        if (message.TryGetProperty("content", out var content) && content.ValueKind == JsonValueKind.Array)
+            foreach (var block in content.EnumerateArray())
+                if (block.ValueKind == JsonValueKind.Object && GetString(block, "type") == "tool_use"
+                    && GetString(block, "name") is ("WebSearch" or "WebFetch") and { } name
+                    && GetString(block, "id") is { Length: > 0 and <= 128 } id)
+                    (tools ??= []).Add((id, name));
+        return tools ?? (IReadOnlyList<(string, string)>)[];
     }
 
     private static ClaudeTranscriptRecord? ParseUser(
@@ -363,6 +381,23 @@ public static partial class ClaudeCodeTranscriptParser
 
         return Convert.ToHexString(SHA256.HashData(Encoding.ASCII.GetBytes(parsed.ToString("D"))))
             .ToLowerInvariant()[..OwnerHashLength];
+    }
+
+    // A tool result or other filtered line can still date the following counter.
+    internal static DateTimeOffset? LastTimestamp(IReadOnlyList<string> lines, int start, int end)
+    {
+        for (var i = end - 1; i >= start; i--)
+        {
+            if (!lines[i].Contains("\"timestamp\"", StringComparison.Ordinal)) continue;
+            try
+            {
+                using var document = JsonDocument.Parse(lines[i]);
+                if (document.RootElement.ValueKind == JsonValueKind.Object
+                    && GetTimestamp(document.RootElement, "timestamp") is { } at) return at;
+            }
+            catch (JsonException) { }
+        }
+        return null;
     }
 
     private static ClaudeTranscriptRecord? ParseCostState(

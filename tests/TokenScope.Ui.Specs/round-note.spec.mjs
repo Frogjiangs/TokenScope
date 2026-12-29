@@ -8,7 +8,7 @@ import { drawnFrom } from "./quota-list.mjs";
 
 const now = Date.parse("2026-12-21T15:00:00Z"), minute = 60000;
 const iso = time => new Date(time).toISOString();
-const words = "这一轮的数据还不够，用的是上一轮的";
+const words = "沿用上一轮数据";
 const observedAt = iso(now - minute), resetsAt = iso(now + 48 * 60 * minute);
 const meter = { observedAt, resetsAt, windowName: "primary", windowMinutes: 10080, limitId: "codex",
   accountKeySource: "codex_account_id", accountKey: "account-a", usedPercent: 40 };
@@ -34,7 +34,7 @@ function statuses(live, noted, shown = reading()) {
     panel: { nativeQuota: [], balances: [], usage: [] },
     format: { formatTokens: String, number: String, modelSeries: () => "model-1" } });
   assert.match(slot.innerHTML, /约 3000/u, "the card of the second model has its figures");
-  return [...slot.innerHTML.matchAll(/ts-hero-status[^>]*>(.*?)<\//gsu)].map(match => match[1]);
+  return [...slot.innerHTML.matchAll(/ts-hero-status[^>]*>(.*?)<\//gsu)].map(match => match[1].replaceAll("\u00a0", " ").replaceAll("\u2060", ""));
 }
 
 for (const [source, live] of [["the overview reply", false], ["the live quota reply", true]])
@@ -42,10 +42,10 @@ for (const [source, live] of [["the overview reply", false], ["the live quota re
     t.mock.timers.enable({ apis: ["Date"], now });
     const [astra, sol] = statuses(live, true);
     assert.doesNotMatch(astra, new RegExp(words, "u"));
-    assert.match(sol, new RegExp("约 1\\.25× 扣量（余 \\$960 / 整轮 \\$1,600） · " + words, "u"));
+    assert.match(sol, new RegExp("^下次重置 [^\n]+\n余 \\$960 / 整轮 \\$1,600 · " + words + "\n同等 API 金额，扣额度约为 Astra 的 1\\.25 倍$", "u"));
     assert.doesNotMatch(statuses(live, false).join(), new RegExp(words, "u"));
     // A newer reading comes before its conversions. Those of the last one stay until then, and so does what they say.
-    assert.match(statuses(live, true, reading(59, iso(now)))[1], new RegExp("约 1\\.25× 扣量（余 \\$960 / 整轮 \\$1,600） · " + words, "u"));
+    assert.match(statuses(live, true, reading(59, iso(now)))[1], new RegExp("^下次重置 [^\n]+\n余 \\$960 / 整轮 \\$1,600 · " + words + "\n同等 API 金额，扣额度约为 Astra 的 1\\.25 倍$", "u"));
   });
 
 // No round has enough of this model. Its card says why there is no figure, and the other one keeps its own.
@@ -65,7 +65,7 @@ test("a model that no round can measure says why on its card", t => {
   const quote = { modelId: "gpt-6.3-astra", leftTokens: 3000, roundTokens: 5000, apiRefLeftUsd: 960, apiRefRoundUsd: 1600 };
   const [astra, sol] = draw([quote], { "gpt-6.2-sol": reason });
   assert.doesNotMatch(astra, new RegExp(reason, "u"));
-  assert.match(sol, new RegExp("^下次重置 [^·]+ · " + reason + "$", "u"));
+  assert.match(sol, new RegExp("^下次重置 [^·\n]+\n" + reason + "$", "u"));
   assert.equal(draw([], { "gpt-6.3-astra": reason, "gpt-6.2-sol": reason }).filter(text => text.endsWith(reason)).length, 2);
   // Before the first calculation nobody knows.
   assert.doesNotMatch(draw([]).join(), new RegExp(reason, "u"));

@@ -1,4 +1,6 @@
+using System.Text.Json.Serialization;
 using TokenScope.Core.ClaudeCode.Forecast;
+using TokenScope.Core.Domain;
 
 namespace TokenScope.Core.ClaudeCode;
 
@@ -13,11 +15,25 @@ internal abstract record ClaudeCapacityResponse(DateTimeOffset GeneratedAt)
     public DateTimeOffset RecordedThrough => GeneratedAt;
     public string Mode => "as_of";
 
+    // The end of a round is rounded, so a new one can seem to last a little longer than it does.
+    private static readonly TimeSpan LengthTolerance = TimeSpan.FromMinutes(3);
+
+    /// <summary>
+    /// Claude sends is_active=false with every pool that does not limit at the moment, also when 89% of it are used. Only
+    /// one that nobody has used is out of effect. The page has the same rule.
+    /// </summary>
+    internal static bool Off(bool? active, double? percent) => active == false && !(percent > 0);
+
+    /// <summary>Claude reports up to 103% of a pool that is used up. That is a reading, and nothing is left.</summary>
+    internal static bool Overdrawn(ClaudeNativePool pool) => pool.Percent is > 100 and < double.PositiveInfinity;
+
     internal static ClaudeNativePool Measure(ClaudeNativePool pool, ClaudeAccountIdentityMap? account,
         DateTimeOffset now)
     {
+        if (Overdrawn(pool)) pool = pool with { Percent = 100 };
+        var off = Off(pool.IsActive, pool.Percent);
         var state = pool.ResetsAt <= now ? "expired"
-            : pool.IsActive == false ? "inactive"
+            : off ? "inactive"
             : pool.Percent is null ? "missing_percent"
             : pool.ResetsAt is null ? "no_reset" : "observed";
         ClaudeNativePool Missing(string reason, string detail, double? full = null) =>
@@ -26,7 +42,7 @@ internal abstract record ClaudeCapacityResponse(DateTimeOffset GeneratedAt)
 
         if (account?.Status != "verified") return Missing("unverified", "账户或组织待核对");
         if (pool.CapacityState == "conflict") return Missing("conflict", "同刻读数不一致");
-        if (pool.IsActive == false) return Missing("inactive", "此池未生效");
+        if (off) return Missing("inactive", "此池未生效");
         // The official usage snapshot can explicitly report a fresh, active,
         // unused pool before its first debit establishes a reset clock.
         var unused = pool is { Source: ClaudeQuotaSources.ClaudeConfigCache, IsActive: true,
@@ -34,10 +50,12 @@ internal abstract record ClaudeCapacityResponse(DateTimeOffset GeneratedAt)
             Percent: 0, ResetsAt: null, Rejected: false, WindowStatus: not "rejected" };
         if (pool.ResetsAt is null && !unused) return Missing("no_reset", "未报告重置时间");
         var duration = pool.LimitScope == ClaudeQuotaScopes.FiveHour ? TimeSpan.FromHours(5) : TimeSpan.FromDays(7);
-        if (pool.ObservedAt > now || pool.ResetsAt <= pool.ObservedAt || pool.ResetsAt - pool.ObservedAt > duration)
+        if (pool.ObservedAt > now + QuotaFigure.ClockTolerance || pool.ResetsAt <= pool.ObservedAt
+            || pool.ResetsAt - pool.ObservedAt > duration + LengthTolerance)
             return Missing("invalid_window", "读数不在本轮内");
+        // Whose it is has been confirmed above. Only the plan it was read under is open.
         if (!pool.PlanConfirmed || string.IsNullOrWhiteSpace(account.Plan) || string.IsNullOrWhiteSpace(account.Tier))
-            return Missing("plan_unverified", "读数与当前套餐或档位未核实");
+            return Missing("plan_unverified", "账户已确认，套餐或档位待核对");
         if (pool.IsActive is null && pool.Source == ClaudeQuotaSources.ClaudeConfigCache
             && pool.WindowKey.StartsWith("limit:", StringComparison.Ordinal))
             return Missing("unknown_state", "未报告此池是否生效");
@@ -63,6 +81,9 @@ internal sealed record ClaudeCapacityCard(DateTimeOffset GeneratedAt, ClaudeAcco
     IReadOnlyList<ClaudeNativePool> Pools, string? Detail) : ClaudeCapacityResponse(GeneratedAt)
 {
     public string BasisText => "按每个额度池的官方读数分别计算。未提供套餐额度与 Token 的兑换率，API 等价美元只用于记账。";
+    /// <summary>What a pool that is overdrawn was reported at, by its window key. The pool itself says 100.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyDictionary<string, double>? ReportedOver { get; init; }
 }
 
 internal sealed record ClaudeCapacityAccounts(DateTimeOffset GeneratedAt, IReadOnlyList<ClaudeCapacityCard> Accounts)
@@ -137,7 +158,7 @@ public sealed partial class ClaudeQuotaSignalStore
                     r.AllowanceWeekly, r.UsedWeekly)).ToArray();
             var deltas = new List<ClaudeRecordedDelta>();
             foreach (var group in observations.Where(r => r.Kind is ClaudeQuotaScopes.FiveHour or ClaudeQuotaScopes.WeeklyAll
-                && r.IsActive != false && r.Reset > r.At && r.Percent is >= 0 and <= 100 && !r.Rejected)
+                && !ClaudeCapacityResponse.Off(r.IsActive, r.Percent) && r.Reset > r.At && r.Percent is >= 0 and <= 100 && !r.Rejected)
                 .GroupBy(r => (r.Kind, r.Source, r.Instance, r.Reset, r.Step, r.Rounding)))
             {
                 var first = group.MinBy(x => x.At)!;
@@ -186,7 +207,9 @@ public sealed partial class ClaudeQuotaSignalStore
             var pools = entry?.Pools.Select(p => ClaudeCapacityResponse.Measure(p, id, now)).ToArray() ?? [];
             var detail = entry?.MultipleOrganizations == true ? "多个组织的读数无法区分。"
                 : pools.Length == 0 ? "此账户尚无可核对的额度池读数。" : null;
-            cards.Add(new(now, id, pools, detail));
+            var over = entry?.Pools.Where(ClaudeCapacityResponse.Overdrawn).GroupBy(p => p.WindowKey)
+                .ToDictionary(g => g.Key, g => g.Max(p => p.Percent!.Value));
+            cards.Add(new(now, id, pools, detail) { ReportedOver = over is { Count: > 0 } ? over : null });
         }
         if (scope == "all") return new ClaudeCapacityAccounts(now, cards);
         return cards.Count == 1 ? cards[0] : unlinked;

@@ -3,6 +3,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.Data.Sqlite;
 using TokenScope.Core.Analytics;
 using TokenScope.Core.Domain;
+using TokenScope.Core.Forecast;
 using TokenScope.Core.Storage;
 
 namespace TokenScope.Core.Hosting;
@@ -14,6 +15,7 @@ public sealed partial class LocalDashboardHost
     internal delegate Task<OverviewQuota> OverviewQuotaReader(DateTimeOffset at, int days, CancellationToken token);
     internal OverviewQuotaReader? OverviewClaudeQuota { get; set; }
     internal OverviewQuotaReader? OverviewGoogleQuota { get; set; }
+    internal TimeProvider? OverviewClock { get; set; }
 
     private readonly SemaphoreSlim _codexLedgerGate = new(1, 1);
     private readonly SemaphoreSlim _claudeLedgerGate = new(1, 1);
@@ -42,6 +44,7 @@ public sealed partial class LocalDashboardHost
         var service = new OverviewSnapshotService(_snapshotRevisions,
             (query, at, token) => _runtimeMetrics.MeasureAsync("overview.read", () => ReadOverviewAsync(query, at, token)),
             stopping,
+            clock: OverviewClock,
             startup: _repository.StartupReadAhead,
             pacing: new OverviewRebuildPacing(TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(20),
                 TimeSpan.FromMinutes(3))
@@ -80,6 +83,8 @@ public sealed partial class LocalDashboardHost
                         payload["quota"] = figures;
                     if (route is "bootstrap" or "quota-history" && context.Request.Headers["X-TokenScope-History-Refs"] == "1")
                         payload["historyMembers"] = service.Quota.HistoryMembers(snapshot.Data.Quota);
+                    if (route == "bootstrap" && IsExactHeaderFlagEnabled(context.Request.Headers, "X-TokenScope-Harnesses"))
+                        payload["harnessSummary"] = await ReadHarnessBootstrapSummaryAsync(query.Zone, snapshot.AsOf, context.RequestAborted);
                     // A failed login scan can finish while composing this response
                     // and withdraw a carried row without advancing the scope.
                     if (snapshot.PendingWithdrawal(OverviewAccountHeld) == SnapshotSource.None
@@ -92,13 +97,15 @@ public sealed partial class LocalDashboardHost
         app.MapGet("/api/v1/overview/hero-estimates", async Task<IResult> (HttpContext context) =>
         {
             context.Response.Headers.CacheControl = "no-store";
-            var scopeEpoch = _snapshotRevisions.Capture().ScopeEpoch;
-            var lead = await _repository.ReadOverviewLeadAsync(DateTimeOffset.UtcNow, context.RequestAborted);
+            var fence = _snapshotRevisions.Capture();
+            var policy = ResolveUnifiedForecastRolloutPolicy();
+            var lead = policy.IsEnabled("openai") ? null
+                : await _repository.ReadOverviewLeadAsync(DateTimeOffset.UtcNow, context.RequestAborted);
             // After the read: a reading stored while it ran is not one from the future.
             var at = DateTimeOffset.UtcNow;
             var seed = Volatile.Read(ref _lastDisplay);
             var cachedFull = Volatile.Read(ref _cachedQuotaV2)?.Value;
-            var matched = seed is null || lead?.ObservedAt > at ? null : MatchCapacityPreview(seed, lead, at);
+            var matched = seed is null || lead is null || lead.ObservedAt > at ? null : MatchCapacityPreview(seed, lead, at);
             // If OpenAI calibration is missing or lagged behind a live percent change, kick off a debounced background refresh
             // while immediately returning resilient estimates scaled from the last proven round calibration.
             if (matched is null && lead is not null)
@@ -111,26 +118,49 @@ public sealed partial class LocalDashboardHost
                     _ = Task.Run(async () => { try { await GetQuotaForecastAsync(stopping); } catch { } });
                 }
             }
-            await _lastTurnsRead;
+            var legacyGoogle = !policy.IsEnabled("google");
+            if (legacyGoogle) await _lastTurnsRead;
             // Before the calls: if the first reading takes their place in between, they only reach further than this.
-            var googleThrough = _t3CodeAnalytics.GoogleCallsThrough;
+            var googleThrough = legacyGoogle ? _t3CodeAnalytics.GoogleCallsThrough : null;
             // The page shows no Token conversion until this returns, so its cost must be visible.
-            var payload = await _runtimeMetrics.MeasureAsync("overview.hero", () => OverviewHeroEstimates.BuildAsync(
-                at, matched, seed?.Window ?? cachedFull?.Window, seed?.Capacity ?? cachedFull?.Capacity, lead,
-                _repository.DatabaseDirectory,
-                _claudeAnalytics?.Store, _claudeCollector?.GetStatus(),
-                _claudeQuotaSignals, _agStore, _snapshotRevisions, _t3CodeAnalytics.OverviewTurns,
-                context.RequestAborted, agSteps: _t3CodeAnalytics.AntigravityLedger.Steps,
-                openAiFit: seed?.Fit, googleThrough: googleThrough));
-            if (_snapshotRevisions.Capture().ScopeEpoch != scopeEpoch)
+            var payload = await _runtimeMetrics.MeasureAsync<HeroEstimatesResponse?>("overview.hero", async () =>
+            {
+                var unified = policy.IsAnyEnabled
+                    ? await ReadUnifiedHeroAsync(policy, context.RequestAborted) : null;
+                return await OverviewHeroEstimates.BuildAsync(
+                    at, matched, seed?.Window ?? cachedFull?.Window, seed?.Capacity ?? cachedFull?.Capacity, lead,
+                    _repository.DatabaseDirectory,
+                    _claudeAnalytics?.Store, policy.IsEnabled("claude") ? null : _claudeCollector?.GetStatus(),
+                    _claudeQuotaSignals, _agStore, _snapshotRevisions, legacyGoogle ? _t3CodeAnalytics.OverviewTurns : OverviewT3.Missing,
+                    context.RequestAborted, agSteps: legacyGoogle ? _t3CodeAnalytics.AntigravityLedger.Steps : null,
+                    openAiFit: seed?.Fit, googleThrough: googleThrough, unified: unified);
+            });
+            if (payload is null || !IsFenceUnchanged(fence)
+                || !policy.EnabledProviders.SetEquals(ResolveUnifiedForecastRolloutPolicy().EnabledProviders))
                 return Results.Conflict(new { error = "scope_changed" });
-            return Results.Json(payload);
+            return policy.IsAnyEnabled ? Results.Json(payload, UnifiedForecastWireJson.Options) : Results.Json(payload);
         });
         app.Lifetime.ApplicationStarted.Register(() =>
         {
             _ = Task.Run(() => RunOverviewPrewarmAsync(service, stopping));
             _ = Task.Run(() => MonitorOverviewTurnsAsync(service, stopping));
         });
+    }
+
+    private async Task<UnifiedHeroColumns> ReadUnifiedHeroAsync(
+        UnifiedForecastRolloutPolicy policy, CancellationToken caller)
+    {
+        var responses = new List<UnifiedForecastWireResponse>();
+        foreach (var provider in policy.OrderedEnabledProviders)
+        {
+            using var metric = _runtimeMetrics.Measure(UnifiedForecastMetricName);
+            try { responses.Add(await ReadUnifiedForecastAsync(provider, null, caller)); }
+            catch (OperationCanceledException) when (caller.IsCancellationRequested) { throw; }
+            catch (Exception) { metric.MarkFailed(); }
+        }
+        // A true cold start has official-only readings while the first fits run.
+        // Let the existing bounded hero follow-ups pick them up as they finish.
+        return new(policy, responses, policy.OrderedEnabledProviders.Any(p => _unifiedFeeds[p].LastReadings is null));
     }
 
     private static readonly TimeSpan OverviewTurnsViewedInterval = TimeSpan.FromSeconds(15);
@@ -208,7 +238,9 @@ public sealed partial class LocalDashboardHost
     }
 
     private readonly object _currentQuotaGate = new();
-    private (string? Account, string? Plan)? _currentQuotaOwner;
+    // A cold forecast can check the last lead without waiting on the overview's publication lock.
+    private sealed record CurrentQuotaOwner(string Account, string? Plan, long ScopeEpoch);
+    private volatile CurrentQuotaOwner? _currentQuotaOwner;
     private (long Read, long Codex, long Scope) _currentQuotaSeen = (0, -1, -1);
     private long _currentQuotaReads;
 
@@ -229,10 +261,12 @@ public sealed partial class LocalDashboardHost
             var lead = assessment.Lead;
             if ((lead?.AccountKey ?? lead?.VerifiedPeer?.Account) is { } account)
             {
-                var owner = (Account: (string?)account, Plan: lead?.PlanType);
-                if (_currentQuotaOwner.HasValue && _currentQuotaOwner.Value != owner)
+                var prior = _currentQuotaOwner;
+                var changed = prior is not null && (prior.Account != account || prior.Plan != lead?.PlanType);
+                if (changed)
                     _snapshotRevisions.Advance(SnapshotSource.None, scopeChanged: true, accountsOf: SnapshotSource.Codex);
-                _currentQuotaOwner = owner;
+                if (prior is null || changed || prior.ScopeEpoch != fence.ScopeEpoch)
+                    _currentQuotaOwner = new(account, lead?.PlanType, changed ? _snapshotRevisions.Capture().ScopeEpoch : fence.ScopeEpoch);
             }
         }
         _overviewSnapshots?.PublishCurrentWindows(fence, observedAt, assessment);
@@ -315,7 +349,12 @@ public sealed partial class LocalDashboardHost
             ? ReadSource(() => ag(at, query.Days, token), noQuota)
             : Task.FromResult(noQuota);
 
-        await Task.WhenAll(codexTask, claudeTask, openaiTask, anthropicTask, googleTask);
+        // For the range that is drawn, from the start of its first point.
+        var gapsTask = needLedgers
+            ? ReadSource(() => ReadCodexGapsAsync(at.AddHours(-query.Hours).AddSeconds(-query.BucketSeconds), at, token), null)
+            : Task.FromResult<IReadOnlySet<long>?>(null);
+
+        await Task.WhenAll(codexTask, claudeTask, openaiTask, anthropicTask, googleTask, gapsTask);
         var codex = codexTask.Result;
         var claude = claudeTask.Result;
         var openai = openaiTask.Result;
@@ -325,7 +364,8 @@ public sealed partial class LocalDashboardHost
         var quota = new OverviewQuota([.. openai.Balances, .. anthropic.Balances, .. google.Balances],
             [.. openai.Lines, .. anthropic.Lines, .. google.Lines]) { CodexWindows = openai.CodexWindows };
         // The projection first: it brings the rows of a changed ledger in line with the days it already has.
-        var views = _overviewProjection.Build(query, at, codex, claude, turns, quota, googleLedger: agLedger);
+        var views = _overviewProjection.Build(query, at, codex, claude, turns, quota, googleLedger: agLedger,
+            codexGaps: gapsTask.Result);
         // T3 freshness also follows the native Antigravity steps that advance the same T3 revision.
         var t3Through = new[]
         {
@@ -353,6 +393,19 @@ public sealed partial class LocalDashboardHost
                 return missing;
             }
         }
+    }
+
+    private sealed record CodexGaps(long Usage, DateTimeOffset From, IReadOnlySet<long> Seconds);
+    private volatile CodexGaps? _codexGaps;
+
+    // Where the chain of Codex began again. That only matters between two uses, so it is read when there was another use.
+    private async Task<IReadOnlySet<long>?> ReadCodexGapsAsync(DateTimeOffset from, DateTimeOffset at, CancellationToken token)
+    {
+        var usage = _repository.OverviewUsageRevision;
+        if (_codexGaps is { } kept && kept.Usage == usage && kept.From <= from) return kept.Seconds;
+        var seconds = await _repository.ReadTokenFlowSourceGapsAsync(from, at, token);
+        _codexGaps = new(usage, from, seconds);
+        return seconds;
     }
 
     private async Task<OverviewLedger> ReadCachedCodexLedgerAsync(DateTimeOffset at, CancellationToken token)

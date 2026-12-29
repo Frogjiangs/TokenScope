@@ -4,7 +4,6 @@ const W = 900, H = 260, TOP = 14, BOTTOM = 220;
 const HOUR = 3600000;
 const integer = new Intl.NumberFormat("zh-CN");
 const percent = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 2 });
-const points2 = new Intl.NumberFormat("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const palette = {
   openai: "var(--series-openai, var(--accent))",
   anthropic: "var(--series-anthropic, var(--warning))",
@@ -86,6 +85,18 @@ function formatCompactM(value) {
   if (value >= 1e4) return Number((value / 1e6).toFixed(2)) + "M";
   if (value >= 1e3) return Number((value / 1e3).toFixed(1)) + "K";
   return String(Math.round(value));
+}
+
+// Match t3-dashboard.js formatTokens so provider token-flow readouts speak
+// the same Chinese 万/亿 units as their provider Y-axis.
+function formatCompactChinese(value) {
+  if (!Number.isFinite(value) || value <= 0) return "0";
+  if (value >= 1e8) return (value / 1e8).toFixed(2) + " 亿";
+  if (value >= 1e4) {
+    const [whole, frac] = (value / 1e4).toFixed(1).split(".");
+    return integer.format(Number(whole)) + "." + frac + " 万";
+  }
+  return integer.format(Math.round(value));
 }
 
 function tokenLabel(value, step) {
@@ -229,18 +240,29 @@ function inWindow(line, start, end, quota, explainQuotaGaps) {
   const resetAt = last?.raw.resetAt;
   const through = !quota || !last ? end : line.historyOnly || line.localObservations ? last.t
     : Number.isFinite(resetAt) ? Math.min(end, Math.max(last.t, resetAt)) : end;
-  return { ...line, points, runs, gaps, quotaGaps, through };
+  // The bucket that had not ended when it was read. What it has so far is no fall in use.
+  const to = typeof last?.raw.to === "string" ? Date.parse(last.raw.to) : last?.raw.to;
+  const running = !quota && !line.hour && line.bucket && last && !last.gap
+    && (Number.isFinite(to) ? to : end) < last.t + line.bucket ? last : null;
+  return { ...line, points, runs, gaps, quotaGaps, through, running };
 }
 
 function paths(line, x, y, quota, end) {
   const strokes = [], areas = [], dots = [], bridges = [];
+  // Original softenedTokenFlowPath: horizontal endpoint tangents
+  // keep the cubic within the two observed values, including zero.
+  const curve = (a, b) => {
+    const dt = (b.t - a.t) * .18;
+    return " C" + x(a.t + dt) + "," + y(a.value) + " " + x(b.t - dt) + "," + y(b.value)
+      + " " + x(b.t) + "," + y(b.value);
+  };
   // An explicit gap still ends a run. A quota balance that reads the same on
   // both sides shows no change across it, so that span stays in the solid
   // step; only a changed balance gets the dashed bridge, and a reset never.
   const spans = [];
   for (const run of line.runs) {
     const first = run[0], prev = spans.at(-1)?.at(-1);
-    if (prev && !first.reset && !first.breakBefore && !first.barrier && !line.localObservations) {
+    if (prev && first !== line.running && !first.reset && !first.breakBefore && !first.barrier && !line.localObservations) {
       if (quota && prev.value === first.value) {
         spans.at(-1).push(...run);
         continue;
@@ -249,6 +271,14 @@ function paths(line, x, y, quota, end) {
       bridges.push("M" + fromX + "," + y(prev.value) + " L" + x(first.t) + "," + y(first.value));
     }
     spans.push([...run]);
+  }
+  // The solid curve ends with the last whole bucket. A dashed one leads on to the hollow point.
+  let unfinished = null;
+  if (line.running && spans.at(-1)?.at(-1) === line.running) {
+    const whole = spans.at(-1);
+    const point = whole.pop(), from = whole.at(-1);
+    unfinished = { point, d: from ? "M" + x(from.t) + "," + y(from.value) + curve(from, point) : "" };
+    if (!from) spans.pop();
   }
   for (let sIdx = 0; sIdx < spans.length; sIdx++) {
     const run = spans[sIdx];
@@ -264,11 +294,7 @@ function paths(line, x, y, quota, end) {
       if (quota || line.hour) {
         if (b.value !== a.value) d += " H" + x(b.t) + " V" + y(b.value);
       } else {
-        // Original softenedTokenFlowPath: horizontal endpoint tangents
-        // keep the cubic within the two observed values, including zero.
-        const dt = (b.t - a.t) * .18;
-        d += " C" + x(a.t + dt) + "," + y(a.value) + " " + x(b.t - dt) + "," + y(b.value)
-          + " " + x(b.t) + "," + y(b.value);
+        d += curve(a, b);
       }
     }
     const last = run.at(-1);
@@ -279,14 +305,14 @@ function paths(line, x, y, quota, end) {
     } else if (quota) {
       const right = isFinalRun && noTrailingGap ? x(line.through) : x(last.t);
       d += " H" + right;
-    } else if (isFinalRun && noTrailingGap && line.bucket > 0 && Number.isFinite(end)
+    } else if (isFinalRun && !unfinished && noTrailingGap && line.bucket > 0 && Number.isFinite(end)
         && last.t + line.bucket >= end - line.bucket * 0.25 && last.t < end) {
       d += " H" + x(end);
     }
     strokes.push(d);
     areas.push(d + " V" + BOTTOM + " H" + left + " Z");
   }
-  return { stroke: strokes.join(" "), area: areas.join(" "), bridge: bridges.join(" "), dots };
+  return { stroke: strokes.join(" "), area: areas.join(" "), bridge: bridges.join(" "), dots, unfinished };
 }
 
 function drawGaps(group, gaps, x) {
@@ -362,6 +388,15 @@ function paint(frame, lines, ticks, x, quota, id, span, end, chineseTokens = fal
       const dot = svg(singles, "circle", { cx: x(p.t), cy: y(p.value), r: .1 });
       dot.style.color = line.color;
     }
+    if (pathsForLine.unfinished) {
+      // As on the OpenAI page: the plot is stretched, so the ring is two round strokes.
+      const { point, d } = pathsForLine.unfinished;
+      const open = svg(canvas, "g", { class: "history-running", "data-provider": line.provider });
+      // Set here: the rule for all curves of the overview would draw it solid.
+      if (d) Object.assign(svg(open, "path", { d }).style, { stroke: line.color, strokeDasharray: "3 4" });
+      svg(open, "circle", { cx: x(point.t), cy: y(point.value), r: .1 }).style.stroke = line.color;
+      svg(open, "circle", { cx: x(point.t), cy: y(point.value), r: .1 });
+    }
   });
   if (resets.length) {
     const layer = svg(canvas, "g", { class: "quota-reset-markers" });
@@ -421,7 +456,7 @@ function legendKeys(legend, lines, mixed, quota) {
     key.style.color = line.color;
     if (line.dash) key.style.borderTopStyle = String(line.dash).startsWith("1 ") ? "dotted" : "dashed";
     const unit = line.bucket && (mixed || line.hour)
-      ? " · " + bucketLabel(line.bucket) + (line.averaged ? "均值" : "桶") : "";
+      ? (line.averaged ? " · " + bucketLabel(line.bucket) + "均值" : " · 每点 " + bucketLabel(line.bucket)) : "";
     html(label, "span", "", (line.legendLabel ?? line.label) + (line.runs.length ? unit
       : line.points.some(p => p.raw.isInactive) ? " · 未生效" : " · 暂无数据"));
   }
@@ -441,12 +476,13 @@ function legendKeys(legend, lines, mixed, quota) {
   }
 }
 
-function readingValue(line, p, quota) {
+function readingValue(line, p, quota, chinese = false) {
   if (quota) return percent.format(p.value) + "%";
-  const total = p.raw.partial ? integer.format(p.nativeValue) : formatCompactM(p.nativeValue);
+  const fmt = chinese ? formatCompactChinese : formatCompactM;
+  const total = p.raw.partial ? integer.format(p.nativeValue) : fmt(p.nativeValue);
   if (!line.averaged) return total;
-  const interval = line.hour ? "整时" : shortBucketLabel(line.bucket) + "桶";
-  return formatCompactM(p.value) + "/分（" + interval + " " + total + "）";
+  const interval = line.hour ? "整时" : shortBucketLabel(line.bucket) + "共";
+  return fmt(p.value) + "/分（" + interval + " " + total + "）";
 }
 
 // Index of the last observed instant at or before the cursor.
@@ -562,7 +598,7 @@ function render(container, quota, initialOpts = {}) {
   let curFilterCb = onFilterChange, curRangeCb = onRangeChange;
   let filterGroup = null, rangeGroup = null;
   let filterKeysSig = "", rangeKeysSig = "";
-  const optSig = list => list.map(o => o.key + ":" + o.label).join("|");
+  const optSig = list => list.map(o => o.key + ":" + o.label + ":" + (o.unavailable ?? "")).join("|");
   const resize = () => {
     if (plot) timeAxis(plot.axis, start, end, format, frame.clientWidth || 540);
   };
@@ -662,11 +698,13 @@ function render(container, quota, initialOpts = {}) {
   // never toggle inconsistent per-series clock suffixes.
   function readingNote(line, p, t) {
     let note = p.reset && t === p.t ? " · 重置" : "";
+    if (p === line.running) note += " · 还没过完";
     if (!quota && p.raw.partial) note += " · 部分覆盖";
     if (line.hour && !line.averaged) note += " · " + format.clock(p.t) + "–" + format.clock(p.t + HOUR);
     if (!quota && lines.length === 1) {
+      const fmt = chineseTokenAxis ? formatCompactChinese : formatCompactM;
       for (const [prop, label] of [["inputTokens", "输入"], ["cachedTokens", "缓存读"], ["outputTokens", "输出"]]) {
-        if (Number.isFinite(p.raw[prop])) note += " · " + label + " " + formatCompactM(p.raw[prop]);
+        if (Number.isFinite(p.raw[prop])) note += " · " + label + " " + fmt(p.raw[prop]);
       }
     }
     return note;
@@ -689,12 +727,9 @@ function render(container, quota, initialOpts = {}) {
     const seconds = sameDay && format.clock(before.t) === format.clock(after.t);
     const from = sameDay && !seconds ? format.clock(before.t) : format.stamp(before.t, seconds);
     const to = sameDay && !seconds ? format.clock(after.t) : format.stamp(after.t, seconds);
-    const delta = before.nativeValue - after.nativeValue;
-    const magnitude = Math.abs(delta);
-    const change = delta === 0 ? "持平" : (delta > 0 ? "降" : "升")
-      + (magnitude < .005 ? "<0.01" : points2.format(magnitude)) + "点";
-    write(gapDetail, line.label + (idle ? " · 最近缺采 " : " · 缺采 ") + percent.format(before.nativeValue) + "→"
-      + percent.format(after.nativeValue) + "% · " + from + "–" + to + " · " + change);
+    const first = percent.format(before.nativeValue) + "%", last = percent.format(after.nativeValue) + "%";
+    write(gapDetail, line.label + "：" + from + "–" + to + " 没有读数，前后" + (first === last ? "都是 " + first
+      : "从 " + first + (before.nativeValue > after.nativeValue ? " 降到 " : " 升到 ") + last));
   }
 
   function clear(linkedSource = null) {
@@ -745,7 +780,7 @@ function render(container, quota, initialOpts = {}) {
       !line.hour && line.bucket === lines[0].bucket && line.points[preceding(line.points, t)]?.t === t);
     const seconds = quota && lines.some(line => line.localObservations && sample(line, t, end, quota));
     write(stamp, format.stamp(t, seconds) + (sharedInterval
-      ? "–" + format.clock(Math.min(end, t + lines[0].bucket)) : ""));
+      ? "–" + format.clock(lines.some(line => line.running?.t === t) ? t + lines[0].bucket : Math.min(end, t + lines[0].bucket)) : ""));
     // Use the first eligible series in the existing selection order for
     // the one gap comparison. Other cells keep their own measured readings.
     let gapReading, gapLine;
@@ -767,7 +802,7 @@ function render(container, quota, initialOpts = {}) {
       const expired = previous && !previous.gap && Number.isFinite(previous.raw.resetAt) && t >= previous.raw.resetAt;
       const state = previous?.raw.conflict ? "冲突" : previous?.raw.isInactive ? "未生效" : inGap ? "缺采"
         : !expired ? "暂无" : line.localObservations ? "已到期" : "已重置";
-      fill(slot, (line.shortLabel ?? line.label) + " ", p ? readingValue(line, p, quota) : state,
+      fill(slot, (line.shortLabel ?? line.label) + " ", p ? readingValue(line, p, quota, chineseTokenAxis) : state,
         flat ? " · 持平" : p ? readingNote(line, p, t) : previous?.reset && previous.t === t ? " · 重置" : "");
       slot.value.classList.toggle("gap", !p);
       const color = p ? line.color : "";
@@ -851,7 +886,9 @@ function render(container, quota, initialOpts = {}) {
     if (gapDetail) {
       lastGap = null;
       for (const line of lines) {
-        const gap = line.quotaGaps.at(-1);
+        // Unasked, name only a gap of a minute or one with another figure behind it. A shorter one still breaks the curve
+        // and says so when it is pointed at.
+        const gap = line.quotaGaps.findLast(({ before, after }) => after.t - before.t >= 60000 || before.nativeValue !== after.nativeValue);
         if (gap && (!lastGap || gap.after.t > lastGap.gap.after.t)) lastGap = { gap, line };
       }
       showGapDetail();
@@ -893,11 +930,11 @@ function render(container, quota, initialOpts = {}) {
     }
     const ticks = quota ? quotaTicks(low, high, adaptiveY) : tokenTicks(high);
     const unit = quota ? "剩余 %" : mixed ? "Token/分" : buckets.size === 1 && populated[0].bucket
-      ? "Token/" + shortBucketLabel(populated[0].bucket) : "Token/桶";
+      ? "Token/" + shortBucketLabel(populated[0].bucket) : "Token/点";
     html(frame, "span", "chart-y-unit", unit);
     frame.setAttribute("tabindex", "0");
     frame.setAttribute("role", "slider");
-    frame.setAttribute("aria-label", (quota ? "剩余额度" : "Token 流") + "，左右键逐点，上下键切换系列，Home/End 到首尾，Esc 退出");
+    frame.setAttribute("aria-label", (quota ? "剩余额度" : "Token 流") + "，左右键逐点，上下键切换系列，PageUp/PageDown 跳 10 个，Home/End 到首尾，Esc 退出");
     frame.setAttribute("aria-valuemin", 0);
     frame.setAttribute("aria-valuemax", times.length - 1);
     frame.setAttribute("aria-valuenow", times.length - 1);
@@ -933,6 +970,13 @@ function render(container, quota, initialOpts = {}) {
       button.type = "button";
       button.dataset[kind] = opt.key;
       button.setAttribute("aria-pressed", opt.key === key);
+      // It keeps its place and says why it cannot be chosen now.
+      if (opt.unavailable) {
+        button.setAttribute("aria-disabled", "true");
+        button.setAttribute("aria-label", opt.label + "，" + opt.unavailable);
+        button.dataset.why = opt.unavailable;
+        continue;
+      }
       button.addEventListener("click", () => {
         for (const other of group.children) {
           other.classList.toggle("active", other === button);
@@ -1041,8 +1085,8 @@ function render(container, quota, initialOpts = {}) {
         break;
       case "ArrowRight": next = index + 1; break;
       case "ArrowLeft": next = cursor == null ? last : left; break;
-      case "PageUp": next = left - 9; break;
-      case "PageDown": next = index + 10; break;
+      case "PageUp": next = cursor == null ? Math.max(0, last - 10) : left - 9; break;
+      case "PageDown": next = cursor == null ? last : index + 10; break;
       default: return;
     }
     event.preventDefault();

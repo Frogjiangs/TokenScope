@@ -172,16 +172,6 @@ function Get-TreeSnapshot {
         [int]$LogicalProcessorCount
     )
 
-    $cimRows = @(Get-CimInstance Win32_Process -Property ProcessId, ParentProcessId)
-    $childrenByParent = @{}
-    foreach ($row in $cimRows) {
-        $parentId = [int]$row.ParentProcessId
-        if (-not $childrenByParent.ContainsKey($parentId)) {
-            $childrenByParent[$parentId] = [System.Collections.Generic.List[int]]::new()
-        }
-        $childrenByParent[$parentId].Add([int]$row.ProcessId)
-    }
-
     $knownIds = [System.Collections.Generic.HashSet[int]]::new()
     $pendingIds = [System.Collections.Generic.Queue[int]]::new()
     $pendingIds.Enqueue($RootPid)
@@ -191,10 +181,9 @@ function Get-TreeSnapshot {
             continue
         }
 
-        if ($childrenByParent.ContainsKey($currentId)) {
-            foreach ($childId in $childrenByParent[$currentId]) {
-                $pendingIds.Enqueue($childId)
-            }
+        # Request only the descendants of the process under test.
+        foreach ($child in Get-CimInstance Win32_Process -Filter "ParentProcessId = $currentId" -Property ProcessId) {
+            $pendingIds.Enqueue([int]$child.ProcessId)
         }
     }
 

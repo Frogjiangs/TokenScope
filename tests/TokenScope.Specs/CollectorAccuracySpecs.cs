@@ -4543,7 +4543,20 @@ public static class CollectorAccuracySpecs
             + "\n"
             + TokenLine(now.AddMinutes(-3), 200)
             + "\n");
-        var collector = CreateCollector(fixture.SessionsRoot, repository, enableWatcher: false);
+        var evictionClock = new SpecClock(DateTimeOffset.UtcNow);
+        var ingestor = CreateConfigurableIngestor(
+            new CodexEventParser(),
+            repository,
+            evictionClock,
+            TimeSpan.FromMinutes(30),
+            TimeSpan.FromSeconds(5),
+            TimeSpan.FromSeconds(30),
+            128);
+        var collector = CreateCollector(
+            fixture.SessionsRoot,
+            repository,
+            enableWatcher: false,
+            ingestor: ingestor);
         try
         {
             await collector.StartAsync();
@@ -4576,6 +4589,13 @@ public static class CollectorAccuracySpecs
                 await repository.CountAsync("tool_events") == baseToolEvents
                 && await repository.CountAsync("messages") == baseMessages,
                 "Copied pre-anchor tools or messages leaked into attribution.");
+            evictionClock.Advance(TimeSpan.FromMinutes(31));
+            var evictedBeforeAppend = InvokeEvictColdStates(ingestor);
+            var pendingResurrection = InvokeIsPendingResurrection(ingestor, childPath);
+            Expect(
+                evictedBeforeAppend >= 1 && pendingResurrection,
+                $"Expected completed child fork state to evict before the 300 append "
+                + $"(evicted={evictedBeforeAppend}, pending={pendingResurrection}).");
             await File.AppendAllTextAsync(
                 childPath,
                 TokenLine(now.AddMinutes(-1), 300)
@@ -4586,14 +4606,14 @@ public static class CollectorAccuracySpecs
             Expect(
                 afterChildTokenSamples == baseTokenSamples + 1
                 && afterChildQuotaSamples == baseQuotaSamples + 1,
-                "The first proven child token/quota observation was not retained: "
+                "The first proven child token/quota observation was not retained after fork eviction resurrection: "
                 + $"tokens={afterChildTokenSamples}/{baseTokenSamples + 1}, "
                 + $"quota={afterChildQuotaSamples}/{baseQuotaSamples + 1}.");
 
             var history = await repository.GetHistoryAsync(24);
             Expect(
                 history.Sum(static point => point.TotalTokens) == 100,
-                "Copied live fork prefix was counted as new exact usage.");
+                "Copied live fork prefix was counted as new exact usage after same-process eviction resurrection.");
             var child = (await repository.GetSessionsAsync(20))
                 .Single(session => session.SessionId == childId);
             Expect(child.Coverage != "fork_partial", "A proven parent anchor was marked partial.");
@@ -6666,13 +6686,13 @@ public static class CollectorAccuracySpecs
             + "\n"
             + TurnContextLine(
                 now.AddMinutes(-2).AddSeconds(1),
-                @"C:\workspace\copied-parent-project",
+                FixturePath.Rooted("workspace", "copied-parent-project"),
                 "copied-parent-model")
             + "\n"
             + ToolWorkdirLine(
                 now.AddMinutes(-2).AddSeconds(2),
                 "copied-parent-tool",
-                @"C:\workspace\copied-parent-project")
+                FixturePath.Rooted("workspace", "copied-parent-project"))
             + "\n"
             + UserMessageLine(now.AddMinutes(-2).AddSeconds(3), "Copied parent title two")
             + "\n"
@@ -6739,7 +6759,7 @@ public static class CollectorAccuracySpecs
                 && child.AgentPath == agentPath
                 && child.AgentDepth == 2
                 && child.Coverage == "fork_partial"
-                && child.ProjectPath == @"C:\workspace\child-project"
+                && child.ProjectPath == FixturePath.Rooted("workspace", "child-project")
                 && child.ProjectName == "child-project"
                 && child.Model is null
                 && child.DerivedTitle is null,
@@ -6766,7 +6786,7 @@ public static class CollectorAccuracySpecs
                 + ToolWorkdirLine(
                     now.AddSeconds(1),
                     "child-local-tool",
-                    @"C:\workspace\child-project")
+                    FixturePath.Rooted("workspace", "child-project"))
                 + "\n"
                 + UserMessageLine(
                     now.AddSeconds(2),
@@ -7573,7 +7593,8 @@ public static class CollectorAccuracySpecs
         long foregroundFullScanMaximumBytes = 16 * 1024 * 1024,
         bool deferSourceLifecycleUntilColdIndex = false,
         Func<string, long, long, CancellationToken, Task>?
-            afterReadBeforeContinuityProofAsync = null)
+            afterReadBeforeContinuityProofAsync = null,
+        TelemetryIngestor? ingestor = null)
     {
         return new CodexCollector(
             new CodexCollectorOptions
@@ -7606,9 +7627,88 @@ public static class CollectorAccuracySpecs
                 AfterReadBeforeContinuityProofAsync =
                     afterReadBeforeContinuityProofAsync
             },
-            new TelemetryIngestor(new CodexEventParser(), repository),
+            ingestor ?? new TelemetryIngestor(new CodexEventParser(), repository),
             repository,
             sourceTreeAccess: sourceTreeAccess);
+    }
+
+    private sealed class SpecClock(DateTimeOffset initialUtc) : TimeProvider
+    {
+        private long _utcTicks = initialUtc.UtcTicks;
+
+        public override DateTimeOffset GetUtcNow() =>
+            new(Volatile.Read(ref _utcTicks), TimeSpan.Zero);
+
+        public void Advance(TimeSpan delta) => Interlocked.Add(ref _utcTicks, delta.Ticks);
+    }
+
+    private static TelemetryIngestor CreateConfigurableIngestor(
+        CodexEventParser parser,
+        TelemetryRepository repository,
+        TimeProvider clock,
+        TimeSpan idleEvictionThreshold,
+        TimeSpan archivedIdleThreshold,
+        TimeSpan evictionSweepInterval,
+        int maxResidentStates)
+    {
+        var ctor = typeof(TelemetryIngestor).GetConstructor(
+            System.Reflection.BindingFlags.Instance
+            | System.Reflection.BindingFlags.NonPublic,
+            binder: null,
+            types:
+            [
+                typeof(CodexEventParser),
+                typeof(TelemetryRepository),
+                typeof(TokenScope.Core.Configuration.FixtureSources),
+                typeof(TimeProvider),
+                typeof(TimeSpan?),
+                typeof(TimeSpan?),
+                typeof(TimeSpan?),
+                typeof(int?)
+            ],
+            modifiers: null);
+        Expect(
+            ctor is not null,
+            "TelemetryIngestor does not expose the exact 8-parameter configurable eviction/reconstruction constructor.");
+        return (TelemetryIngestor)ctor!.Invoke(
+            [
+                parser,
+                repository,
+                null,
+                clock,
+                idleEvictionThreshold,
+                archivedIdleThreshold,
+                evictionSweepInterval,
+                maxResidentStates
+            ]);
+    }
+
+    private static int InvokeEvictColdStates(TelemetryIngestor ingestor)
+    {
+        var method = typeof(TelemetryIngestor).GetMethod(
+            "EvictColdStates",
+            System.Reflection.BindingFlags.Instance
+            | System.Reflection.BindingFlags.NonPublic,
+            binder: null,
+            types: [typeof(string)],
+            modifiers: null);
+        Expect(method is not null, "TelemetryIngestor.EvictColdStates helper was not found.");
+        return (int)method!.Invoke(ingestor, [null])!;
+    }
+
+    private static bool InvokeIsPendingResurrection(
+        TelemetryIngestor ingestor,
+        string sourcePath)
+    {
+        var method = typeof(TelemetryIngestor).GetMethod(
+            "IsPendingResurrection",
+            System.Reflection.BindingFlags.Instance
+            | System.Reflection.BindingFlags.NonPublic,
+            binder: null,
+            types: [typeof(string)],
+            modifiers: null);
+        Expect(method is not null, "TelemetryIngestor.IsPendingResurrection helper was not found.");
+        return (bool)method!.Invoke(ingestor, [sourcePath])!;
     }
 
     private static async Task MarkSchemaV4ReplayAsync(
@@ -7692,7 +7792,7 @@ public static class CollectorAccuracySpecs
                     session_id = parentSessionId,
                     parent_thread_id = parentSessionId,
                     forked_from_id = parentSessionId,
-                    cwd = @"C:\workspace\child-project",
+                    cwd = FixturePath.Rooted("workspace", "child-project"),
                     cli_version = "1.2.3",
                     thread_source = "subagent",
                     source = new

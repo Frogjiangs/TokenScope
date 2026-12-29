@@ -26,6 +26,7 @@ internal static class AntigravityLedgerTieringSpecs
         await LossyTranscriptDoesNotForceFullRoundsAsync();
         await UnlistableDirectoryForcesFullRoundAsync();
         await ClockRollbackForcesFullRoundAsync();
+        await EveryFullRoundSeesLiveValuesAsync();
     }
 
     private static Task SwitchOffAlwaysFullAsync() => WithLedgerAsync(false, (root, ledger, clock) =>
@@ -245,6 +246,28 @@ internal static class AntigravityLedgerTieringSpecs
         clock.Advance(500);
         var hotAgain = ledger.ReadSnapshot(At);
         Expect(hotAgain.Steps.Length == 2, $"rollback/hot-again: expected a hot round ({hotAgain.Steps.Length}).");
+        return Task.CompletedTask;
+    });
+
+    // A full round asks for each file without opening it. Neither a writer that keeps its handle open, nor a file that
+    // went and came back, may be taken for unchanged.
+    private static Task EveryFullRoundSeesLiveValuesAsync() => WithLedgerAsync(false, (root, ledger, clock) =>
+    {
+        var path = WriteTranscript(root, "conv-a", Step(At.AddMinutes(-60), 10));
+        WriteTranscript(root, "conv-b", Step(At.AddMinutes(-59), 5));
+        long Total() { clock.Advance(1_000); return ledger.ReadSnapshot(At).Steps.Sum(step => step.TotalTokens); }
+        Expect(Total() == 15 && Total() == 15, "live/first: the first rounds do not agree.");
+        using (var writer = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete, bufferSize: 0))
+            for (var n = 1; n <= 3; n++)
+            {
+                writer.Write(System.Text.Encoding.UTF8.GetBytes(Step(At.AddMinutes(-58 + n), 100) + "\n"));
+                var total = Total();
+                Expect(total == 15 + n * 100, $"live/open handle: {total} after {n} more.");
+            }
+        File.Delete(path);
+        Expect(Total() == 5, "live/deleted: a deleted transcript still counts.");
+        WriteTranscript(root, "conv-a", Step(At.AddMinutes(-50), 40));
+        Expect(Total() == 45, "live/back: a transcript that came back was not read.");
         return Task.CompletedTask;
     });
 

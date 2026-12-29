@@ -219,7 +219,7 @@ public sealed partial class CodexHistoryBackfill
             try
             {
                 if (!IsFixtureHistorySource(file.FullName)) continue;
-                file.Refresh();
+                file.RefreshLive();
                 if (!file.Exists)
                 {
                     uninterrupted = false;
@@ -398,7 +398,7 @@ public sealed partial class CodexHistoryBackfill
             {
                 if (!IsFixtureHistorySource(file.FullName)) continue;
                 if (!CanReuseReconciledFiles(uninterrupted, Stopwatch.GetElapsedTime(reconcileStarted)))
-                    file.Refresh();
+                    file.RefreshLive();
                 if (!file.Exists)
                 {
                     continue;
@@ -1739,10 +1739,18 @@ public sealed partial class CodexHistoryBackfill
 
         ancestryPages++;
         checkpoints.TryGetValue(parent.FullName, out var parentCheckpoint);
+        // A scheduled sweep queues a touched parent for the active lane. At EOF
+        // there is no suffix to publish, so its checkpoint can retain the old
+        // timestamp. Prove all bytes before using that parent for a new fork.
         var parentIsCurrentAndTrusted =
             parentCheckpoint is not null
-            && !IsPending(parent, checkpoints)
-            && IsTrustedCompletedCheckpoint(parentCheckpoint);
+            && IsTrustedCompletedCheckpoint(parentCheckpoint)
+            && parent.Length == parentCheckpoint.ByteOffset
+            && (!HasSourceMetadataChange(parent, parentCheckpoint)
+                || !await HasSourceContinuityBreakAsync(
+                    parent,
+                    parentCheckpoint,
+                    cancellationToken));
         var parentPrefixCoversFork =
             !parentIsCurrentAndTrusted
             && parentCheckpoint is not null
@@ -1772,9 +1780,8 @@ public sealed partial class CodexHistoryBackfill
                 parent,
                 parentCheckpoint,
                 cancellationToken);
-        if (!parentIsCurrentAndTrusted
-            && !parentPrefixCoversFork
-            && !canReuseProvenForkBoundary)
+        if (parentCheckpoint is null
+            || !(parentIsCurrentAndTrusted || parentPrefixCoversFork || canReuseProvenForkBoundary))
         {
             await RecordForkIssueAsync(
                 file.FullName,
@@ -1788,11 +1795,29 @@ public sealed partial class CodexHistoryBackfill
             await _repository.GetHistoryTokenFingerprintsAsync(
                 parent.FullName,
                 cancellationToken);
-        if (pageFingerprints.Count != parentCheckpoint!.TokenEvents
-            || pageFingerprints.Where(
-                    static (fingerprint, index) => fingerprint.TokenOrdinal != index)
-                .Any())
+        var contiguous = !pageFingerprints.Where(
+            static (fingerprint, index) => fingerprint.TokenOrdinal != index).Any();
+        var events = parentCheckpoint.TokenEvents;
+        if (pageFingerprints.Count != events || !contiguous)
         {
+            // Active reads commit fingerprints immediately. A power cut can leave their
+            // checkpoint behind. Let the parent replay and compare the committed rows
+            // before the child uses them, even if the child was restored first.
+            if (contiguous && events >= 0 && pageFingerprints.Count > events
+                && parent.Length > parentCheckpoint.ByteOffset
+                && parentCheckpoint.NextTokenOrdinal == events
+                && (events == 0 || pageFingerprints[(int)events - 1].Total == parentCheckpoint.PreviousTotal)
+                && await _repository.GetSourceContinuityMarkerAsync(
+                    ContinuityScope + "-active-identity", parent.FullName, cancellationToken) is { } identity
+                && identity.ByteOffset <= parentCheckpoint.ByteOffset)
+            {
+                var lane = _repository.ActiveTokens;
+                if (lane.Restored && IsActivePath(parent.FullName, options)
+                    && (lane.IsParked(parent.FullName) || !lane.Owns(parent.FullName, options)))
+                    lane.QueueIfChanged(parent);
+                return new ForkPreparation(false, null);
+            }
+
             await RecordForkIssueAsync(
                 file.FullName,
                 "fork_parent_fingerprints_incomplete",
@@ -3281,7 +3306,7 @@ public sealed partial class CodexHistoryBackfill
         {
             try
             {
-                file.Refresh();
+                file.RefreshLive();
                 _ = file.Length;
                 _ = file.LastWriteTimeUtc;
                 available.Add(file);
@@ -3617,13 +3642,13 @@ public sealed partial class CodexHistoryBackfill
     public bool HasActiveWork => _repository.ActiveTokens.HasWork || _repository.ActiveQuota.HasWork;
 
     /// <summary>
-    /// Lets both active lanes prove only the bytes appended since their last proof and prove the
-    /// whole prefix again at most every <paramref name="fullProofInterval"/> (10 minutes by default).
+    /// Lets both active lanes share and prove only the bytes appended since their last proof and prove the
+    /// whole prefix again at most every <paramref name="fullProofInterval"/> (60 minutes by default).
     /// Off unless called: every proof then covers the whole prefix.
     /// </summary>
     public void EnableIncrementalActiveVerification(TimeSpan? fullProofInterval = null) =>
         _repository.ActiveVerifiedPrefixes ??= new VerifiedPrefixCache(
-            fullProofInterval ?? TimeSpan.FromMinutes(10));
+            fullProofInterval ?? TimeSpan.FromMinutes(60));
 
     public Task PublishActiveManifestAsync(DateTimeOffset? next, CancellationToken cancellationToken) =>
         _repository.PublishActiveManifestAsync(next, cancellationToken);
@@ -3714,6 +3739,7 @@ public sealed partial class CodexHistoryBackfill
             ActiveChunk chunk;
             HistoryByteZeroRootCandidate? root = null;
             ForkPrefixMatcher? matcher = null;
+            var isFork = false;
             if (offset == 0)
             {
                 var assessment = await _repository.AssessHistoryByteZeroRootAsync(path, token, activePrefix: true);
@@ -3753,6 +3779,7 @@ public sealed partial class CodexHistoryBackfill
                 if (!declaration.Readable || declaration.Ambiguous) return Stop("fork_wait");
                 if (declaration.ParentSessionId is not null)
                 {
+                    isFork = true;
                     var known = await _repository.GetHistoryBackfillCheckpointsAsync(token);
                     var parents = known.Values.Where(c => c.SessionId == declaration.ParentSessionId
                         && IsFixtureHistorySource(c.SourcePath) && IsPathWithinConfiguredRoots(c.SourcePath, options)
@@ -3825,7 +3852,7 @@ public sealed partial class CodexHistoryBackfill
                 path, checkpoint.SessionId, chunk.Last, checkpoint.NextTokenOrdinal.HasValue);
             var publication = await _repository.PublishActiveHistoryAsync(expected, marker, root,
                 checkpoint, boundary, source, chunk.Samples, chunk.Fingerprints, chunk.Tiers,
-                session, read.IsDiscardingOversizedLine, token);
+                session, read.IsDiscardingOversizedLine, isFork, token);
             if (publication.Length > progress.Length)
                 progress = progress with { Length = publication.Length, Complete = false,
                     Reason = root is null ? "budget_paused" : "collector_pending" };

@@ -237,12 +237,118 @@ internal static class ClaudeProvenanceSpecs
             Expect(row.InputTokens == 100 && row.OutputTokens == 12 && row.CostUsd is { } cost
                    && Math.Abs(cost - expected!.Value) < 0.0000001m,
                 "A covering copy must complete the row to exactly that copy and its cost.");
+
+            // Written while the response was still running: the whole prompt as input and no output yet. The last copy
+            // has less input, because the rest is in the cache.
+            File.AppendAllText(path, Assistant("s1", at, "msg_b", 65_460, 0) + "\n" + Assistant("s1", at, "msg_b", 3_467, 4_106) + "\n");
+            await collector.ScanAsync();
+            async Task<(long Input, long Output, bool Priced)> B(ClaudeCodeStore from)
+            {
+                var b = (await from.GetMessagesAsync(at.AddMinutes(-1), at.AddMinutes(1))).Single(r => r.MessageKey == "msg_b");
+                return (b.InputTokens, b.OutputTokens, b.CostUsd == ClaudeModelPricing.Estimate("claude-opus-5-5", 3_467, 4_106, 0, 0, 0));
+            }
+            Expect(await B(store) == (3_467, 4_106, true), $"The finished copy must replace the unfinished one: {await B(store)}.");
+            // An unfinished copy that comes later changes nothing.
+            File.AppendAllText(path, Assistant("s1", at, "msg_b", 70_000, 0) + "\n");
+            await collector.ScanAsync();
+            Expect(await B(store) == (3_467, 4_106, true), $"An unfinished copy took the place of a finished one: {await B(store)}.");
+
+            // What an earlier version kept is repaired once, from the copies it had read.
+            await using (var connection = new SqliteConnection($"Data Source={store.DatabasePath}"))
+            {
+                await connection.OpenAsync();
+                await using var old = connection.CreateCommand();
+                old.CommandText = "UPDATE cc_messages SET input_tokens=65460, output_tokens=0, cost_usd=1 WHERE message_key='msg_b'; DELETE FROM cc_meta WHERE key='finished_copies';";
+                await old.ExecuteNonQueryAsync();
+            }
+            File.Delete(path);
+            var again = new ClaudeCodeStore(store.DatabasePath);
+            await again.InitializeAsync();
+            Expect(await B(again) == (3_467, 4_106, true), $"The stored unfinished copy was not repaired: {await B(again)}.");
+            Expect((await again.GetMessagesAsync(at.AddMinutes(-1), at.AddMinutes(1))).Single(r => r.MessageKey == "msg_a").OutputTokens == 12,
+                "The repair touched a response that was complete.");
         }
         finally
         {
             SqliteConnection.ClearAllPools();
             Directory.Delete(root, recursive: true);
         }
+    }
+
+    // A ledger of r51 kept a response at its unfinished copy and marked the finished one as not taken. After the update it has
+    // to say the same as one that this version wrote from the same copies: in the row, and in what each copy counts for.
+    public static async Task FinishedCopiesOfAnOlderLedgerAsync()
+    {
+        var (repaired, late) = (0, 0);
+        await RandomSeeds.RunAsync("finished copies of an older ledger", 60, async seed =>
+        {
+            var random = new Random(seed);
+            var root = CreateTemporaryDirectory();
+            try
+            {
+                string[] roots = [Path.Combine(root, "one"), Path.Combine(root, "two")];
+                string[] files = [Path.Combine(roots[0], "p", "s1.jsonl"), Path.Combine(roots[0], "q", "s1.jsonl"), Path.Combine(roots[1], "p", "s1.jsonl")];
+                foreach (var folder in roots) Directory.CreateDirectory(folder);
+                var at = DateTimeOffset.UtcNow.AddHours(-1);
+                var store = new ClaudeCodeStore(Path.Combine(root, "claude-code.db"));
+                await store.InitializeAsync();
+                await using var collector = new ClaudeCodeCollector(store, roots);
+                // The first copy decides which root may complete the row.
+                List<(int File, long Input, long Output)> copies = [(0, 60_000 + random.Next(100), 0)];
+                for (var n = random.Next(1, 5); n > 0; n--)
+                    copies.Add((random.Next(6) switch { 0 => 2, 1 => 1, _ => 0 }, random.Next(3) == 0 ? 60_000 + random.Next(400) : 3_000 + random.Next(400),
+                        random.Next(3) == 0 ? 0 : random.Next(1, 500)));
+                copies = [.. copies.DistinctBy(c => c)];
+                foreach (var (file, input, output) in copies)
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(files[file])!);
+                    File.AppendAllText(files[file], Assistant("s1", at, "msg", input, output) + "\n");
+                    await collector.ScanAsync();
+                }
+
+                await using var db = new SqliteConnection($"Data Source={store.DatabasePath};Pooling=False");
+                await db.OpenAsync();
+                async Task<string> ReadAsync()
+                {
+                    await using var read = db.CreateCommand();
+                    read.CommandText = """
+                        SELECT (SELECT input_tokens||'/'||output_tokens||'/'||ROUND(cost_usd,9) FROM cc_messages)||' '||
+                               (SELECT GROUP_CONCAT(input_tokens||'/'||output_tokens||'='||accepted,' ') FROM (SELECT * FROM cc_message_observations ORDER BY rowid));
+                        """;
+                    return (string)(await read.ExecuteScalarAsync())!;
+                }
+                var written = await ReadAsync();
+
+                // What r51 made of them: a copy is taken when no counter of it is smaller.
+                var (kept, marks) = (copies[0], new List<int> { 1 });
+                foreach (var copy in copies.Skip(1))
+                {
+                    var covers = copy.File != 2 && copy.Input >= kept.Input && copy.Output >= kept.Output && (copy.Input, copy.Output) != (kept.Input, kept.Output);
+                    if (covers) kept = copy;
+                    marks.Add(covers ? 1 : 0);
+                }
+                if (kept.Output != 0) return;
+                await using (var old = db.CreateCommand())
+                {
+                    old.CommandText = $"UPDATE cc_messages SET input_tokens={kept.Input}, output_tokens=0, cost_usd=1; DELETE FROM cc_meta WHERE key='finished_copies';"
+                        + string.Concat(copies.Zip(marks, (c, mark) => $"UPDATE cc_message_observations SET accepted={mark} WHERE input_tokens={c.Input} AND output_tokens={c.Output} AND source_path LIKE '%{(c.File == 2 ? "two" : "one")}_{(c.File == 1 ? "q" : "p")}_s1.jsonl';"));
+                    await old.ExecuteNonQueryAsync();
+                }
+                if (!copies.Any(c => c.File != 2 && c.Output > 0)) return;
+                await new ClaudeCodeStore(store.DatabasePath).InitializeAsync();
+                var after = await ReadAsync();
+                Expect(after == written, $"seed {seed}: {string.Join(", ", copies)} became {after}, but this version writes {written}.");
+                Interlocked.Increment(ref repaired);
+                if (marks.Skip(1).Contains(1)) Interlocked.Increment(ref late);
+            }
+            finally
+            {
+                SqliteConnection.ClearAllPools();
+                Directory.Delete(root, recursive: true);
+            }
+        });
+        Expect(repaired >= 20 && late >= 3, $"Only {repaired} older ledgers were repaired, {late} with a later unfinished copy.");
+        Console.WriteLine($"PASS finished copies of an older ledger ({repaired} repaired, {late} with a later unfinished copy)");
     }
 
     public static async Task WorkflowAgentsFiveLevelsDownAreReadAsync()

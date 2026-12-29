@@ -1,5 +1,7 @@
 import { createUsageHold } from "./usage-hold.js";
-import { basisText, claudeLimit, codexLimit, leftText, quotaWords } from "./quota-figures.js";
+import { basisText, claudeLimit, codexLimit, leftText, quotaWords, usedSince } from "./quota-figures.js";
+import { formatDualWindowNotice, formatExclusiveNotice, renderUnifiedModelSummaryHtml,
+  UNIFIED_FORECAST_COPY as copy } from "./unified-forecast.js";
 
 const providers = ["openai", "anthropic", "google"];
 const usageProviders = [...providers, "deepseek"];
@@ -152,7 +154,7 @@ export function createOverviewView(root, { store, shell, format, accountLabels =
     ? `${short ? "+ OpenAI 估 " : "+ OpenAI 估算差额 "}${short ? compact(p.openaiEstimatedDelta) : exact(p.openaiEstimatedDelta) + "（不计入）"}`
     : short ? "OpenAI 估算未得" : `${reasonText("estimate_unavailable")}（未计入）`;
   const part = (p, provider) => p?.parts?.find(item => item.provider === provider);
-  const account = slot => accountLabels?.[slot] ?? (slot === "school" ? "学校" : slot === "personal" ? "个人" : "账户未绑定");
+  const account = slot => accountLabels?.[slot] ?? (slot === "school" ? "机构" : slot === "personal" ? "个人" : "账户未绑定");
   const el = selector => root.querySelector(selector);
   const r1a = el("#ov-r1a");
   const r1b = el("#ov-r1b");
@@ -301,7 +303,7 @@ export function createOverviewView(root, { store, shell, format, accountLabels =
   }
 
   // Every row is a figure of quota-figures.js, with the words of the cards above. The conversions are those of the cards too.
-  const claudeParts = new Map([["opus", "Opus 周池"], ["sonnet", "Sonnet 周池"], ["oauth_apps", "OAuth 应用周池"], ["cowork", "Cowork 周池"]]);
+  const claudeParts = new Map([["opus", "Opus 7 天额度"], ["sonnet", "Sonnet 7 天额度"], ["oauth_apps", "OAuth 应用 7 天额度"], ["cowork", "Cowork 7 天额度"]]);
   const holds = { conflict: "来源不一致", unconfirmed: "账户待确认", waiting: "新读数待核对", lost: "来源暂时读不到" };
   const short = { "gpt-6.3-astra": "Astra", "gpt-6.2-sol": "Sol", "claude-opus-5-6": "Opus", "claude-fable-5-2": "Fable" };
   const partOf = figure => figure.id.split(".").slice(3).join(".");
@@ -312,10 +314,10 @@ export function createOverviewView(root, { store, shell, format, accountLabels =
   }
   const windowName = minutes => minutes % 1440 ? minutes / 60 + " 小时" : minutes / 1440 + " 天";
   function poolLabel(figure) {
-    const window = windowName(figure.minutes);
-    if (figure.provider === "openai") return window + "窗";
+    const window = windowName(figure.minutes) + "额度";
+    if (figure.provider === "openai") return window;
     if (figure.provider === "google") return `${figure.slot === "gemini" ? "Gemini" : "其他模型"} · ${window}`;
-    return `${account(figure.slot)} · ${partOf(figure) ? ownModel(figure) ? ownModel(figure) + " 周池" : claudeParts.get(partOf(figure)) ?? "专属周池" : figure.minutes === 10080 ? "周池" : window + "池"}`;
+    return `${account(figure.slot)} · ${partOf(figure) ? ownModel(figure) ? ownModel(figure) + " 7 天额度" : claudeParts.get(partOf(figure)) ?? "专属 7 天额度" : window}`;
   }
   const figuresOf = provider => store.figures.all().filter(figure => figure.provider === provider)
     .sort((a, b) => a.slot.localeCompare(b.slot) || a.minutes - b.minutes || a.id.localeCompare(b.id));
@@ -327,8 +329,10 @@ export function createOverviewView(root, { store, shell, format, accountLabels =
     const rows = figure.provider === "google" ? made ? [made] : [] : made?.models.filter(row => short[row.modelId]) ?? [];
     const known = rows.filter(row => integer(row[field]));
     if (!known.length) return converted(figure) && conversions?.awaited(figure) ? "换算中" : "未换算";
+    const since = field === "leftTokens" ? usedSince(made, formatTokens) : "";
     return known.map(row => `${short[row.modelId] ? short[row.modelId] + " " : ""}${exact(row[field])}`).join("；")
-      + (made.same && figure.state !== "last" ? "" : `（按 ${basisText(figure, made, seen)}）`);
+      + (since ? `（${made.usedUp ? since : `${seen(made.observedAt)} 的 ${leftText(made.remainingPercent)} − ${since}`}）` :
+        !made.same ? `（按 ${seen(made.observedAt)} 的 ${leftText(made.remainingPercent)} 估算）` : figure.state !== "last" ? "" : `（按 ${basisText(figure, made, seen)}）`);
   }
   function figureRow(figure) {
     const { shown, text, note } = quotaWords(figure, seen);
@@ -356,14 +360,60 @@ export function createOverviewView(root, { store, shell, format, accountLabels =
     renderComparison();
   }
 
+  // A store update may redraw the table without changing any of the forecast rows.
+  // Keep the formatted rows for the lifetime of that response only.
+  const forecastRows = new WeakMap();
+  function forecastModels(pool) {
+    if (!pool) return "";
+    if (!forecastRows.has(pool)) forecastRows.set(pool, pool.models.length
+      ? pool.models.map(model => renderUnifiedModelSummaryHtml(model, pool)).join("")
+      : renderUnifiedModelSummaryHtml(null, pool));
+    return forecastRows.get(pool);
+  }
+
+  function forecastComparison(provider, figures) {
+    const anchors = roster.filter(item => item.provider === provider).map(item => {
+      const figure = provider === "openai" ? codexLimit(store.figures)
+        : provider === "anthropic" ? claudeLimit(store.figures, item.slot, item.family)
+        : store.figures.get("google.gemini.7d") ?? store.figures.get("google.gemini.5h");
+      return { id: figure?.id, anchor: `ov-compare-${provider}-${item.slot ?? "primary"}-${item.family ?? item.model}` };
+    });
+    const multiple = provider === "google" && figures.some(f => f.id.startsWith("google-"));
+    const gap = conversions.unifiedFailed(provider) ? copy.error : copy.unmatched;
+    const windows = figures.map(figure => {
+      const { shown, text, note } = quotaWords(figure, seen);
+      const pool = conversions.unified(figure);
+      const instance = multiple ? "实例 " + (figure.id.split(".")[0].split("-")[1] ?? "1") + " · " : "";
+      const reading = [shown && figure.state !== "last" ? "官方剩余 " + text : text, note, holds[figure.hold],
+        figure.readAt && figure.state !== "last" && "观测 " + seen(figure.readAt),
+        figure.resetsAt && "重置 " + resetLabel(figure.resetsAt)].filter(Boolean).join(" · ");
+      const previous = pool?.previous && pool.observedAt
+        ? `${copy.previous} · 按 ${leftText(pool.remainingPercent)} · ${seen(pool.observedAt)}` : "";
+      const cutoff = pool && "估算截止 " + seen(pool.asOf);
+      const caption = [reading, previous, cutoff].filter(Boolean).join(" · ");
+      const body = forecastModels(pool?.pool);
+      return `<div class="uf-window">
+        ${anchors.filter(a => a.id === figure.id).map(a => `<span id="${esc(a.anchor)}" tabindex="-1"></span>`).join("")}
+        <h4>${esc(instance + poolLabel(figure))}</h4>
+        <p class="uf-caption">${esc(caption)}</p>
+        ${body ? `<div class="uf-models">${body}</div>` : `<p class="uf-reason">${esc(gap)}</p>`}
+      </div>`;
+    });
+    const notices = [formatExclusiveNotice(), new Set(figures.map(f => f.minutes)).size > 1 && formatDualWindowNotice()];
+    return `<section id="ov-compare-${provider}" class="ov-forecasts"><h3>${names[provider]} · ${copy.lens}</h3>
+      <p class="uf-caption">${esc(notices.filter(Boolean).join(" "))}</p>
+      ${windows.join("") || `<p class="uf-reason">${esc(copy.no_verified_readings)}</p>`}</section>`;
+  }
+
   function renderComparison() {
     put(comparison, providers.map(provider => {
       const figures = figuresOf(provider), modelColumn = provider === "anthropic" ? ["限制模型族"] : [];
+      if (conversions?.unifiedEnabled?.(provider)) return forecastComparison(provider, figures);
       const families = figure => ownModel(figure) ?? (partOf(figure) && partOf(figure) !== "scoped" ? { opus: "Opus", sonnet: "Sonnet" }[partOf(figure)] ?? partOf(figure)
         : [...new Set(roster.filter(item => item.slot === figure.slot).map(item => item.label.split(" ")[0]))].join(" / "));
       const rows = figures.map(figure => [poolLabel(figure), ...modelColumn.map(() => families(figure)), ...figureRow(figure)]);
       return `<section id="ov-compare-${provider}"><h3>${names[provider]}</h3>${
-        table(["额度池", ...modelColumn, "剩余比例", "末报剩余 Token", "整轮 Token", "重置", "观测", "依据与缺口"],
+        table(["额度池", ...modelColumn, "剩余比例", "剩余可用 Token", "整轮 Token", "重置", "观测", "依据与缺口"],
           rows.length ? rows : [["未报告", ...modelColumn.map(() => "未报告"), "暂无读数", "未换算", "未换算", "未报告", "未报告", reasonText(unavailableReason)]])}
         ${roster.filter(item => item.provider === provider).map(item => {
           const figure = provider === "openai" ? codexLimit(store.figures) : provider === "anthropic" ? claudeLimit(store.figures, item.slot, item.family) : store.figures.get("google.gemini.7d");
@@ -485,7 +535,7 @@ export function createOverviewView(root, { store, shell, format, accountLabels =
         const { provider, bucketSeconds, poolKey, scopeKey } = item;
         const key = JSON.stringify([provider, scopeKey, poolKey]);
         const pool = item.pool, scope = pool?.scope, seconds = pool?.windowSeconds;
-        const label = !quota ? "" : scope ? `${account(pool.slot)} · ${claudeParts.get(scope.replace("weekly_", "")) ?? (scope === "five_hour" ? "5 小时池" : "周池")}`
+        const label = !quota ? "" : scope ? `${account(pool.slot)} · ${claudeParts.get(scope.replace("weekly_", "")) ?? (scope === "five_hour" ? "5 小时额度" : "7 天额度")}`
           : pool?.groupName ?? pool?.poolName ?? poolKey ?? "池未报告";
         let style = "solid";
         if (quota && (scope === "weekly_all" || seconds === 604800 || (provider === "openai" && poolKey === "secondary"))) style = "weekly";

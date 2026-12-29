@@ -94,3 +94,26 @@ test("v3 Anthropic uses the selected account for 1h and its provider total for 6
   assert.equal(chart.badge(), "截至 12/13 23:57");
   assert.equal(chart.options().activeFilterKey, "personal");
 });
+
+test("v3 draws from the point that holds the start of the range, keeps gaps out of zero and names the running point", t => {
+  const chart = mount(t, "ov");
+  const now = Date.parse("2026-12-14T00:07:13Z"), step = 900000;
+  const first = Math.floor((now - 24 * 3600000) / step) * step;
+  const iso = ms => new Date(ms).toISOString();
+  const buckets = [];
+  for (let at = first; at < now; at += step) buckets.push({ from: iso(at), to: iso(Math.min(now, at + step)), exact: 50, openaiEstimatedDelta: null, gap: null });
+  Object.assign(buckets[10], { exact: null, gap: "no_coverage" });
+  Object.assign(buckets[11], { exact: 7, gap: "partial" });
+  chart.state.flowKey = "24h";
+  chart.state.flowHeader = { asOf: iso(now) };
+  chart.state.flowData = [{ provider: "openai", bucketSeconds: 900, buckets, reasons: [] }];
+  chart.paint();
+  const { startMs, endMs, series: [line] } = chart.options();
+  assert.equal(startMs, first);
+  assert.equal(endMs, now);
+  assert.equal(line.points.length, 97);
+  assert.deepEqual([line.points[10].totalTokens, line.points[10].isGap], [null, true]);
+  assert.deepEqual([line.points[11].totalTokens, line.points[11].partial], [7, true]);
+  assert.equal(line.points.at(-1).to, now);
+  assert.equal(chart.badge(), "截至 12/14 00:07");
+});

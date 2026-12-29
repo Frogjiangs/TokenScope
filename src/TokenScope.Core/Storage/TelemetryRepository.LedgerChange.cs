@@ -44,7 +44,7 @@ public sealed partial class TelemetryRepository
             Mode = SqliteOpenMode.ReadOnly, Pooling = false
         }.ToString());
         await connection.OpenAsync(cancellationToken);
-        await SqliteSession.ConfigureAsync(connection, cancellationToken);
+        await SqliteSession.ConfigureReadOnlyAsync(connection, cancellationToken);
         using var transaction = connection.BeginTransaction(deferred: true);
         await using var marker = connection.CreateCommand();
         marker.Transaction = transaction;

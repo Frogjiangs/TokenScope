@@ -236,7 +236,9 @@ internal sealed class CodexResponseLedgerTracker
     /// </summary>
     public void ProcessSkippedOversizedLine(string? recordType, CodexResponseLedgerBatch batch)
     {
-        Stats.OversizedLinesSkipped++;
+        // A compaction history or a message body carries no usage of its own: leaving it out loses nothing.
+        // Only a line that may have held a response, a model or a tier is reported as unread.
+        if (recordType is not ("compacted" or "response_item")) Stats.OversizedLinesSkipped++;
         if (string.Equals(recordType, "compacted", StringComparison.Ordinal))
         {
             // Copied compaction markers only occur in the copied prefix, which

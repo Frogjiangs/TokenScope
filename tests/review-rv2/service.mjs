@@ -2,7 +2,7 @@
 // on the page can be traced to one answer. The packets follow the C# code; `legacy` sends what 4359b0d sent.
 import { now, at, minute, hour, day } from "./page.mjs";
 
-export const KEY = { school: "a".repeat(64), personal: "b".repeat(64) }, NAME = { school: "学校", personal: "个人" };
+export const KEY = { school: "a".repeat(64), personal: "b".repeat(64) }, NAME = { school: "机构", personal: "个人" };
 export const slotOf = key => Object.keys(KEY).find(slot => KEY[slot] === key) ?? key;
 const TZ = "America/New_York";
 const localMidnight = (time, back = 0) => { const d = new Date(time); d.setHours(0, 0, 0, 0); d.setDate(d.getDate() - back); return d.getTime(); };

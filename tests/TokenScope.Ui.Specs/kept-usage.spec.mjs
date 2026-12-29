@@ -95,12 +95,12 @@ function page() {
   };
 }
 const stamp = at => new Date(at).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
-const kept = ["近期满额用量", "30.78 亿", "近 6 个触顶周期 · 入账中位数"];
+const kept = ["近期满额用量", "30.78 亿", "最近 6 次用满一轮，取中间值"];
 function opened(used = 54) {
   const h = page();
   h.live(h.reading(used));
   h.bill(used);
-  assert.deepEqual(h.used, ["本周期已用", used.toFixed(1) + "%", "7 天周期 · 42 个读数"]);
+  assert.deepEqual(h.used, ["本周期已用", used.toFixed(1) + "%", "7 天额度 · 42 个读数"]);
   assert.deepEqual(h.cycles, kept);
   return h;
 }
@@ -111,11 +111,11 @@ test("a new percentage leaves the completed cycles in place, also when their nex
   for (const wait of [0, 1000, 19000]) {
     h.pass(wait);
     h.live(h.reading(55));
-    assert.deepEqual(h.used, ["本周期已用", "55.0%", "7 天周期 · 42 个读数"], "the new percentage is there at once");
+    assert.deepEqual(h.used, ["本周期已用", "55.0%", "7 天额度 · 42 个读数"], "the new percentage is there at once");
     assert.deepEqual(h.cycles, kept);
   }
   h.bill(55, { quotaSampleCount: 43 });
-  assert.deepEqual(h.used, ["本周期已用", "55.0%", "7 天周期 · 43 个读数"]);
+  assert.deepEqual(h.used, ["本周期已用", "55.0%", "7 天额度 · 43 个读数"]);
   assert.deepEqual(h.cycles, kept);
 });
 
@@ -127,7 +127,7 @@ test("failed requests, one or many, leave both numbers and say so", () => {
   for (let i = 0; i < 4; i++) {
     h.billFails();
     assert.equal(h.used[1], "55.0%");
-    assert.deepEqual(h.cycles.slice(1), ["30.78 亿", "近 6 个触顶周期 · 更新失败"]);
+    assert.deepEqual(h.cycles.slice(1), ["30.78 亿", "最近 6 次用满一轮 · 更新失败"]);
     h.pass(minute);
   }
   h.liveFails();
@@ -135,7 +135,7 @@ test("failed requests, one or many, leave both numbers and say so", () => {
   assert.equal(h.cycles[1], "30.78 亿");
   h.live(h.reading(56));
   h.bill(56);
-  assert.deepEqual(h.used, ["本周期已用", "56.0%", "7 天周期 · 42 个读数"]);
+  assert.deepEqual(h.used, ["本周期已用", "56.0%", "7 天额度 · 42 个读数"]);
   assert.deepEqual(h.cycles, kept);
 });
 
@@ -188,7 +188,7 @@ test("a reset ends the percentage in words, not the completed cycles, and a real
   assert.equal(h.cycles[1], "30.78 亿");
   assert.match(h.windows, /已过重置点[\s\S]*已重置，等新读数[\s\S]*重置前余 46\.0%/);
   h.live(h.reading(0));
-  assert.deepEqual(h.used, ["本周期已用", "0.0%", "7 天周期"], "the readings of the old cycle are not counted for the new one");
+  assert.deepEqual(h.used, ["本周期已用", "0.0%", "7 天额度"], "the readings of the old cycle are not counted for the new one");
   assert.deepEqual(h.cycles, kept);
   assert.match(h.windows, /100\.0% 剩余/);
   h.pass(20000);
@@ -225,7 +225,7 @@ test("another scope of the service keeps the numbers until a reading names the a
   h.pass(20000);
   h.scopeChanges();
   assert.deepEqual(h.used, ["上次已用", "54.0%", "正在确认账户 · 观测 " + stamp(at)]);
-  assert.deepEqual(h.cycles.slice(1), ["30.78 亿", "近 6 个触顶周期 · 正在确认账户"]);
+  assert.deepEqual(h.cycles.slice(1), ["30.78 亿", "最近 6 次用满一轮 · 正在确认账户"]);
   assert.match(h.windows, /46\.0% 剩余/);
   assert.equal(h.source, "正在确认账户 · Codex 官方应用服务 · 当前待核");
   h.pass(5000);
@@ -247,7 +247,7 @@ test("a reading of this computer without an account does not take the completed 
   h.pass(20000);
   h.live(h.reading(55, { source: "codex_jsonl", accountKey: null, accountKeySource: null }));
   assert.deepEqual(h.used, ["本机窗口已用", "55.0%", "7 天 · 账户未核对"]);
-  assert.deepEqual(h.cycles.slice(1), ["30.78 亿", "近 6 个触顶周期 · 账户未核对"]);
+  assert.deepEqual(h.cycles.slice(1), ["30.78 亿", "最近 6 次用满一轮 · 账户未核对"]);
 });
 
 test("a window that an answer leaves out keeps its last reading in the list", () => {

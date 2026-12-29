@@ -481,7 +481,7 @@ const tests = [
     const quota = card(/<section[^>]*class="card quota-history-card[^"]*" data-card-id="quota-history"[^>]*>[\s\S]*?\n      <\/section>/, "quota history");
     assert.doesNotMatch(flow + quota, /data-display-tier/, "Both charts show in basic and advanced view.");
     assert.match(flow, /<h2 id="history-title">1 小时完整 Token 流<\/h2>/);
-    assert.match(flow, /data-history-range="1" class="active" aria-pressed="true">1h</);
+    assert.match(flow, /data-history-range="1" class="active" aria-pressed="true">1 小时</);
     assert.equal((flow.match(/data-history-range="/g) || []).length, 8);
     assert.equal((flow.match(/aria-pressed="true"/g) || []).length, 1);
     assert.match(flow, /id="history-backfill-now"/);

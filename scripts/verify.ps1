@@ -49,11 +49,16 @@ $sourceSnapshotContractPath =
     Join-Path $repositoryRoot "packaging\Test-SourceSnapshotContract.ps1"
 $thirdPartyNoticeContractPath =
     Join-Path $repositoryRoot "tools\ci\Test-ThirdPartyNotices.ps1"
-# A-42: the two v1 capacity contracts replace the retired personalized forecast UI.
-# Keep the original v0.4/v036 tests in source as a comparison with the prior release.
+# A-42 / r47 PR-3: v1 capacity contracts, unified forecast UI regressions (forecast-ui,
+# anthropic-forecast, unified-forecast-contract), and historical v0.4/v036 baselines
+# preserved under tests/TokenScope.Ui.Specs/history/.
+$forecastUiSpecs = @(
+    "forecast-ui", "anthropic-forecast", "unified-forecast-contract"
+)
 $dashboardSpecs = @(
-    "openai-capacity", "anthropic-capacity", "anthropic-ledger", "t3-source-ui",
-    "today-subagents", "dashboard-shell", "history-ui", "speed-ui", "chart-readouts-ui"
+    "openai-capacity", "anthropic-capacity", "anthropic-ledger",
+    "forecast-ui", "anthropic-forecast", "unified-forecast-contract",
+    "t3-source-ui", "today-subagents", "dashboard-shell", "history-ui", "speed-ui", "chart-readouts-ui"
 )
 
 $requiredFiles = @(
@@ -76,10 +81,16 @@ if ($Profile -ne "focused") {
         $sourceSnapshotContractPath,
         $thirdPartyNoticeContractPath
     )
+    foreach ($name in $forecastUiSpecs) {
+        $requiredFiles += Join-Path $repositoryRoot "tests\TokenScope.Ui.Specs\$name.spec.mjs"
+    }
 }
 if ($Profile -eq "full") {
     foreach ($name in $dashboardSpecs) {
-        $requiredFiles += Join-Path $repositoryRoot "tests\TokenScope.Ui.Specs\$name.spec.mjs"
+        $specPath = Join-Path $repositoryRoot "tests\TokenScope.Ui.Specs\$name.spec.mjs"
+        if ($requiredFiles -notcontains $specPath) {
+            $requiredFiles += $specPath
+        }
     }
 }
 foreach ($requiredFile in $requiredFiles) {
@@ -418,13 +429,31 @@ if ($Profile -ne "focused") {
     ))
 }
 
-if ($Profile -eq "full") {
-    foreach ($name in $dashboardSpecs) {
+if ($Profile -eq "public-beta") {
+    foreach ($name in $forecastUiSpecs) {
         [void]$steps.Add((
             New-VerificationStep `
                 -Name "$name-specs" `
                 -Executable "node" `
-                -Arguments @((Join-Path $repositoryRoot "tests\TokenScope.Ui.Specs\$name.spec.mjs")) `
+                -Arguments @("--unhandled-rejections=strict", (Join-Path $repositoryRoot "tests\TokenScope.Ui.Specs\$name.spec.mjs")) `
+                -Requires @("node-version")
+        ))
+    }
+}
+
+if ($Profile -eq "full") {
+    foreach ($name in $dashboardSpecs) {
+        $specArgs = if ($forecastUiSpecs -contains $name) {
+            @("--unhandled-rejections=strict", (Join-Path $repositoryRoot "tests\TokenScope.Ui.Specs\$name.spec.mjs"))
+        }
+        else {
+            @((Join-Path $repositoryRoot "tests\TokenScope.Ui.Specs\$name.spec.mjs"))
+        }
+        [void]$steps.Add((
+            New-VerificationStep `
+                -Name "$name-specs" `
+                -Executable "node" `
+                -Arguments $specArgs `
                 -Requires @("node-version")
         ))
     }

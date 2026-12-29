@@ -23,6 +23,7 @@ public sealed partial class TelemetryRepository
     internal async Task<int> ReopenOversizedHistoryCheckpointsOnceAsync(
         CancellationToken cancellationToken = default)
     {
+        await FlushSourceProgressAsync(cancellationToken);
         await using var connection = await OpenAsync(cancellationToken);
         await using var transaction =
             (Microsoft.Data.Sqlite.SqliteTransaction)

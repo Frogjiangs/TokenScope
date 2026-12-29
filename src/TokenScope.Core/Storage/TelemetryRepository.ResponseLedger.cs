@@ -13,6 +13,15 @@ internal sealed record CodexResponseLedgerCheckpoint(
     long RecordsSeen,
     bool Completed);
 
+/// <summary>One whole row of codex_response_ledger_sources.</summary>
+internal sealed record CodexResponseLedgerSourceRow(
+    string SourcePath, string FileName, string SessionId, string SessionKind, bool Compressed,
+    long ByteOffset, long FileLength, DateTime LastWriteUtc, bool Completed,
+    long RecordsSeen, long RecordsInvalid, long RecordsForeignThread, long CopiedPrefixLinesSkipped,
+    long TurnContextsSeen, long SettingsSeen, long CompactionMarkers, long TokenCountsPaired,
+    long OversizedLinesSkipped, bool OwnerMetadataMismatch, DateTimeOffset? FirstRecordAt,
+    DateTimeOffset? LastEventAt, string UpdatedAt);
+
 internal sealed record CodexResponseLedgerWriteResult(
     int ResponsesInserted,
     int ResponsesAlreadyPresent,
@@ -181,8 +190,12 @@ public sealed partial class TelemetryRepository
         Volatile.Write(ref _responseLedgerSchemaReady, 1);
     }
 
-    internal async Task<Dictionary<string, CodexResponseLedgerCheckpoint>>
-        GetCodexResponseLedgerCheckpointsAsync(CancellationToken cancellationToken = default)
+    internal Task<Dictionary<string, CodexResponseLedgerCheckpoint>>
+        GetCodexResponseLedgerCheckpointsAsync(CancellationToken cancellationToken = default) =>
+        ReadPositionsAsync(() => QueryCodexResponseLedgerCheckpointsAsync(cancellationToken));
+
+    private async Task<Dictionary<string, CodexResponseLedgerCheckpoint>>
+        QueryCodexResponseLedgerCheckpointsAsync(CancellationToken cancellationToken)
     {
         await using var connection = await OpenAsync(cancellationToken);
         await EnsureResponseLedgerSchemaAsync(connection, cancellationToken);
@@ -209,6 +222,15 @@ public sealed partial class TelemetryRepository
                 reader.GetInt64(5) == 1);
         }
 
+        foreach (var (stored, current) in _progress.Rows<CodexResponseLedgerSourceRow>(SourceProgressBuffer.Responses))
+        {
+            if (result.TryGetValue(stored.SourcePath, out var known) && known == Position(stored))
+                result[stored.SourcePath] = Position(current);
+        }
+
+        static CodexResponseLedgerCheckpoint Position(CodexResponseLedgerSourceRow row) =>
+            new(row.SourcePath, row.ByteOffset, row.FileLength, row.LastWriteUtc, row.RecordsSeen, row.Completed);
+
         return result;
     }
 
@@ -228,6 +250,7 @@ public sealed partial class TelemetryRepository
         await EnsureResponseLedgerSchemaAsync(connection, cancellationToken);
         await using var transaction =
             (SqliteTransaction)await connection.BeginTransactionAsync(cancellationToken);
+        await WaitForProgressAnnouncementAsync(cancellationToken);
         var now = DateTimeOffset.UtcNow.UtcDateTime.ToString("O");
         var inserted = 0;
         var present = 0;
@@ -487,64 +510,37 @@ public sealed partial class TelemetryRepository
         }
 
         bool coverageChanged = false;
-        await using (var checkpoint = connection.CreateCommand())
+        var stats = tracker.Stats;
+        var position = new CodexResponseLedgerSourceRow(
+            tracker.SourcePath, Path.GetFileName(tracker.SourcePath), tracker.OwnerSessionId, tracker.SessionKind,
+            tracker.SourcePath.EndsWith(".zst", StringComparison.OrdinalIgnoreCase), tracker.ProcessedOffset, fileLength,
+            DateTime.SpecifyKind(lastWriteUtc, DateTimeKind.Utc), completed, stats.RecordsSeen, stats.RecordsInvalid,
+            stats.RecordsForeignThread, stats.CopiedPrefixLinesSkipped, stats.TurnContextsSeen, stats.SettingsSeen,
+            stats.CompactionMarkers, stats.TokenCountsPaired, stats.OversizedLinesSkipped, stats.OwnerMetadataMismatch,
+            stats.FirstRecordAt, stats.LastEventAt, now);
+        // The forecast finds new rows of the response ledgers by the time on this row (ReadMovedSessionsAsync), so the
+        // row moves in the transaction that adds any. Only a read that booked nothing may leave its position waiting.
+        var booked = inserted + turnContextsInserted + compactionsInserted + pairsInserted > 0;
+        var known = booked || !HoldsSourceProgress ? null
+            : _progress.Read(SourceProgressBuffer.Responses, position.SourcePath, SourceProgressBuffer.Position,
+                await ReadStoredResponseLedgerSourceAsync(connection, transaction, position.SourcePath, cancellationToken), locked: true);
+        var positionWaits = MayWait(known, position);
+        if (!positionWaits)
         {
+            await using var checkpoint = connection.CreateCommand();
             checkpoint.Transaction = transaction;
             // Cursor progress does not change the session index. Assigning
             // its two keys even to their old values dirties a SQLite index
             // page on every append. Keep both paths in the response transaction.
-            const string progress = """
-                file_name = $file_name,
-                session_kind = $session_kind,
-                compressed = $compressed,
-                byte_offset = $offset,
-                file_length = $length,
-                last_write_utc = $last_write,
-                completed = $completed,
-                records_seen = $seen,
-                records_invalid = $invalid,
-                records_foreign_thread = $foreign,
-                copied_prefix_lines_skipped = $copied,
-                turn_contexts_seen = $contexts,
-                settings_seen = $settings,
-                compaction_markers = $markers,
-                token_counts_paired = $paired,
-                oversized_lines_skipped = $oversized,
-                owner_metadata_mismatch = $mismatch,
-                last_event_at = $last_event_at,
-                updated_at = $now
-                """;
             const string sameSource = $"""
-                UPDATE codex_response_ledger_sources SET {progress}
+                UPDATE codex_response_ledger_sources SET {ResponseLedgerSourceProgressSql}
                 WHERE source_path = $source_path
                   AND session_id = $session_id AND first_record_at IS $first_record_at
                 """;
             // Crossing zero changes whether this source covers older cumulative
             // samples. A positive-to-positive cursor advance still costs one UPDATE.
             checkpoint.CommandText = sameSource + " AND (first_record_at IS NULL OR (records_seen > 0) = ($seen > 0));";
-            var stats = tracker.Stats;
-            AddParameter(checkpoint, "$source_path", tracker.SourcePath);
-            AddParameter(checkpoint, "$file_name", Path.GetFileName(tracker.SourcePath));
-            AddParameter(checkpoint, "$session_id", tracker.OwnerSessionId);
-            AddParameter(checkpoint, "$session_kind", tracker.SessionKind);
-            AddParameter(checkpoint, "$compressed", tracker.SourcePath.EndsWith(".zst", StringComparison.OrdinalIgnoreCase) ? 1 : 0);
-            AddParameter(checkpoint, "$completed", completed ? 1 : 0);
-            AddParameter(checkpoint, "$offset", tracker.ProcessedOffset);
-            AddParameter(checkpoint, "$length", fileLength);
-            AddParameter(checkpoint, "$last_write", DateTime.SpecifyKind(lastWriteUtc, DateTimeKind.Utc).ToString("O"));
-            AddParameter(checkpoint, "$seen", stats.RecordsSeen);
-            AddParameter(checkpoint, "$invalid", stats.RecordsInvalid);
-            AddParameter(checkpoint, "$foreign", stats.RecordsForeignThread);
-            AddParameter(checkpoint, "$copied", stats.CopiedPrefixLinesSkipped);
-            AddParameter(checkpoint, "$contexts", stats.TurnContextsSeen);
-            AddParameter(checkpoint, "$settings", stats.SettingsSeen);
-            AddParameter(checkpoint, "$markers", stats.CompactionMarkers);
-            AddParameter(checkpoint, "$paired", stats.TokenCountsPaired);
-            AddParameter(checkpoint, "$oversized", stats.OversizedLinesSkipped);
-            AddParameter(checkpoint, "$mismatch", stats.OwnerMetadataMismatch ? 1 : 0);
-            AddParameter(checkpoint, "$first_record_at", stats.FirstRecordAt?.UtcDateTime.ToString("O"));
-            AddParameter(checkpoint, "$last_event_at", stats.LastEventAt?.UtcDateTime.ToString("O"));
-            AddParameter(checkpoint, "$now", now);
+            AddResponseLedgerSourceParameters(checkpoint, position);
             var advanced = await checkpoint.ExecuteNonQueryAsync(cancellationToken);
             if (advanced == 0 && stats.FirstRecordAt is not null)
             {
@@ -580,7 +576,7 @@ public sealed partial class TelemetryRepository
                     ON CONFLICT(source_path) DO UPDATE SET
                         session_id = excluded.session_id,
                         first_record_at = excluded.first_record_at,
-                        {progress};
+                        {ResponseLedgerSourceProgressSql};
                     """;
                 await checkpoint.ExecuteNonQueryAsync(cancellationToken);
             }
@@ -588,12 +584,97 @@ public sealed partial class TelemetryRepository
 
         bool changed = inserted > 0 || resolvedExistingResponse || compactionsInserted > 0 || pairsInserted > 0 ||
             coverageChanged && ActiveCodexUsageLedgerGeneration == 2;
-        await CommitOverviewAsync(transaction, changed, cancellationToken, touched);
+        await CommitWithPositionAsync(
+            () => CommitOverviewAsync(transaction, changed, cancellationToken, touched),
+            SourceProgressBuffer.Responses, position.SourcePath,
+            positionWaits ? [(SourceProgressBuffer.Position, known!, position)] : []);
         if (changed) MarkCodexCommitted();
         return new CodexResponseLedgerWriteResult(
             inserted, present, conflicts, turnContextsInserted, compactionsInserted, pairsInserted,
             new CodexResponseLedgerCheckpoint(tracker.SourcePath, tracker.ProcessedOffset, fileLength,
                 DateTime.SpecifyKind(lastWriteUtc, DateTimeKind.Utc), tracker.Stats.RecordsSeen, completed));
+    }
+
+    private const string ResponseLedgerSourceProgressSql = """
+        file_name = $file_name,
+        session_kind = $session_kind,
+        compressed = $compressed,
+        byte_offset = $offset,
+        file_length = $length,
+        last_write_utc = $last_write,
+        completed = $completed,
+        records_seen = $seen,
+        records_invalid = $invalid,
+        records_foreign_thread = $foreign,
+        copied_prefix_lines_skipped = $copied,
+        turn_contexts_seen = $contexts,
+        settings_seen = $settings,
+        compaction_markers = $markers,
+        token_counts_paired = $paired,
+        oversized_lines_skipped = $oversized,
+        owner_metadata_mismatch = $mismatch,
+        last_event_at = $last_event_at,
+        updated_at = $now
+        """;
+
+    private static void AddResponseLedgerSourceParameters(SqliteCommand command, CodexResponseLedgerSourceRow row)
+    {
+        AddParameter(command, "$source_path", row.SourcePath);
+        AddParameter(command, "$file_name", row.FileName);
+        AddParameter(command, "$session_id", row.SessionId);
+        AddParameter(command, "$session_kind", row.SessionKind);
+        AddParameter(command, "$compressed", row.Compressed ? 1 : 0);
+        AddParameter(command, "$completed", row.Completed ? 1 : 0);
+        AddParameter(command, "$offset", row.ByteOffset);
+        AddParameter(command, "$length", row.FileLength);
+        AddParameter(command, "$last_write", row.LastWriteUtc.ToString("O"));
+        AddParameter(command, "$seen", row.RecordsSeen);
+        AddParameter(command, "$invalid", row.RecordsInvalid);
+        AddParameter(command, "$foreign", row.RecordsForeignThread);
+        AddParameter(command, "$copied", row.CopiedPrefixLinesSkipped);
+        AddParameter(command, "$contexts", row.TurnContextsSeen);
+        AddParameter(command, "$settings", row.SettingsSeen);
+        AddParameter(command, "$markers", row.CompactionMarkers);
+        AddParameter(command, "$paired", row.TokenCountsPaired);
+        AddParameter(command, "$oversized", row.OversizedLinesSkipped);
+        AddParameter(command, "$mismatch", row.OwnerMetadataMismatch ? 1 : 0);
+        AddParameter(command, "$first_record_at", row.FirstRecordAt?.UtcDateTime.ToString("O"));
+        AddParameter(command, "$last_event_at", row.LastEventAt?.UtcDateTime.ToString("O"));
+        AddParameter(command, "$now", row.UpdatedAt);
+    }
+
+    private static async Task UpdateCodexResponseLedgerSourceAsync(SqliteConnection connection,
+        SqliteTransaction transaction, CodexResponseLedgerSourceRow row, CancellationToken cancellationToken)
+    {
+        await using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = $"UPDATE codex_response_ledger_sources SET {ResponseLedgerSourceProgressSql} WHERE source_path = $source_path;";
+        AddResponseLedgerSourceParameters(command, row);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    private static async Task<CodexResponseLedgerSourceRow?> ReadStoredResponseLedgerSourceAsync(SqliteConnection connection,
+        SqliteTransaction transaction, string path, CancellationToken cancellationToken)
+    {
+        await using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = """
+            SELECT source_path, file_name, session_id, session_kind, compressed, byte_offset, file_length,
+                last_write_utc, completed, records_seen, records_invalid, records_foreign_thread,
+                copied_prefix_lines_skipped, turn_contexts_seen, settings_seen, compaction_markers,
+                token_counts_paired, oversized_lines_skipped, owner_metadata_mismatch, first_record_at,
+                last_event_at, updated_at
+            FROM codex_response_ledger_sources WHERE source_path = $path;
+            """;
+        AddParameter(command, "$path", path);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken)) return null;
+        DateTimeOffset? At(int column) => reader.IsDBNull(column) ? null : ParseStoredTimestamp(reader.GetString(column));
+        return new(reader.GetString(0), reader.GetString(1), reader.GetString(2), reader.GetString(3),
+            reader.GetInt64(4) != 0, reader.GetInt64(5), reader.GetInt64(6), ParseStoredTimestamp(reader.GetString(7)).UtcDateTime,
+            reader.GetInt64(8) != 0, reader.GetInt64(9), reader.GetInt64(10), reader.GetInt64(11), reader.GetInt64(12),
+            reader.GetInt64(13), reader.GetInt64(14), reader.GetInt64(15), reader.GetInt64(16), reader.GetInt64(17),
+            reader.GetInt64(18) != 0, At(19), At(20), reader.GetString(21));
     }
 
     /// <summary>
@@ -970,6 +1051,87 @@ public sealed partial class TelemetryRepository
             """;
     }
 
+    /// <summary>
+    /// The CTE usage_of_sessions(<paramref name="group"/>, tokens): the exact
+    /// tokens of the sessions in the CTE <paramref name="sessions"/>, which has
+    /// session_id and <paramref name="group"/>. It adds up exactly the rows of
+    /// <see cref="BuildCodexUsageRowsSql"/>, without looking up the model, tier
+    /// and compaction of each. A sample that has a pair and is not older than
+    /// the first record of its session is always covered; two indexes tell that,
+    /// so only the few others are read and put to the full test.
+    /// Of the variants of a response the first one counts, as in
+    /// <see cref="BuildCodexResponseSelectedVariantSql"/>; its row is read once.
+    /// </summary>
+    private static string BuildCodexUsageOfSessionsSql(string sessions, string group)
+    {
+        var effective = ActiveCodexUsageLedgerGeneration == 2;
+        var maybeUncovered = effective ? $"""
+            WHERE usage_sessions.first_record_at IS NULL
+               OR sample.observed_at < usage_sessions.first_record_at
+               OR NOT EXISTS (
+                    SELECT 1 FROM codex_response_token_pairs AS pair
+                    WHERE pair.session_id = sample.session_id
+                      AND pair.token_count_observed_at = sample.observed_at)
+            """ : "";
+        var uncovered = effective ? $"""
+            AND NOT EXISTS (
+                SELECT 1 FROM codex_response_ledger_sources AS covering
+                WHERE {BuildCodexResponseSourceCoversSql("covering", "counted")})
+            """ : "";
+        var responses = effective ? $"""
+                SELECT
+                    usage_sessions.{group},
+                    (
+                        SELECT SUM((
+                            SELECT CASE WHEN variant.content_fingerprint = response.content_fingerprint
+                                        THEN variant.total_tokens END
+                            FROM codex_response_ledger AS variant
+                            WHERE variant.issuer = response.issuer
+                              AND variant.response_id = response.response_id
+                              AND variant.ledger_epoch = {CodexResponseLedgerEpoch}
+                            ORDER BY variant.content_fingerprint
+                            LIMIT 1))
+                        FROM codex_response_ledger AS response
+                        WHERE response.session_id = usage_sessions.session_id
+                    ) AS tokens
+                FROM usage_sessions
+                UNION ALL
+            """ : "";
+        return $"""
+            usage_sessions AS MATERIALIZED (
+                SELECT
+                    listed.session_id,
+                    listed.{group},
+                    (
+                        SELECT MIN(source.first_record_at)
+                        FROM codex_response_ledger_sources AS source
+                        WHERE source.session_id = listed.session_id
+                          AND source.records_seen > 0
+                    ) AS first_record_at
+                FROM {sessions} AS listed
+            ),
+            usage_samples AS MATERIALIZED (
+                SELECT usage_sessions.{group}, sample.rowid AS sample_id
+                FROM usage_sessions
+                CROSS JOIN token_samples AS sample
+                    INDEXED BY ix_token_samples_quality_session_time
+                  ON sample.quality_epoch = {CurrentQualityEpoch}
+                 AND sample.provider = 'codex'
+                 AND sample.session_id = usage_sessions.session_id
+                {maybeUncovered}
+            ),
+            usage_of_sessions AS (
+                {responses}
+                SELECT usage_samples.{group}, counted.delta_total_tokens AS tokens
+                FROM usage_samples
+                CROSS JOIN token_samples AS counted
+                  ON counted.rowid = usage_samples.sample_id
+                WHERE {BuildCanonicalExactTokenEligibilitySql("counted")}
+                  {uncovered}
+            )
+            """;
+    }
+
     /// <summary>Per-response rows for a window, for forecasting (WS-B) and audits.</summary>
     public async Task<IReadOnlyList<CodexResponseUsage>> GetCodexResponseUsageAsync(
         DateTimeOffset from,
@@ -1137,6 +1299,49 @@ public sealed partial class TelemetryRepository
         }
     }
 
+    private const string OversizedKindRereadKey = "response_ledger.oversized_kind_reread.v1";
+
+    /// <summary>
+    /// Once: files read before over-long lines were told apart by their kind go back to their first byte and are read
+    /// again, so that a skipped compaction history no longer counts as unread. Responses, turns and markers are
+    /// inserted once and stay as they are. The rows stay too, with a new time: a kept forecast looks at them again.
+    /// A file that is gone keeps its position.
+    /// </summary>
+    internal async Task<int> RereadOversizedResponseSourcesOnceAsync(CancellationToken cancellationToken = default)
+    {
+        await FlushSourceProgressAsync(cancellationToken);
+        await using var connection = await OpenAsync(cancellationToken);
+        await EnsureResponseLedgerSchemaAsync(connection, cancellationToken);
+        await using var command = connection.CreateCommand();
+        AddParameter(command, "$key", OversizedKindRereadKey);
+        command.CommandText = "SELECT 1 FROM settings WHERE key = $key;";
+        if (await command.ExecuteScalarAsync(cancellationToken) is not null) return 0;
+
+        var paths = new List<string>();
+        command.CommandText = "SELECT source_path FROM codex_response_ledger_sources WHERE oversized_lines_skipped > 0;";
+        await using (var row = await command.ExecuteReaderAsync(cancellationToken))
+            while (await row.ReadAsync(cancellationToken))
+                if (File.Exists(row.GetString(0))) paths.Add(row.GetString(0));
+
+        await using var transaction = (SqliteTransaction)await connection.BeginTransactionAsync(cancellationToken);
+        command.Transaction = transaction;
+        AddParameter(command, "$value", $"files={paths.Count}");
+        AddParameter(command, "$now", DateTimeOffset.UtcNow.UtcDateTime.ToString("O"));
+        command.CommandText = "INSERT INTO settings (key, value, updated_at) VALUES ($key, $value, $now) ON CONFLICT(key) DO NOTHING;";
+        if (await command.ExecuteNonQueryAsync(cancellationToken) == 0) return 0;
+        var path = command.CreateParameter();
+        path.ParameterName = "$path";
+        command.Parameters.Add(path);
+        command.CommandText = "UPDATE codex_response_ledger_sources SET byte_offset = 0, file_length = 0, completed = 0, updated_at = $now WHERE source_path = $path;";
+        foreach (var one in paths)
+        {
+            path.Value = one;
+            await command.ExecuteNonQueryAsync(cancellationToken);
+        }
+        await transaction.CommitAsync(cancellationToken);
+        return paths.Count;
+    }
+
     internal async Task<long> GetCodexResponseLedgerOversizedLinesAsync(
         CancellationToken cancellationToken = default)
     {
@@ -1145,7 +1350,9 @@ public sealed partial class TelemetryRepository
         await using var command = connection.CreateCommand();
         command.CommandText =
             "SELECT COALESCE(SUM(oversized_lines_skipped), 0) FROM codex_response_ledger_sources;";
-        return Convert.ToInt64(await command.ExecuteScalarAsync(cancellationToken));
+        return (await AddWaitingResponseRowsAsync(
+            async () => [Convert.ToInt64(await command.ExecuteScalarAsync(cancellationToken))],
+            static row => row.OversizedLinesSkipped))[0];
     }
 
     internal async Task<CodexResponseLedgerCounts> GetCodexResponseLedgerCountsAsync(
@@ -1188,17 +1395,14 @@ public sealed partial class TelemetryRepository
                    COALESCE(SUM(oversized_lines_skipped), 0)
             FROM codex_response_ledger_sources;
             """;
-        await using (var reader = await sources.ExecuteReaderAsync(cancellationToken))
+        var totals = await AddWaitingResponseRowsAsync(async () =>
         {
-            if (await reader.ReadAsync(cancellationToken))
-            {
-                counts.Invalid = reader.GetInt64(0);
-                counts.Copied = reader.GetInt64(1);
-                counts.Foreign = reader.GetInt64(2);
-                counts.Oversized = reader.GetInt64(3);
-            }
-        }
-
+            await using var reader = await sources.ExecuteReaderAsync(cancellationToken);
+            await reader.ReadAsync(cancellationToken);
+            return [reader.GetInt64(0), reader.GetInt64(1), reader.GetInt64(2), reader.GetInt64(3)];
+        }, static row => row.RecordsInvalid, static row => row.CopiedPrefixLinesSkipped,
+            static row => row.RecordsForeignThread, static row => row.OversizedLinesSkipped);
+        (counts.Invalid, counts.Copied, counts.Foreign, counts.Oversized) = (totals[0], totals[1], totals[2], totals[3]);
         return counts;
     }
 

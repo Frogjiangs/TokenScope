@@ -93,7 +93,7 @@ internal static class ClaudeEarlyResetSpecs
         var at = T0.AddHours(20);
         var first = await world.FileAsync("t3:two", B, at, Weekly(22, moved));
         await world.ResolveAsync(at);
-        Expect(world.Shown(B, Week) is { Percent: 61 } && world.Waiting(B, Week) is { } waiting
+        Expect(world.Shown(B, Week) is { Percent: 61.2, ReadPercent: 61 } && world.Waiting(B, Week) is { } waiting
             && waiting.GetProperty("Reason").GetString() == "reset_unconfirmed", "One reading far from zero was believed, or nothing says that it waits.");
         var second = await world.FileAsync("t3:two", B, at.AddMinutes(3), Weekly(22.3, moved));
         await world.ResolveAsync(at.AddMinutes(3));
@@ -115,7 +115,7 @@ internal static class ClaudeEarlyResetSpecs
             keys.Add(await world.FileAsync("t3:two", B, at.AddMinutes(3 * i), Weekly(22 + i * 0.3, moved)));
             await world.ResolveAsync(at.AddMinutes(3 * i));
             if (i == 1)
-                Expect(world.Shown(B, Week) is { Percent: 11 } && world.Waiting(B, Week) is { } waiting
+                Expect(world.Shown(B, Week) is { Percent: 11.2, ReadPercent: 11 } && world.Waiting(B, Week) is { } waiting
                     && waiting.GetProperty("Reason").GetString() == "reset_unexplained" && waiting.GetProperty("Count").GetInt32() == 2,
                     "Two readings without a drop were believed, or the page does not say what waits.");
         }

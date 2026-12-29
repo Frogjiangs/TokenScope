@@ -76,6 +76,8 @@ if (args.Contains("--claude-quota-live-probe", StringComparer.Ordinal))
     return 0;
 }
 
+// The specs of the offers bring their own. No other one may depend on the day on which it runs.
+OfficialOffers.Table = [];
 var specs = new List<(string Name, Func<Task> Run)>
 {
     ("joint quota preserves mixed quantizers, censoring and settlement brackets", JointEstimatorSpecs.Readings),
@@ -98,10 +100,36 @@ var specs = new List<(string Name, Func<Task> Run)>
         T3AntigravitySpecs.IsolationAsync),
     ("T3 Antigravity transcript ledger cold-file tiering keeps full and hot rounds equivalent",
         AntigravityLedgerTieringSpecs.RunAsync),
+    ("Google r46 P4: Antigravity transcript ledger incremental tail-read and streaming decode avoid LOH spikes",
+        GoogleP4AndNoHideSpecs.TranscriptIncrementalTailAndStreamingAsync),
+    ("Google r46 B3: Antigravity observation store keeps verified Gemini group mapping across failures and restarts",
+        GoogleP4AndNoHideSpecs.ProbeFailureAndSkewKeepGeminiGroupMappingAsync),
+    ("Google r46 B4: Antigravity limits honor clock skew tolerance and preserve non-5h/7d windows",
+        GoogleP4AndNoHideSpecs.ClockToleranceAndNonStandardWindowsPreserveValuesAsync),
+    ("Google r46 #13: Antigravity overview merges renamed weekly and session pools while preserving retired pools",
+        GoogleP4AndNoHideSpecs.RenamedWeeklyAndSessionPoolsMergeWithoutDroppingRetiredPoolsAsync),
+    ("Google r46 fix2 #1: P0 valid long JSON with whitespace between property name and colon does not hang",
+        GoogleP4AndNoHideSpecs.P0LongJsonWhitespaceBetweenPropertyAndColonDoesNotHangAsync),
+    ("Google r46 fix2 #2: mid-file rewrite followed by growth never reuses stale cached transcript counts",
+        GoogleP4AndNoHideSpecs.MidFileRewriteFollowedByGrowthNeverReusesStaleCountsAsync),
+    ("Google r46 fix2 #3: upgrading an r45 observation DB keeps same-name different-duration windows separate",
+        GoogleP4AndNoHideSpecs.LegacyR45DatabaseUpgradeSeparatesSameNameDifferentDurationsAsync),
+    ("Google r46 fix2 #4: stale or mixed evidence never pollutes Gemini mapping or merged history",
+        GoogleP4AndNoHideSpecs.StaleOrMixedEvidenceNeverPollutesGeminiMappingOrMergedHistoryAsync),
+    ("Google r46 fix2 #5: multibyte long lines and short-vs-long token gates match r45 behavior",
+        GoogleP4AndNoHideSpecs.MultibyteLongLinesAndShortLongTokenGateMatchR45Async),
+    ("Google r46 fix2 #6: skewed future readings survive cards, QuickLook and subsequent failures",
+        GoogleP4AndNoHideSpecs.SkewedFutureReadingsSurviveCardsQuickLookAndSubsequentFailureAsync),
+    ("Google r46 fix2 #7: signed-out, disabled, mismatched or re-added instances never regenerate old Gemini cards",
+        GoogleP4AndNoHideSpecs.InvalidatedOrReaddedInstanceDoesNotRegenerateOldGeminiCardAsync),
+    ("Google r46 fix3 #7b: revoked instance never revives on unchanged cache, same-timestamp, earlier-timestamp or stale hot book",
+        GoogleP4AndNoHideSpecs.RevokedInstanceUnchangedCacheSameTimestampOutOfOrderAndHotBookIsolationAsync),
     ("active-file incremental backfill preserves append-only ledger and monotonic fence",
         ActiveBackfillSpecs.RunAsync),
     ("Claude Scheme B side-by-side native pools, unified resolver and 5-component write evidence",
         ClaudeSchemeBSpecs.RunAsync),
+    ("Claude scheme-b usage starts from its two days and P1 read-only connections set mmap_size",
+        ClaudeSchemeBReadSpecs.RunAsync),
     ("T3 Antigravity append-only observations",
         AntigravityObservationSpecs.RunAsync),
     ("Claude ledger tracks message changes across independent quota writes", ClaudeLedgerReuseSpecs.RunAsync),
@@ -123,6 +151,7 @@ var specs = new List<(string Name, Func<Task> Run)>
     ("Claude page review: a real ledger that grows", ClaudePageReviewSpecs.RealLedgerAsync),
     ("Claude page review: a ledger that begins with nothing", ClaudePageReviewSpecs.FromNothingAsync),
     ("Claude page review: the daily version goes on", ClaudePageRollbackSpecs.TheDailyVersionGoesOnAsync),
+    ("usage ends read from a small window equal those of the whole history", UsageEndsSpecs.EndsEqualWholeHistoryAsync),
     ("Claude usage of the last day equals all evidence through random histories", ClaudeRecordedUsageSpecs.RandomHistoriesAsync),
     ("Claude usage of the last day pays for one response when one is new", ClaudeRecordedUsageSpecs.OneResponseCostsOneResponseAsync),
     ("Claude usage of the last day leaves unreadable evidence to the original", ClaudeRecordedUsageSpecs.UnreadableEvidenceIsLeftToTheOriginalAsync),
@@ -135,16 +164,48 @@ var specs = new List<(string Name, Func<Task> Run)>
         HeroKeptFiguresSpecs.AgedRatesAnswerAtOnceAsync),
     ("an answer that contains an aged Claude figure says that its successor is on the way",
         HeroKeptFiguresSpecs.AgedAnswerSaysSoAsync),
-    ("Claude figures of the last visit are renewed every half hour while nobody looks, for a day",
+    ("the first glance after a start is answered with the Claude figures of the last run",
+        HeroKeptFiguresSpecs.SavedFiguresAnswerTheFirstGlanceAsync),
+    ("Claude figures of the last visit are renewed every quarter of an hour while nobody looks, for a day",
         HeroKeptFiguresSpecs.RenewedWhileNobodyLooksAsync),
     ("a Claude figure round is worked out again when its account has a new settled reading",
         HeroKeptFiguresSpecs.CalibrationFollowsReadingsAsync),
+    ("official offer: the table says when, in every clock", OfficialOfferSpecs.TimesAsync),
+    ("official offer: the second before and after each edge", OfficialOfferSpecs.TheSecondBeforeAndAfterAsync),
+    ("official offer: a round and a step across an edge", OfficialOfferSpecs.ARoundAcrossTheEdgeAsync),
+    ("official offer: a meter that changes later than announced", OfficialOfferSpecs.ALateEdgeAsync),
+    ("official offer: only for an account whose meter or plan shows it", OfficialOfferSpecs.OnlyWhereTheMeterShowsItAsync),
+    ("official offer: a limit first seen during it", OfficialOfferSpecs.ALimitFirstSeenDuringItAsync),
+    ("official offer: a plan taken after the end", OfficialOfferSpecs.APlanTakenAfterwardsAsync),
+    ("official offer: one right after another", OfficialOfferSpecs.OneOfferAfterAnotherAsync),
+    ("official offer: a kept figure changes at the edge without being read again", OfficialOfferSpecs.KeptFiguresChangeAtTheEdgeAsync),
+    ("official offer: a kept figure is asked again after a beginning that only the meter shows", OfficialOfferSpecs.AKeptFigureIsAskedAgainAfterTheBeginningAsync),
+    ("official offer: a listed plan holds whatever is missing here", OfficialOfferSpecs.AListedPlanHoldsWhateverIsMissingAsync),
+    ("official offer: what is missing days later moves no other model", OfficialOfferSpecs.WhatIsMissingLaterAsync),
+    ("official offer: what is stored late gives the same answer as a new start", OfficialOfferSpecs.WhatIsStoredLateAsync),
+    ("official offer: a saved answer from before an edge does not come first", OfficialOfferSpecs.ASavedAnswerFromBeforeTheEdgeAsync),
+    ("official offer: OpenAI and Google need one more row", OfficialOfferSpecs.OtherSuppliersAsync),
+    ("use after the last reading: Claude, by account, model and price", SinceReadingSpecs.ClaudeAsync),
+    ("use after the last reading: Claude with a round that was saved with an earlier one", SinceReadingSpecs.ClaudeSavedAsync),
+    ("use after the last reading: Claude while an offer runs, begins or ends", SinceReadingSpecs.ClaudeOfferAsync),
+    ("use after the last reading: hours of it are read once and no call is lost", SinceReadingSpecs.LongAgoAsync),
+    ("use after the last reading: Google", SinceReadingSpecs.GoogleAsync),
+    ("Claude token price: accounts stay apart", ClaudeTokenPriceSpecs.AccountsStayApartAsync),
+    ("Claude token price: a new way of working takes over within a day", ClaudeTokenPriceSpecs.NewUseTakesOverWithinADayAsync),
+    ("Claude token price: the first call after three weeks does not decide alone", ClaudeTokenPriceSpecs.FirstCallAfterAPauseAsync),
+    ("Claude token price: Fast has its own", ClaudeTokenPriceSpecs.FastHasItsOwnPriceAsync),
+    ("Claude token price: what a model lacks to a hundred calls is its account's mix", ClaudeTokenPriceSpecs.FewCallsAreFilledUpAsync),
+    ("Claude token price: weeks of messages are read once a day, not at every renewal", ClaudeTokenPriceSpecs.OlderMessagesAreReadOnceADayAsync),
+    ("Claude token price: what is stored late counts at the next renewal", ClaudeTokenPriceSpecs.StoredLateCountsSoonAsync),
+    ("Claude token price: a restart does not change it", ClaudeTokenPriceSpecs.RestartChangesNothingAsync),
     ("overview bootstrap dedup, timezone boundaries and monotonic prewarm",
         OverviewBootstrapSpecs.RunAsync),
     ("a program that takes the place of an earlier one goes on under its address and key", KeptAddressSpecs.RestartAsync),
     ("an address that another program has taken is given up together with its key", KeptAddressSpecs.TakenAsync),
     ("an address that Windows has set aside does not keep the service from starting", KeptAddressSpecs.SetAsideAsync),
     ("only an address and a key of this program are taken over", KeptAddressSpecs.ForeignAsync),
+    ("token flow: the overview has the gaps of the OpenAI page and shows them as no zero", FlowGridSpecs.GapsAsOnTheOpenAiPageAsync),
+    ("token flow: finished points stand still for every provider and range", FlowGridSpecs.FinishedPointsStandStillAsync),
     ("overview projection keeps its days equal to one from the start through random histories", OverviewProjectionSpecs.RandomHistoriesAsync),
     ("overview projection charges a new response the same on a month and on a year", OverviewProjectionSpecs.CostFollowsTheNewRowAsync),
     ("overview projection follows plain arrays that keep their rows", OverviewProjectionSpecs.PlainArraysAreFollowedAsync),
@@ -165,6 +226,18 @@ var specs = new List<(string Name, Func<Task> Run)>
     ("quota figures: a Codex reading that a newer one puts in doubt is the last one", QuotaFigureResetSpecs.CodexWaitsAsync),
     ("quota figures: a Claude reading that was withdrawn does not stay", QuotaFigureResetSpecs.ClaudeIsWithdrawnAsync),
     ("quota resets are counted once when their first readings wait or are withdrawn", QuotaFigureResetSpecs.CountsAsync),
+    ("quota figures: a Claude pool that has been used is never out of effect", QuotaUsedPoolSpecs.UsedAsync),
+    ("quota figures: Claude reading precision across events, restarts and resets", QuotaUsedPoolSpecs.PrecisionAsync),
+    ("quota figures: a used pool keeps its number when only its flag is reported", QuotaUsedPoolSpecs.BookAsync),
+    ("quota figures: an overdrawn pool is one that is used up", QuotaUsedPoolSpecs.OverdrawnAsync),
+    ("quota figures: a clock a little off hides no number", QuotaUsedPoolSpecs.ClocksAsync),
+    ("quota figures: Claude publication, overview and capacity agree at 30, 60 and 61 seconds ahead", QuotaUsedPoolSpecs.NativeClocksAsync),
+    ("quota figures: an unconfirmed plan is not an unconfirmed account", QuotaUsedPoolSpecs.WordsAsync),
+    ("quota figures: used and overdrawn Claude pools through files, ledger and page", QuotaUsedPoolSpecs.NativeAsync),
+    ("quota figures stay while a login file cannot be read, and go with a sign-out", QuotaFigureLoginSpecs.UnreadableAsync),
+    ("quota figures of an unreadable login go by the clock and by who else signs in", QuotaFigureLoginSpecs.TimeGoesOnAsync),
+    ("quota figures of an unreadable login cannot be replaced by a label alone", QuotaFigureLoginSpecs.LabelledAsync),
+    ("quota figures of an unreadable login are kept over a start", QuotaFigureLoginSpecs.RestartAsync),
     ("quota figures on the page stay until their account has gone", OverviewHostSpecs.FiguresAsync),
     ("quota book has what was known in the first packet after a start", QuotaBookSpecs.RestartAsync),
     ("quota book gives a number up for a newer reading alone", QuotaBookSpecs.ReadingsAsync),
@@ -175,6 +248,9 @@ var specs = new List<(string Name, Func<Task> Run)>
     ("overview account change keeps all other numbers", OverviewAccountSpecs.AnotherAccountEmptiesNothingElseAsync),
     ("overview account change elsewhere leaves OpenAI's small windows alone", OverviewAccountSpecs.SmallWindowsGoOnAsync),
     ("overview range is never answered with an empty shape", OverviewAccountSpecs.RangeIsNotAnsweredWithNothingAsync),
+    ("cold start overview rebuild does not block on pending read-ahead", ColdStartNonBlockingSpecs.ColdStartOverviewDoesNotBlockOnReadAheadAsync),
+    ("overview transient claude null preserves last figure as unconfirmed while sign-out withdraws it", ColdStartNonBlockingSpecs.TransientClaudeNullPreservesLastFigureAsync),
+    ("cold start repository queries succeed concurrently without blocking StartupReadAhead", ColdStartNonBlockingSpecs.ColdStartRepositoryReadsWithoutBlockingGateAsync),
     ("overview host takes back the windows of the account that changed and no others", OverviewHostSpecs.AccountsAsync),
     ("overview pacing spaces routine rebuilds while nobody is viewing",
         OverviewPacingSpecs.IdleAsync),
@@ -359,6 +435,7 @@ var specs = new List<(string Name, Func<Task> Run)>
     ("advanced analytics API is authenticated and exports CSV",
         AdvancedTokenAnalyticsSpecs.AdvancedAnalyticsApiIsAuthenticatedAndExportsCsvAsync),
     ("codex capacity v1 current pool and historical input/output mix", CodexCapacitySpecs.RunAsync),
+    ("codex capacity v1 keeps the time of a verified reading that later ones repeat", () => { CodexCapacitySpecs.RepeatedReadingKeepsItsTime(); return Task.CompletedTask; }),
     ("codex capacity v1 answers after a round first seen when it was over", CodexCapacitySpecs.LateRound),
     ("Claude capacity v1 non-personalized", ClaudeCapacitySpecs.ObjectiveAsync),
     ("Claude balance returns after a login was switched in two steps", ClaudePlanSwitchSpecs.HalfWrittenLoginAsync),
@@ -368,6 +445,7 @@ var specs = new List<(string Name, Func<Task> Run)>
     ("Claude plan switch: two directories with inverted fetch order stay safe and isolated", ClaudePlanSwitchSpecs.TwoDirectoriesInvertedOrderAsync),
     ("Claude plan switch: account switch B and return to A isolates accounts and recovers", ClaudePlanSwitchSpecs.AccountSwitchAndReturnAsync),
     ("Claude plan switch: replay cutoff, incremental usage parity and same-batch resolve agree", ClaudePlanSwitchSpecs.ReplayIncrementalAndSameBatchResolveAsync),
+    ("Claude plan switch: usage under another name in between is a gap, not nothing", ClaudePlanIslandSpecs.RunAsync),
     ("quota v2 joint projection identifies mixed histories without standalone observations", CodexJointMeterSpecs.Concurrent),
     ("quota v2 joint clocks preserve ambiguous snapshots and freeze sensitivity assumptions", CodexJointMeterSpecs.Clocks),
     ("quota v2 clock keeps late closing evidence without changing the effective end", QuotaScoreClockSpecs.ClosedMeter),
@@ -433,6 +511,8 @@ var specs = new List<(string Name, Func<Task> Run)>
         ProviderExtensionSpecs.ClaudeWindowsFollowOfficialResetsAsync),
     ("Claude windows follow request time and keep dated refusals across rescans",
         ProviderExtensionSpecs.ClaudeWindowsOpenWhenTheRequestWasSentAsync),
+    ("Claude timeline counts exactly the hours it names and shortens its first bar",
+        ProviderExtensionSpecs.ClaudeTimelineCountsItsHoursAsync),
     ("Claude transcripts longer than one read are read to the end in one pass",
         ProviderExtensionSpecs.ClaudeCollectorReadsPastOneChunkAsync),
     ("Claude prompts exclude compaction summaries and interrupt markers",
@@ -453,6 +533,7 @@ var specs = new List<(string Name, Func<Task> Run)>
         ClaudeProvenanceSpecs.RepeatedEvidenceDoesNotRewriteSourcesAsync),
     ("Claude streaming merge never invents a usage tuple",
         ClaudeProvenanceSpecs.StreamingMergeNeverInventsATupleAsync),
+    ("Claude finished copies of an older ledger count as if this version had read them", ClaudeProvenanceSpecs.FinishedCopiesOfAnOlderLedgerAsync),
     ("Claude workflow agents five folders down are read",
         ClaudeProvenanceSpecs.WorkflowAgentsFiveLevelsDownAreReadAsync),
     ("Claude session-owner applies from its position onward",
@@ -465,6 +546,16 @@ var specs = new List<(string Name, Func<Task> Run)>
         ClaudeProvenanceSpecs.OverageWeeklyLimitIsUnifiedAndKeepsItsTypeAsync),
     ("Claude collector cold-file tiering keeps full and hot rounds equivalent",
         ClaudeCollectorTieringSpecs.RunAsync),
+    ("Claude quiet rounds: every change of a transcript or its folder is found by the next full round",
+        ClaudeQuietRoundSpecs.EveryChangeIsFoundAsync),
+    ("Claude quiet rounds: random changes leave the ledger of a collector that remembers nothing",
+        ClaudeQuietRoundSpecs.RandomChangesAsync),
+    ("Claude quiet rounds: folder times that prove nothing are not relied on",
+        ClaudeQuietRoundSpecs.TimesThatSayNothingAsync),
+    ("Claude quiet rounds: kept quota readings give the verdicts of a full read",
+        ClaudeQuietRoundSpecs.KeptReadingsAsync),
+    ("Claude quiet rounds: the numbers of the directories are those of a full count",
+        ClaudeQuietRoundSpecs.DirectoryNumbersAsync),
     ("Claude quota signal collector cold-file tiering keeps full and hot log rounds",
         ClaudeQuotaSignalTieringSpecs.RunAsync),
     ("Claude overlap uses message spans and the exact T3 main-agent counters on both pages",
@@ -477,6 +568,20 @@ var specs = new List<(string Name, Func<Task> Run)>
         ClaudeOverlapSpecs.RefusalLedgerDoesNotChangeAsync),
     ("Claude side calls are counted separately, replayed once, and contain no raw session ID",
         ClaudeOverlapSpecs.SideCallsStaySeparateAsync),
+    ("Claude side usage: searches sent in one millisecond are all kept, also after an upgrade and back in r54",
+        ClaudeSideUsageSpecs.ParallelSearchesAsync),
+    ("Claude side usage: every turn adds up to what it has reported and reading again changes nothing",
+        ClaudeSideUsageSpecs.EveryTurnAddsUpAsync),
+    ("Claude side usage: a turn waits for a response the ledger does not have yet",
+        ClaudeSideUsageSpecs.IncompleteLedgerWaitsAsync),
+    ("Claude side usage: after a turn that was missed an agent's response does not count twice", ClaudeSideUsageSpecs.AMissedTurnAsync),
+    ("Claude side usage: the turns of a round are found without reading all others", ClaudeSideUsageSpecs.TurnsAreFoundByTimeAsync),
+    ("Claude side usage: one percent is worth the messages and the side calls that are known",
+        ClaudeSideUsageSpecs.ConversionCountsSettledCallsAsync),
+    ("Claude side usage: every page counts it, and all of them the same while the lines arrive", ClaudeSideUsageSpecs.EveryPageCountsThemAsync),
+    ("Claude side usage: what is followed is what a read of everything finds", ClaudeSideUsageSpecs.FollowedEqualsReadAtOnceAsync),
+    ("Claude side usage: a figure asked for while the lines still arrive is in the end that of a ledger read at once",
+        ClaudeSideUsageSpecs.LateLinesLeaveNothingBehindAsync),
     ("Claude price card matches the official cache-read prices",
         ClaudeQuotaSignalSpecs.PriceCardMatchesOfficialCacheReadsAsync),
     ("Claude price card upgrades only unpriced Opus 5.6 rows and retries atomically",
@@ -568,14 +673,98 @@ var specs = new List<(string Name, Func<Task> Run)>
     }),
     ("Antigravity hero calibration resists bounce-backs, polling lag, non-Gemini turns and external usage",
         AntigravityHeroCalibrationSpecs.RunAllAsync),
+    ("UnifiedForecast Hero hemostasis: Claude skips high-cost side-call contaminated segments",
+        UnifiedForecastSpecs.HeroClaudeSideCallsSkipContaminatedSegmentsAsync),
+    ("UnifiedForecast Hero hemostasis: Google identifies mid-cycle rollback to zero",
+        UnifiedForecastSpecs.HeroGoogleMidCycleRollbackToZeroAsync),
+    ("UnifiedForecast Hero hemostasis: Google persisted cache survives restart via stable Owner",
+        UnifiedForecastSpecs.HeroGooglePersistedCacheSurvivesRestartAsync),
+    ("UnifiedForecast pricing: Claude webSearchRequests fee and fast-mode isolation",
+        UnifiedForecastSpecs.ClaudePricingWebSearchFeeAsync),
+    ("UnifiedForecast registry: three-tier degradation, Google Gemini card and custom onboarding",
+        UnifiedForecastSpecs.RateCardRegistryThreeTierAndGoogleCardAsync),
+    ("UnifiedForecast engine: strict asOf causality, AvailableAt isolation and schema v4 contract",
+        UnifiedForecastSpecs.EngineStrictCausalityAndContractAsync),
+    ("UnifiedForecast engine: multi-model, asymmetric multiplier, dynamic shift, cache collapse, rollback and unknown models",
+        UnifiedForecastSpecs.EngineCoreScenariosCoverageAsync),
+    ("UnifiedForecast engine: PR-2 adversarial readiness (widened rollback, conflict gap propagation, >100% clamp, SideChargeUsd)",
+        UnifiedForecastSpecs.EngineAdversarialEdgeCasesAsync),
+    ("UnifiedForecast engine: Google 1% + 0.9% spikes 100-seed accuracy, coverage and latency gate",
+        UnifiedForecastSpecs.EngineGoogleSpikes100SeedGateAsync),
+    ("UnifiedForecast fix2 P1-1: foreign account ultrafast calls never pollute own account price tier, prior or 90% CI",
+        UnifiedForecastSpecs.Fix2ForeignAccountDoesNotPollutePriceTierOrPriorAsync),
+    ("UnifiedForecast fix2 P1-2: Claude zero-token positive webSearchRequests enters pricing without distorting workload UsdPerMillion",
+        UnifiedForecastSpecs.Fix2ClaudeZeroTokenWebSearchPricingAndWorkloadAsync),
+    ("UnifiedForecast fix2 P1-3: same-instant readings with conflicting or jittered ResetAt stay order-invariant",
+        UnifiedForecastSpecs.Fix2SameInstantResetConflictOrderInvariantAsync),
+    ("UnifiedForecast fix2 P2-1: Pass-3 refits when external glitch set shifts position with equal count",
+        UnifiedForecastSpecs.Fix2Pass3RefitsOnEqualCountGlitchPositionShiftAsync),
+    ("Google hero fix2 P2-2: dual-window cold restart preserves Owner weekly cache over default 4x ratio",
+        UnifiedForecastSpecs.Fix2GoogleHeroDualWindowColdRestartPreservesWeeklyCacheAsync),
+    ("UnifiedForecast fix2 P2-3: GLS solver recomputes Laplace curvature at final parameter when hitting maxIter",
+        UnifiedForecastSpecs.Fix2GlsCurvatureMatchesFinalParameterAtMaxIterAsync),
+    ("UnifiedForecast r49 F1: cross-cycle multiplier survival, Pseudo-Huber 2.5x separation and gauge recentering",
+        UnifiedForecastSpecs.R49CrossCycleMultiplierSurvivalAndGaugeRecenteringAsync),
+    ("UnifiedForecast r49 F2: continuous Step=0.0001 meter self-calibrates async boundary dipoles without hiding cuts",
+        UnifiedForecastSpecs.R49ContinuousMeterAsyncBoundaryDipolesAsync),
+    ("UnifiedForecast r49 F3: Claude CurrentPlanStart resolves superseded dual-plan glitch causally",
+        UnifiedForecastSpecs.R49ClaudeSupersededPlanGlitchPreservesFableHistoryAsync),
+    ("UnifiedForecast r49 F4: fast pricing cache preserves 2027-03-01 intraday UltraChange and Claude long-prompt parity",
+        UnifiedForecastSpecs.R49PricingCacheIntradayAndLongPromptParityAsync),
+    ("UnifiedForecast r49 review-fix: Haiku 100k threshold, halving+switch, 80/20 mix dipole, -then+ rebound, Claude gap",
+        UnifiedForecastSpecs.R49ReviewFixCounterexamplesAsync),
+    ("UnifiedForecast workload meter: the last day of use sets the price of a million tokens",
+        AdaptiveWorkloadMeterSpecs.LastDayOfUseAsync),
+    ("UnifiedForecast workload meter: isolation, and capacity untouched by the price of tokens",
+        AdaptiveWorkloadMeterSpecs.IsolationAndCapacityAsync),
+    ("UnifiedForecast workload meter: rate-card doubling and CodexRateLedger 2027-03-01 ultrafast path",
+        AdaptiveWorkloadMeterSpecs.RateCardRestatementAndCodexLedgerAsync),
+    ("UnifiedForecast workload meter: extremes (wild prices, 1 vs 1e9 tokens, huge amounts, nothing at all)",
+        AdaptiveWorkloadMeterSpecs.ExtremesAsync),
+    ("UnifiedForecast PR2: UnifiedPoolBuilder and OpenAiQuotaAdapter",
+        OpenAiQuotaAdapterSpecs.RunAllAsync),
+    ("UnifiedForecast PR2: ClaudeQuotaAdapter and side-charge reconciler",
+        ClaudeQuotaAdapterSpecs.RunAllAsync),
+    ("UnifiedForecast PR2: Claude cc_cost_state_snapshots persistence and reconciliation",
+        ClaudeCostStateSnapshotSpecs.RunAllAsync),
+    ("UnifiedForecast PR2: GoogleQuotaAdapter multi-instance SHA-256 attribution",
+        GoogleQuotaAdapterSpecs.RunAllAsync),
+    ("UnifiedForecast wire: redacted v4 DTO, privacy sentinels and rollout policy",
+        UnifiedForecastWireSpecs.RunAllAsync),
+    ("UnifiedForecast serving disabled bytes, idle activity and save frequency", UnifiedForecastHostSpecs.DisabledAndPersistenceAsync),
+    ("an old official reading keeps its Tokens for a page opened again and after a start", UnifiedForecastHostSpecs.OldReadingKeepsItsWorthAsync),
+    ("an old official reading keeps its Tokens while a later one repeats it without a name", UnifiedForecastHostSpecs.RepeatedReadingKeepsItsWorthAsync),
+    ("an old official reading loses its Tokens with its round, its account or its source", UnifiedForecastHostSpecs.OldReadingEndsWithItsRoundAsync),
+    ("UnifiedForecast serving background pacing", UnifiedForecastHostSpecs.WorkerPacingAsync),
+    ("UnifiedForecast serving under continuous usage", UnifiedForecastHostSpecs.ContinuousUsageAsync),
+    ("UnifiedForecast serving after restart and account switch", UnifiedForecastHostSpecs.RestartAndSwitchAsync),
+    ("UnifiedForecast serving live balances across reset", UnifiedForecastHostSpecs.LiveBalanceAsync),
+    ("UnifiedForecast host: loopback HTTP auth, per-provider rollout, redacted v4 E2E",
+        UnifiedForecastHostSpecs.AuthStrictQueryDefaultRolloutAndThreeProvidersEndToEndAsync),
+    ("UnifiedForecast host: 0% and official-only compatibility",
+        UnifiedForecastHostSpecs.RealZeroPercentT4SemanticsAndR45CoexistenceAsync),
+    ("UnifiedForecast host: background readers and provider failures",
+        UnifiedForecastHostSpecs.IndependentReadersAndFailuresAsync),
+    ("UnifiedForecast host: OpenAI attribution and isolation",
+        UnifiedForecastHostSpecs.OpenAiPerWindowAttributionAndIsolationSpecsAsync),
+    ("UnifiedForecast host: a finer Claude reading on show is no conflict", UnifiedForecastHostSpecs.FinerReadingIsNoConflictAsync),
+    ("UnifiedForecast host: Claude native state and selected slot",
+        UnifiedForecastHostSpecs.ClaudeNativeStateAndSelectedSlotSpecsAsync),
+    ("UnifiedForecast host: Google grouping, isolation, read failure and model names",
+        UnifiedForecastHostSpecs.GoogleGroupingBorrowingSingleSolveReadFailedAndModelNeutralizationSpecsAsync),
+    ("UnifiedForecast host: scope, reset, rollout and shutdown",
+        UnifiedForecastHostSpecs.FenceCrossResetCacheGenerationIsolationWithdrawalAndShutdownSpecsAsync),
     ("Claude Scheme B history refs match the day and week when the native answer arrives first", OverviewHostSpecs.ClaudeSchemeHistoryRefsAsync),
-    ("Claude Scheme B history refs require both opt-in and a verified login in that slot", OverviewHostSpecs.ClaudeSchemeHistoryOmissionsAsync)
+    ("Claude Scheme B history refs require both opt-in and a verified login in that slot", OverviewHostSpecs.ClaudeSchemeHistoryOmissionsAsync),
+    ("R46 P6 ClaudeScanPasses consolidates connections and preserves per-pass isolation", R46P6ClaudeAndOverviewSpecs.ClaudeScanPassesConsolidatesConnectionsAndPreservesIsolationAsync),
+    ("R46 P6 OverviewUsage eliminates dual retention with exact read-path equivalence", R46P6ClaudeAndOverviewSpecs.OverviewUsageEliminatesDualRetentionWithExactEquivalenceAsync),
+    ("HarnessOverviewApiSpecs", HarnessOverviewApiSpecs.RunAllAsync)
 };
 
-var filter = args.FirstOrDefault(argument => argument.StartsWith("--filter=", StringComparison.Ordinal));
-if (filter is not null)
-    specs = specs.Where(spec => spec.Name.Contains(filter["--filter=".Length..],
-        StringComparison.OrdinalIgnoreCase)).ToList();
+var filters = args.Where(argument => argument.StartsWith("--filter=", StringComparison.Ordinal))
+    .Select(argument => argument["--filter=".Length..]).ToArray();
+if (filters.Length > 0)
+    specs = specs.Where(spec => filters.Any(filter => spec.Name.Contains(filter, StringComparison.OrdinalIgnoreCase))).ToList();
 // Side by side in several processes: --part=2/4 runs every fourth one, from the second on.
 if (args.FirstOrDefault(argument => argument.StartsWith("--part=", StringComparison.Ordinal))?["--part=".Length..].Split('/') is [var k, var n])
     specs = specs.Where((_, i) => i % int.Parse(n) == int.Parse(k) - 1).ToList();
@@ -660,7 +849,7 @@ static async Task AggregatesContentAsync()
             Expect(
                 firstSession.ProjectName == "project-a"
                 && firstSession.Project?.DisplayName == "project-a"
-                && firstSession.ProjectPath == "C:\\workspace\\project-a",
+                && firstSession.ProjectPath == Rooted("workspace", "project-a"),
                 "Session content output did not preserve path detail behind the unified display.");
             Expect(
                 firstSession.DisplayTitle == "Manual session title"
@@ -736,7 +925,7 @@ static async Task CanonicalIdentityAndUnknownAggregateAsync()
             CreateSession(
                 canonicalSessionId,
                 "focused-project",
-                @"C:\workspace\focused-project",
+                Rooted("workspace", "focused-project"),
                 "gpt-canonical",
                 now));
         await repository.UpsertSessionAsync(
@@ -769,7 +958,7 @@ static async Task CanonicalIdentityAndUnknownAggregateAsync()
                          now.AddMinutes(-5),
                          "user",
                          title,
-                         @"C:\workspace"),
+                         Rooted("workspace")),
                      new MessageObservation(
                          "content-canonical-response",
                          "codex",
@@ -777,7 +966,7 @@ static async Task CanonicalIdentityAndUnknownAggregateAsync()
                          now.AddMinutes(-4),
                          "assistant",
                          "canonical response body",
-                         @"C:\workspace\focused-project\src"),
+                         Rooted("workspace", "focused-project", "src")),
                      new MessageObservation(
                          "content-unknown-a-message",
                          "codex",
@@ -818,7 +1007,7 @@ static async Task CanonicalIdentityAndUnknownAggregateAsync()
             "One content session was split by message-level project paths.");
         var canonical = canonicalRows[0];
         Expect(
-            canonical.ProjectPath == @"C:\workspace\focused-project"
+            canonical.ProjectPath == Rooted("workspace", "focused-project")
             && canonical.ProjectName == "focused-project"
             && canonical.Project?.ObservedPath == canonical.ProjectPath,
             "Content session identity did not prefer canonical session metadata.");
@@ -831,7 +1020,7 @@ static async Task CanonicalIdentityAndUnknownAggregateAsync()
             item => item.Project?.DisplayName == "focused-project");
         Expect(
             canonicalProject.MessageCount == 2
-            && canonicalProject.Project?.ObservedPath == @"C:\workspace\focused-project",
+            && canonicalProject.Project?.ObservedPath == Rooted("workspace", "focused-project"),
             "Project content aggregation used message-local paths instead of canonical metadata.");
 
         var unknownAggregate = snapshot.Projects.Single(
@@ -1078,9 +1267,9 @@ static async Task WithFixtureAsync(
         await repository.InitializeAsync();
         var now = DateTimeOffset.UtcNow;
         await repository.UpsertSessionAsync(
-            CreateSession("session-a", "project-a", "C:\\workspace\\project-a", "gpt-test-a", now));
+            CreateSession("session-a", "project-a", Rooted("workspace", "project-a"), "gpt-test-a", now));
         await repository.UpsertSessionAsync(
-            CreateSession("session-b", "project-b", "C:\\workspace\\project-b", "gpt-test-b", now));
+            CreateSession("session-b", "project-b", Rooted("workspace", "project-b"), "gpt-test-b", now));
         await repository.RecordCodexServiceTiersAsync(
             "content-fixture", 0, 1,
             [new CodexServiceTierEvent("session-a", now.AddMinutes(-5), "", "gpt-test-a")]);
@@ -1092,7 +1281,7 @@ static async Task WithFixtureAsync(
                 now.AddMinutes(-4),
                 "user",
                 "alpha first user task title",
-                "C:\\workspace\\project-a"));
+                Rooted("workspace", "project-a")));
         await repository.InsertMessageAsync(
             new MessageObservation(
                 "message-a-2",
@@ -1101,7 +1290,7 @@ static async Task WithFixtureAsync(
                 now.AddMinutes(-3),
                 "assistant",
                 $"alpha response 你好世界 research dashboard {secret}",
-                "C:\\workspace\\project-a"));
+                Rooted("workspace", "project-a")));
         await repository.InsertMessageAsync(
             new MessageObservation(
                 "message-a-3",
@@ -1110,7 +1299,7 @@ static async Task WithFixtureAsync(
                 now.AddMinutes(-2),
                 "user",
                 "unrelated request",
-                "C:\\workspace\\project-a"));
+                Rooted("workspace", "project-a")));
         await repository.InsertMessageAsync(
             new MessageObservation(
                 "message-b-1",
@@ -1119,7 +1308,7 @@ static async Task WithFixtureAsync(
                 now.AddMinutes(-1),
                 "assistant",
                 "different response",
-                "C:\\workspace\\project-b"));
+                Rooted("workspace", "project-b")));
 
         var settings = new SettingsStore(settingsPath);
         await settings.SaveAsync(
@@ -1132,6 +1321,10 @@ static async Task WithFixtureAsync(
         Directory.Delete(directory, recursive: true);
     }
 }
+
+// Absolute on every system: C:\workspace\a on Windows, /workspace/a elsewhere. Only the words count, nothing is created there.
+static string Rooted(params string[] parts) =>
+    Path.Combine([Path.GetPathRoot(Path.GetTempPath())!, .. parts]);
 
 static SessionSnapshot CreateSession(
     string sessionId,

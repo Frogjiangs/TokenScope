@@ -50,7 +50,7 @@ public static class ClaudeForecastHostSpecs
             && combined.GetProperty("pools").GetRawText() == card.GetProperty("pools").GetRawText(),
             "The native identity or the pools differ between the overview and the single/all-account routes.");
         // With one enterprise login the school alias, sent percent-encoded, is that login.
-        var school = await Fetch(request + Uri.EscapeDataString("学校"));
+        var school = await Fetch(request + Uri.EscapeDataString("机构"));
         Require(school.TryGetProperty("account", out var schoolAccount)
                 && schoolAccount.GetRawText() == card.GetProperty("account").GetRawText()
                 && school.GetProperty("pools").GetRawText() == card.GetProperty("pools").GetRawText(),

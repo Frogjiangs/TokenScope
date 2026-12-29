@@ -14,6 +14,10 @@ internal static class CodexCapacityMeter
         new[] { CodexRateLedger.Astra63, "gpt-6.2-sol" }
             .Union(CodexRateLedger.StandardModels(at, plan), StringComparer.OrdinalIgnoreCase);
     internal sealed record Result(CodexCapacity Value, ForecastValue Measured, string Basis);
+    // A sum of many calls: whole units, decimals only while it is small, and never a zero for something.
+    internal static string Spent(decimal units) => units.ToString(units >= 100 ? "#,0" : units >= 1 ? "0.##" : "0.########",
+        System.Globalization.CultureInfo.InvariantCulture);
+
     // The scale of a finished window, or that it has none.
     internal sealed record ClosedRate(Scale? Scale);
     internal static ClosedRate Rate(QuotaRuler window) => new(ClosedScale(window, out _));
@@ -45,7 +49,7 @@ internal static class CodexCapacityMeter
             "reset_pending" => "原窗口已重置，等待新窗读数。",
             _ when window.Freshness.State != "fresh" => "末次读数已过期，等待官方刷新。",
             _ when cell is null || last!.ClockAmbiguous || last.Censor == "upper" =>
-                "末报时间或量化范围未核实。",
+                "最近读数时间或量化范围未核实。",
             _ when window.HasConflict || current!.Readings.Any(r => r.Used > last.Used) =>
                 "同窗读数回落或冲突，等待核实。",
             _ => null
@@ -107,18 +111,20 @@ internal static class CodexCapacityMeter
         var text = reason;
         if (scale is not null && supported)
         {
+            // A sample of so many points would read as the points that are left.
+            var perPoint = $"额度每降 1 个百分点，约用 {Spent(scale.Units / scale.Points)} 个套餐单位";
             if (fromHistory)
-                text = $"本窗已用跨度较小，沿用上一轮同套餐同窗口实测标定（{scale.Points:G} 个百分点对应 {scale.Units:G} 个套餐单位）。";
+                text = $"这一轮用得还少，先按上一轮取样：{perPoint}。";
             else
             {
                 text = combinedPrior is not null
-                    ? $"换算依据为本轮 {currentScale!.Points:G} 个百分点和上一轮 {combinedPrior.Points:G} 个百分点，共对应 {scale.Units:G} 个套餐单位。"
-                    : $"本窗用于换算的 {scale.Points:G} 个百分点对应 {scale.Units:G} 个套餐单位。";
-                text += scale.Conditional ? "按同账户配对调用在对应跨度内结算、无外部扣费的条件换算。" : "按同段已核结算计价。";
-                text += "范围计入读数取整，余量按官方末报，本机待结算与付费余额分列。";
+                    ? $"按两轮取样（本轮 {currentScale!.Points:G} 个百分点，上一轮 {combinedPrior.Points:G} 个百分点）：{perPoint}。"
+                    : $"按本轮取样：{perPoint}。";
+                text += scale.Conditional ? "前提是这段时间的扣费都来自本机这个账户。" : "这段时间的扣费已逐笔核对。";
+                text += "读数取整的误差已算进范围；还没结算的用量和付费余额另外列出。";
             }
         }
-        if (scale?.Variable == true) text += "各段不支持统一均值，范围按分段取整外界列出。";
+        if (scale?.Variable == true) text += "各段的比例不一致，范围取各段合起来的上下界。";
         if (exhausted) text += "套餐已用满，剩余为零。";
 
         var models = Models(now, window.Plan).ToArray();

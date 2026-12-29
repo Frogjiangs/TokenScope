@@ -118,7 +118,48 @@ public static partial class ProjectIdentityResolver
     public static ProjectIdentity Resolve(
         string? projectPath,
         string sessionId,
-        string? projectName = null)
+        string? projectName = null) =>
+        Resolve(projectPath, sessionId, projectName, folders: null);
+
+    /// <summary>
+    /// Which folders hold a project file, for the paths of one query. They share
+    /// most of their parents, and one folder takes about thirty questions to the
+    /// disk. The first page of tasks asked 45 folders 271 times, for a second,
+    /// whenever nobody had looked for half a minute.
+    /// </summary>
+    internal sealed class FolderLookups
+    {
+        private readonly Dictionary<string, bool> _answers = new(GitRootCache.Comparer);
+
+        /// <summary>Not later than any answer that is held.</summary>
+        internal long Since { get; private set; } = Environment.TickCount64;
+
+        internal int Asked { get; private set; }
+
+        internal bool HasProjectManifest(string directory)
+        {
+            if (Environment.TickCount64 - Since >= NegativeCacheTtlMilliseconds)
+            {
+                _answers.Clear();
+                Since = Environment.TickCount64;
+            }
+
+            if (!_answers.TryGetValue(directory, out var answer))
+            {
+                Asked++;
+                answer = ProjectIdentityResolver.HasProjectManifest(directory);
+                _answers[directory] = answer;
+            }
+
+            return answer;
+        }
+    }
+
+    internal static ProjectIdentity Resolve(
+        string? projectPath,
+        string sessionId,
+        string? projectName,
+        FolderLookups? folders)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sessionId);
 
@@ -136,7 +177,8 @@ public static partial class ProjectIdentityResolver
         var gitIdentity = TryFindGitIdentity(observedPath);
         var projectRoot = TryFindProjectRoot(
             observedPath,
-            gitIdentity?.WorktreeRootPath);
+            gitIdentity?.WorktreeRootPath,
+            folders);
         if (projectRoot is not null
             && (gitIdentity is null
                 || !PathsEqual(
@@ -315,7 +357,8 @@ public static partial class ProjectIdentityResolver
 
     private static ProjectRootDescriptor? TryFindProjectRoot(
         string observedPath,
-        string? gitWorktreeRoot)
+        string? gitWorktreeRoot,
+        FolderLookups? folders)
     {
         lock (GitRootCacheGate)
         {
@@ -329,7 +372,7 @@ public static partial class ProjectIdentityResolver
             ProjectRootCache.Remove(observedPath);
         }
 
-        var lookup = FindProjectRootUncached(observedPath, gitWorktreeRoot);
+        var lookup = FindProjectRootUncached(observedPath, gitWorktreeRoot, folders);
         if (!lookup.Cacheable)
         {
             return lookup.Root;
@@ -354,7 +397,7 @@ public static partial class ProjectIdentityResolver
             ProjectRootCache[observedPath] = new ProjectRootCacheEntry(
                 lookup.Root,
                 lookup.Root is null
-                    ? Environment.TickCount64 + NegativeCacheTtlMilliseconds
+                    ? (folders?.Since ?? Environment.TickCount64) + NegativeCacheTtlMilliseconds
                     : long.MaxValue);
             ProjectRootCacheOrder.Enqueue(observedPath);
         }
@@ -364,7 +407,8 @@ public static partial class ProjectIdentityResolver
 
     private static ProjectRootLookup FindProjectRootUncached(
         string observedPath,
-        string? gitWorktreeRoot)
+        string? gitWorktreeRoot,
+        FolderLookups? folders)
     {
         var candidatePath = observedPath;
         try
@@ -374,7 +418,8 @@ public static partial class ProjectIdentityResolver
                  && !string.IsNullOrWhiteSpace(candidatePath);
                  checkedAncestors++)
             {
-                if (HasProjectManifest(candidatePath))
+                if (folders?.HasProjectManifest(candidatePath)
+                    ?? HasProjectManifest(candidatePath))
                 {
                     var displayName =
                         NormalizeDisplayName(Path.GetFileName(candidatePath));

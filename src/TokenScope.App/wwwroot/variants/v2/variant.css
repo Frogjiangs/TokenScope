@@ -46,6 +46,7 @@ html[data-ui-variant="v2"] body[data-provider="overview"] :is(#dashboard-nav, #n
   box-shadow: none;
   pointer-events: none;
   interactivity: inert;
+  visibility: hidden;
 }
 
 html[data-ui-variant="v2"] #overview-dashboard > .glance-below {
@@ -59,6 +60,44 @@ html[data-ui-variant="v2"] #overview-dashboard > .glance-below {
   overflow: hidden;
   pointer-events: none;
   interactivity: inert;
+  visibility: hidden;
+}
+
+/* Revealing #ov-compare via link click, direct hash or descendant target places
+   it in its own row below the two charts while keeping other below-fold tables
+   collapsed and inert. */
+html[data-ui-variant="v2"] #overview-dashboard > #ov-compare:is(:target, :has(:target), [data-v2-revealed="true"]) {
+  grid-area: auto / 1 / auto / -1;
+  align-self: start;
+  block-size: auto;
+  min-block-size: 0;
+  min-inline-size: 0;
+  margin: 0;
+  padding: var(--card-pad);
+  border: 1px solid var(--line);
+  overflow: hidden;
+  pointer-events: auto;
+  interactivity: auto;
+  visibility: visible;
+  font-variant-numeric: tabular-nums;
+
+  & > h2 { margin: 0 0 12px; font-size: 18px; font-weight: 680; line-height: 1.25; }
+  & .ov-table { min-inline-size: 0; max-inline-size: 100%; overflow-x: auto; }
+  & .ov-table table { font-size: var(--fs-body); }
+  & .ov-table :is(th, td) { padding: 9px 8px; white-space: normal; overflow-wrap: anywhere; }
+  & .ov-table :is(th, td):not(:first-child, :last-child) { text-align: end; }
+  & .ov-table section { scroll-margin-block-start: 16px; }
+  & .ov-table section:target > h3 { color: var(--accent-2); }
+  & :is(h2, h3, a, button, summary, [tabindex]):focus-visible,
+  & .ov-table:focus-visible { outline: 2px solid var(--accent-2); outline-offset: 2px; }
+
+  @media (max-width: 900px) {
+    margin-block-end: 12px;
+    & .ov-table table { min-inline-size: 48em; }
+  }
+  @media (max-width: 600px) {
+    padding: 12px;
+  }
 }
 
 /* Only an opted-in slot receives these metrics, even on a different base. */
@@ -488,7 +527,7 @@ html[data-slot-variant-usage="v2"] #overview-dashboard > #ov-r1b {
     white-space: nowrap;
   }
   & .ts-usage-card .ts-usage-value {
-    font-size: clamp(20px, 14.5cqi, 26px);
+    font-size: clamp(17px, 14.5cqi, 26px);
     line-height: 1.15;
     font-weight: 700;
     letter-spacing: -0.02em;
@@ -537,8 +576,8 @@ html[data-slot-variant-usage="v2"] #overview-dashboard > #ov-r1b {
     }
   }
 
-  /* Only drop below 6-across on very narrow tablet/phone widths. */
-  @container v2-usage (560px <= width < 860px) {
+  /* Drop below 6-across before narrow cards crowd large values and shares. */
+  @container v2-usage (560px <= width < 980px) {
     & .ts-usage-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
   }
   @container v2-usage (width < 560px) {
@@ -549,7 +588,7 @@ html[data-slot-variant-usage="v2"] #overview-dashboard > #ov-r1b {
   @container v2-usage (width < 400px) {
     & .ts-usage-grid { grid-template-columns: minmax(0, 1fr); }
   }
-  @container v2-period (width < 138px) {
+  @container v2-period (width < 164px) {
     & .ts-usage-card small.ts-usage-delta { white-space: normal; }
     & .v2-usage-part { column-gap: 4px; white-space: normal; }
   }

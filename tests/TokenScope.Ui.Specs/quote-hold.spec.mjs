@@ -94,7 +94,7 @@ async function open(t, vendor, { percent = 88, tokens = 4905, observedAt = start
   const still = () => ({ dispose() {} });
   const orchestrator = createVariantOrchestrator({ document, store, lastReplies, shell: {}, api: null,
     config: parseVariantConfig("?variant=v2&mix=hero:v4,quota:v3,flow:v3&preview=0"),
-    accountLabels: { school: "学校", personal: "个人" },
+    accountLabels: { school: "机构", personal: "个人" },
     heroApi: () => new Promise((resolve, reject) => requests.push({ resolve, reject })),
     format: { localZone: () => "Etc/UTC", number: String, formatTokens: String, modelSeries: () => "model-1",
       windowLabel: () => "7 天" },
@@ -165,7 +165,7 @@ async function open(t, vendor, { percent = 88, tokens = 4905, observedAt = start
 
 // The first reading and its conversion, and the newer percentage beside that earlier conversion.
 const old = text => /88%/.test(text) && /约 4905\b/.test(text) && !/87\.6%/.test(text);
-const mixed = text => /87\.6%/.test(text) && /约 4905\b/.test(text) && /88% · 14:54/.test(text);
+const mixed = text => /87\.6%/.test(text) && /约 4905\b/.test(text) && /上次估算 14:54 按 88%/.test(text);
 const bare = text => !/约 \d/.test(text);
 const everyFrame = (page, pattern) => { for (const frame of page.frames()) assert.match(frame, pattern); };
 
@@ -239,12 +239,12 @@ for (const vendor of Object.keys(meters)) {
     assert.equal(page.requests.length, 2, "one request at a time");
     assert.match(page.text(), /86\.9%/);
     assert.match(page.text(), /约 4905\b/);
-    assert.match(page.text(), /88% · 14:54/);
+    assert.match(page.text(), /上次估算 14:54 按 88%/);
     await page.tick(100);
     await page.answer(1, reply(vendor, 87.6, 5107, start - minute));
     assert.match(page.text(), /86\.9%/, "a late answer never takes the newer percentage away");
     assert.match(page.text(), /约 5107\b/, "it is nearer than the conversion before it");
-    assert.match(page.text(), /87\.6% · 14:59/);
+    assert.match(page.text(), /上次估算 14:59 按 87\.6%/);
     await page.tick(1999);
     assert.equal(page.requests.length, 2, "readings that follow each other closely share a request");
     await page.tick(1);
@@ -281,7 +281,7 @@ for (const vendor of Object.keys(meters)) {
     // The next good reading takes over as if nothing had happened.
     await page.read({ remainingPercent: 87, observedAt: start + 15 * minute });
     assert.match(page.text(), /87%/);
-    assert.doesNotMatch(page.text(), /上次/);
+    assert.doesNotMatch(page.text(), /上次 [\d<>]/);
     assert.match(page.text(), /约 4905\b/);
   });
 
@@ -331,8 +331,8 @@ for (const vendor of Object.keys(meters)) {
     assert.match(page.text(), /上次 88% · 14:54/);
     assert.match(page.text(), /约 4905\b/);
     await page.read({ ...later, observedAt: start + 11 * minute });
-    assert.match(page.text(), /87\.6%.*88% · 14:54.*约 4905\b/);
-    assert.doesNotMatch(page.text(), /上次/);
+    assert.match(page.text(), /87\.6%.*约 4905 上次估算 14:54 按 88%/);
+    assert.doesNotMatch(page.text(), /上次 [\d<>]/);
     everyFrame(page, /约 4905\b/);
   });
 
@@ -449,7 +449,7 @@ test("a live Codex percentage is shown at once beside the conversion of the one 
   await page.live({ remainingPercent: 88, lead: { ...lead, usedPercent: 12, observedAt: at(200) } });
   assert.match(page.text(), /14:56 读数/, "an equal percentage takes over the newer reading time");
   await page.live({ remainingPercent: 87, lead: { ...lead, usedPercent: 13, observedAt: at(30) } });
-  assert.match(page.text(), /官方剩余 87%.*14:59 读数.*88% · 14:54.*约 4905\b/);
+  assert.match(page.text(), /官方剩余 87%.*14:59 读数.*约 4905 上次估算 14:54 按 88%/);
   assert.equal(page.requests.length, 2);
   await page.answer(1, reply("openai", 87, 4850, start - 30000));
   assert.match(page.text(), /87%.*14:59 读数.*约 4850\b/);
@@ -457,7 +457,7 @@ test("a live Codex percentage is shown at once beside the conversion of the one 
   // A percentage read from this PC's own session file has no account yet. Its reset identifies the same limit.
   const local = { ...lead, source: "codex_jsonl", accountKeySource: null, accountKey: null };
   await page.live({ remainingPercent: 86, lead: { ...local, usedPercent: 14, observedAt: at(10) } });
-  assert.match(page.text(), /官方剩余 86%.*87% · 14:59.*约 4850\b/);
+  assert.match(page.text(), /官方剩余 86%.*约 4850 上次估算 14:59 按 87%/);
   // The service stops being read. The percentage and the Tokens stay.
   await page.live({ remainingPercent: 86, lead: { ...local, usedPercent: 14, observedAt: at(10), isLastGood: true, isStale: true } });
   assert.match(page.text(), /86%.*约 4850\b/);
@@ -472,12 +472,12 @@ test("anthropic: a session that ends together with the week does not borrow the 
   const week = { ...meters.anthropic.reading, remainingPercent: 88, observedAt: start - 6 * minute };
   const session = { poolKey: "session", pool: { slot: "personal", scope: "five_hour" }, remainingPercent: 60, observedAt: start - minute };
   await page.read(session, { more: [week] });
-  assert.match(page.text(), /60% 5 小时/);
-  assert.doesNotMatch(page.text(), /60% 7 天周窗|约 \d/);
+  assert.match(page.text(), /60% 5 小时额度/);
+  assert.doesNotMatch(page.text(), /60% 7 天额度|约 \d/);
   await page.answer(1, { ...reply("anthropic", 60, 700, start - minute), anthropic: { accounts: [{ slot: "personal", windowScope: "five_hour",
     windowLabel: "5 小时", remainingPercent: 60, observedAt: iso(start - minute), resetsAt: iso(meters.anthropic.reset),
     models: [{ modelId: "claude-opus-5-6", leftTokens: 700, roundTokens: 9000 }] }] } });
-  assert.match(page.text(), /60% 5 小时/);
+  assert.match(page.text(), /60% 5 小时额度/);
   assert.match(page.text(), /约 700\b/);
 });
 
@@ -522,11 +522,11 @@ test("google: the time beside both windows is not newer than the percentage that
     return answer;
   };
   const page = await open(t, "google", { resetAt: start + 3 * hour });
-  assert.match(page.text(), /5 小时 88% · 14:54 读数/);
+  assert.match(page.text(), /5 小时额度 88% · 14:54 读数/);
   await page.read({ remainingPercent: 87.6, observedAt: start - minute },
     { more: [{ ...week, remainingPercent: 95, resetAt: start + 3 * day }] });
-  assert.match(page.text(), /周窗 95% · 5 小时 87\.6% · 14:59 读数/);
-  assert.match(page.text(), /5 小时 88% · 14:54/);
+  assert.match(page.text(), /7 天额度 95% · 5 小时额度 87\.6% · 14:59 读数/);
+  assert.match(page.text(), /上次估算 14:54 按 88%/);
   assert.match(page.text(), /约 4905\b/);
 });
 
@@ -542,7 +542,7 @@ test("an unused five-hour Gemini window keeps its conversion while its end moves
   for (const frame of page.frames()) assert.match(frame, /约 1344\b/);
   // The first debit fixes the end. The conversion of the unused window stays beside it under its own percentage.
   await page.read({ remainingPercent: 99.5, observedAt: start - 10000, resetAt: start - 2 * minute + 5 * hour });
-  assert.match(page.text(), /99\.5%.*5 小时 100% · 14:54.*约 1344\b/);
+  assert.match(page.text(), /99\.5%.*约 1344 上次估算 14:54 按 100%/);
   // A window that was already in use before then is another one.
   await page.read({ remainingPercent: 60, observedAt: start - 5000, resetAt: start + 2 * hour });
   assert.match(page.text(), /官方剩余 60%/);

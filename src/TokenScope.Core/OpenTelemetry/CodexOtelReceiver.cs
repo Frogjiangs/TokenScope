@@ -1,3 +1,5 @@
+using System.Buffers.Binary;
+using System.IO.Compression;
 using System.Net.Http.Headers;
 using TokenScope.Core.Domain;
 using TokenScope.Core.Storage;
@@ -7,10 +9,10 @@ namespace TokenScope.Core.OpenTelemetry;
 public sealed class CodexOtelReceiver
 {
     private readonly TelemetryRepository _repository;
-    private readonly CodexOtlpJsonNormalizer _normalizer;
-    private readonly CodexOtelReceiverOptions _options;
+    private readonly IOtlpPayloadDecoder _decoder;
     private readonly TimeProvider _timeProvider;
     private CodexOtelIngestResult? _lastResult;
+    private CodexOtelIngestResult? _lastCodexResult;
 
     public CodexOtelReceiver(
         TelemetryRepository repository,
@@ -18,16 +20,27 @@ public sealed class CodexOtelReceiver
         TimeProvider? timeProvider = null)
     {
         _repository = repository;
-        _options = options ?? new CodexOtelReceiverOptions();
-        _options.Validate();
-        _normalizer = new CodexOtlpJsonNormalizer(_options);
+        Options = options ?? new CodexOtelReceiverOptions();
+        Options.Validate();
         _timeProvider = timeProvider ?? TimeProvider.System;
+        _decoder = new UniversalOtlpNormalizer(Options);
     }
 
+    internal CodexOtelReceiverOptions Options { get; }
+    public int MaximumRequestBodyBytes => Options.MaximumRequestBodyBytes;
     public CodexOtelIngestResult? LastResult => Volatile.Read(ref _lastResult);
-    public int MaximumRequestBodyBytes => _options.MaximumRequestBodyBytes;
+    internal CodexOtelIngestResult? LastCodexResult => Volatile.Read(ref _lastCodexResult);
 
-    public async Task<CodexOtelIngestResult> ReceiveJsonAsync(
+    public Task<CodexOtelIngestResult> ReceiveJsonAsync(
+        Stream body,
+        long? contentLength,
+        string? contentType,
+        string? contentEncoding,
+        CancellationToken cancellationToken = default) =>
+        ReceiveSignalAsync(OtelSignalKind.Logs, body, contentLength, contentType, contentEncoding, cancellationToken);
+
+    internal async Task<CodexOtelIngestResult> ReceiveSignalAsync(
+        OtelSignalKind signal,
         Stream body,
         long? contentLength,
         string? contentType,
@@ -35,95 +48,104 @@ public sealed class CodexOtelReceiver
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(body);
+        var codex = signal == OtelSignalKind.Logs;
+        CodexOtelIngestResult Reject(string error, long bytes = 0) =>
+            Publish(new(false, "rejected", error, bytes, 0, 0, 0, 0, 0, 0), codex);
+
         if (!body.CanRead)
         {
-            return PublishRejected("unreadable_body", 0);
+            return Reject("unreadable_body");
         }
-
-        if (!IsSupportedContentType(contentType))
+        if (!MediaTypeHeaderValue.TryParse(contentType, out var media))
         {
-            return PublishRejected("unsupported_content_type", 0);
+            return Reject("unsupported_content_type");
+        }
+        if (string.Equals(media.MediaType, "application/x-protobuf", StringComparison.OrdinalIgnoreCase))
+        {
+            codex = false;
+            return Reject("protobuf_requires_http_json");
+        }
+        if (!string.Equals(media.MediaType, "application/json", StringComparison.OrdinalIgnoreCase)
+            || !string.IsNullOrWhiteSpace(media.CharSet)
+                && !string.Equals(media.CharSet.Trim('"'), "utf-8", StringComparison.OrdinalIgnoreCase))
+        {
+            return Reject("unsupported_content_type");
         }
 
-        if (!string.IsNullOrWhiteSpace(contentEncoding)
+        var gzip = string.Equals(contentEncoding?.Trim(), "gzip", StringComparison.OrdinalIgnoreCase);
+        if (!gzip && !string.IsNullOrWhiteSpace(contentEncoding)
             && !string.Equals(contentEncoding.Trim(), "identity", StringComparison.OrdinalIgnoreCase))
         {
-            return PublishRejected("unsupported_content_encoding", 0);
+            return Reject("unsupported_content_encoding");
         }
 
+        var limit = Options.WireLimit(contentEncoding);
         if (contentLength is < 0)
         {
-            return PublishRejected("invalid_content_length", 0);
+            return Reject("invalid_content_length");
+        }
+        if (contentLength > limit)
+        {
+            return Reject("body_limit_exceeded", contentLength.Value);
         }
 
-        if (contentLength > _options.MaximumRequestBodyBytes)
+        var capacity = contentLength is > 0 ? (int)contentLength.Value : Math.Min(64 * 1024, limit);
+        UniversalOtlpBatch batch;
+        long bytes;
+        using (var wire = new MemoryStream(capacity))
         {
-            return PublishRejected("body_limit_exceeded", contentLength.Value);
-        }
-
-        var capacity = contentLength is > 0
-            ? checked((int)contentLength.Value)
-            : Math.Min(64 * 1024, _options.MaximumRequestBodyBytes);
-        using var buffer = new MemoryStream(capacity);
-        var chunk = new byte[16 * 1024];
-        while (true)
-        {
-            var read = await body.ReadAsync(chunk, cancellationToken);
-            if (read == 0)
+            var scratch = new byte[16 * 1024];
+            if (!await ReadBoundedAsync(body, wire, scratch, limit, cancellationToken))
             {
-                break;
+                return Reject("body_limit_exceeded", limit + 1L);
+            }
+            bytes = wire.Length;
+            if (contentLength.HasValue && bytes != contentLength.Value)
+            {
+                return Reject("invalid_content_length", bytes);
             }
 
-            if (buffer.Length + read > _options.MaximumRequestBodyBytes)
+            using var decoded = gzip ? new MemoryStream() : null;
+            if (decoded is not null)
             {
-                return PublishRejected("body_limit_exceeded", buffer.Length + read);
+                wire.Position = 0;
+                try
+                {
+                    using var inflater = new GZipStream(wire, CompressionMode.Decompress, leaveOpen: true);
+                    if (!await ReadBoundedAsync(inflater, decoded, scratch,
+                        CodexOtelReceiverOptions.MaximumDecompressedBodyBytes, cancellationToken))
+                    {
+                        return Reject("body_limit_exceeded", bytes);
+                    }
+                }
+                catch (InvalidDataException)
+                {
+                    return Reject("unsupported_content_encoding", bytes);
+                }
+
+                // GZipStream can reach EOF before a complete footer. Require a single
+                // member with a matching ISIZE, never using the advertised size to allocate.
+                if (bytes < 18 || BinaryPrimitives.ReadUInt32LittleEndian(
+                    wire.GetBuffer().AsSpan((int)bytes - 4, 4)) != decoded.Length)
+                {
+                    return Reject("unsupported_content_encoding", bytes);
+                }
             }
 
-            await buffer.WriteAsync(chunk.AsMemory(0, read), cancellationToken);
+            var json = decoded ?? wire;
+            batch = _decoder.Normalize(signal, json.GetBuffer().AsMemory(0, (int)json.Length));
         }
 
-        var payloadBytes = buffer.Length;
-        var normalized = _normalizer.Normalize(buffer.ToArray());
-        if (normalized.Rejected)
+        if (batch.ErrorCode is { } error)
         {
-            return Publish(
-                new CodexOtelIngestResult(
-                    false,
-                    normalized.State,
-                    normalized.ErrorCode,
-                    payloadBytes,
-                    normalized.TotalRecords,
-                    0,
-                    0,
-                    0,
-                    normalized.UnknownRecords,
-                    normalized.MalformedRecords));
+            return Reject(error, bytes);
         }
 
+        codex = codex && (batch.CodexRecords > 0 || !batch.HasOtherHarness);
+        (int Inserted, int CodexInserted) written;
         try
         {
-            var inserted = await _repository.InsertCodexOtelEventsAsync(
-                normalized.Events,
-                cancellationToken);
-            var state = normalized.State;
-            if (inserted < normalized.Events.Count
-                && string.Equals(state, "accepted", StringComparison.Ordinal))
-            {
-                state = "accepted_with_duplicates";
-            }
-
-            return Publish(
-                new CodexOtelIngestResult(
-                    true,
-                    state,
-                    null,
-                    payloadBytes,
-                    normalized.TotalRecords,
-                    normalized.Events.Count,
-                    inserted,
-                    normalized.Events.Count - inserted,
-                    normalized.UnknownRecords,
-                    normalized.MalformedRecords));
+            written = await _repository.InsertUniversalOtelEventsAsync(batch.Events, cancellationToken);
         }
         catch (OperationCanceledException)
         {
@@ -131,53 +153,60 @@ public sealed class CodexOtelReceiver
         }
         catch (Exception)
         {
-            return Publish(
-                new CodexOtelIngestResult(
-                    false,
-                    "storage_error",
-                    "storage_unavailable",
-                    payloadBytes,
-                    normalized.TotalRecords,
-                    normalized.Events.Count,
-                    0,
-                    0,
-                    normalized.UnknownRecords,
-                    normalized.MalformedRecords));
+            return Publish(new(false, "storage_error", "storage_unavailable", bytes, batch.TotalRecords,
+                batch.Events.Count, 0, 0, batch.UnknownRecords, batch.MalformedRecords), codex);
         }
+
+        var result = Accepted(bytes, batch.TotalRecords, batch.Events.Count, written.Inserted,
+            batch.UnknownRecords, batch.MalformedRecords);
+        // Keep official-live evidence isolated even within a mixed resourceLogs export.
+        var official = codex && batch.HasOtherHarness
+            ? Accepted(bytes, batch.CodexRecords, batch.Events.Count(e => e.IsCodex),
+                written.CodexInserted, batch.CodexUnknown, batch.CodexMalformed)
+            : null;
+        return Publish(result, codex, official);
     }
 
-    private static bool IsSupportedContentType(string? contentType)
+    private static CodexOtelIngestResult Accepted(
+        long bytes, int records, int count, int inserted, int unknown, int malformed)
     {
-        if (!MediaTypeHeaderValue.TryParse(contentType, out var parsed)
-            || !string.Equals(parsed.MediaType, "application/json", StringComparison.OrdinalIgnoreCase))
+        var state = malformed > 0 ? "degraded"
+            : unknown > 0 ? "accepted_with_unknown_events"
+            : inserted < count ? "accepted_with_duplicates" : "accepted";
+        return new(true, state, null, bytes, records, count, inserted, count - inserted, unknown, malformed);
+    }
+
+    private static async Task<bool> ReadBoundedAsync(
+        Stream source, MemoryStream target, byte[] scratch, int limit, CancellationToken cancellationToken)
+    {
+        while (true)
         {
-            return false;
+            cancellationToken.ThrowIfCancellationRequested();
+            var remaining = limit - (int)target.Length;
+            var read = await source.ReadAsync(scratch.AsMemory(0, Math.Min(scratch.Length, remaining + 1)),
+                cancellationToken);
+            if (read == 0)
+            {
+                return true;
+            }
+            if (read > remaining)
+            {
+                return false;
+            }
+            target.Write(scratch, 0, read);
         }
-
-        return string.IsNullOrWhiteSpace(parsed.CharSet)
-            || string.Equals(parsed.CharSet.Trim('"'), "utf-8", StringComparison.OrdinalIgnoreCase);
     }
 
-    private CodexOtelIngestResult PublishRejected(string errorCode, long payloadBytes)
-    {
-        return Publish(
-            new CodexOtelIngestResult(
-                false,
-                "rejected",
-                errorCode,
-                payloadBytes,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0));
-    }
-
-    private CodexOtelIngestResult Publish(CodexOtelIngestResult result)
+    private CodexOtelIngestResult Publish(
+        CodexOtelIngestResult result, bool codex, CodexOtelIngestResult? official = null)
     {
         result = result with { ReceivedAtUtc = _timeProvider.GetUtcNow() };
         Volatile.Write(ref _lastResult, result);
+        if (codex)
+        {
+            Volatile.Write(ref _lastCodexResult, official is null
+                ? result : official with { ReceivedAtUtc = result.ReceivedAtUtc });
+        }
         return result;
     }
 }

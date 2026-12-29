@@ -7,6 +7,11 @@ const counts = new Intl.NumberFormat("zh-CN");
 // until createT3Dashboard runs, so the shell can use it before either data load.
 export const known = Number.isFinite;
 export const number = value => known(value) ? counts.format(value) : "未记录";
+// What the program wrote, where i18n.js may have put English over it.
+export const sourceText = element => globalThis.__tsI18n?.sourceText?.(element) ?? element.textContent;
+export const sameMarkup = (element, markup) =>
+  element.innerHTML === markup || globalThis.__tsI18n?.sameMarkup?.(element, markup) === true;
+
 export function formatTokens(value, reason = "未知") {
   if (!known(value)) return reason;
   if (Math.abs(value) >= 1e8) return `${(value / 1e8).toFixed(2)} 亿`;
@@ -30,6 +35,30 @@ export function formatPercent(value, digits = 1) {
   if (value > 0 && value < 10 ** -digits) return "<" + 10 ** -digits + "%";
   return value.toFixed(digits) + "%";
 }
+// An account of Claude by one name on the whole page: its place and the code that the service gives it. A name of his own stays.
+const accountPlaces = { school: "机构", personal: "个人" };
+export function claudeAccountName(account) {
+  const code = account?.accountKey?.slice(0, 6), place = accountPlaces[account?.slot];
+  return place && ["桌面账户 ", "Claude 账户 "].some(given => account.label === given + code) ? `${place}（${code}）` : account?.label;
+}
+// Whose limit a pool of Antigravity is: "Gemini", "Claude/GPT", or null. T3 calls the ones of Gemini only "Session" and "Weekly",
+// so it is told by the id of the window, by its group, or by `siblings`: a proven one of the same instance with the same label
+// and length is the same window, read before its id was kept.
+const geminiWindows = { "gemini-5h": 18000, "gemini-weekly": 604800 };
+export function googleFamily({ id, groupName, poolName, windowSeconds }, siblings = []) {
+  if (/^Claude and GPT( (models|session|weekly))?$/i.test(groupName ?? poolName ?? "")) return "Claude/GPT";
+  const proven = pool => /^Gemini Models$/i.test(pool.groupName ?? "") || pool.groupName == null && /^Gemini /i.test(pool.poolName ?? "");
+  return proven({ groupName, poolName }) || id && geminiWindows[id] === windowSeconds || groupName == null && poolName != null
+    && siblings.some(pool => proven(pool) && pool.poolName === poolName && pool.windowSeconds === windowSeconds) ? "Gemini" : null;
+}
+// "今天" or "明天" when a coming moment falls on that calendar day of the zone, null for any other day.
+const calendars = new Map();
+export function nearDay(value, timeZone, now = Date.now()) {
+  if (!known(value) || value < now) return null;
+  if (!calendars.has(timeZone)) calendars.set(timeZone, new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" }));
+  const day = at => Date.parse(calendars.get(timeZone).format(at) + "T00:00:00Z") / 864e5;
+  return ["今天", "明天"][day(value) - day(now)] ?? null;
+}
 export function resetLabel(value) {
   const time = Date.parse(value);
   if (!known(time)) return "重置时间未报告";
@@ -37,7 +66,8 @@ export function resetLabel(value) {
   const relative = minutes <= 0 ? "已到重置时间" : minutes < 60 ? minutes + " 分钟后"
     : minutes < 1440 ? Math.floor(minutes/60) + " 小时 " + minutes%60 + " 分钟后"
     : Math.floor(minutes/1440) + " 天 " + Math.floor(minutes%1440/60) + " 小时后";
-  return clock(time) + "（" + relative + "）";
+  const near = nearDay(time, localZone());
+  return (near ? near + " " + clock(time).split(/\s+/).at(-1) : clock(time)) + "（" + relative + "）";
 }
 
 // Canonical names, not rank: "Claude Opus 5.6" and "claude-opus-5-6"
@@ -131,8 +161,11 @@ function instant(value) {
 }
 // The moments of a quota figure as the cards above write them: the reading by the clock, on another day with its date.
 const shortStamp = new Intl.DateTimeFormat("zh-CN", {month:"2-digit", day:"2-digit", hour:"2-digit", minute:"2-digit", hourCycle:"h23"});
-export const figureReset = value => shortStamp.format(new Date(value));
-export const figureSeen = value => figureReset(value).slice(new Date(value).toDateString() === new Date().toDateString() ? -5 : 0);
+export function figureReset(value) {
+  const stamp = shortStamp.format(new Date(value)), near = nearDay(Date.parse(value), localZone());
+  return near ? near + stamp.slice(-6) : stamp;
+}
+export const figureSeen = value => shortStamp.format(new Date(value)).slice(new Date(value).toDateString() === new Date().toDateString() ? -5 : 0);
 function periodText(from, to, zone, range, kind) {
   if (!to) return "未报告核对时段";
   const hours = (Date.parse(to) - Date.parse(from)) / 3600000;
@@ -153,7 +186,7 @@ function accountCheck(snapshot) {
   const {accountScope:scope, overlap} = snapshot;
   if (!scope || scope === "all") return "";
   const selected = overlap?.selectedAccount;
-  const name = snapshot.accountModels?.find(a => a.accountKey === scope)?.label || "选定账户";
+  const name = claudeAccountName(snapshot.accountModels?.find(a => a.accountKey === scope)) || "选定账户";
   if (selected?.accountScope !== scope) {
     return `<div class="t3-selected-check">${escape(name)} · 未返回同一账户的核对记录</div>`;
   }
@@ -267,7 +300,6 @@ const limitReasons = {
 const limitReason = code => limitReasons[code] || "未能取得额度读数";
 const limitTime = minutes => {
   if (!known(minutes) || minutes <= 0) return "未给时长";
-  if (minutes === 10080) return "每周";
   return [minutes >= 1440 ? Math.floor(minutes/1440) + " 天" : "",
     minutes%1440 >= 60 ? Math.floor(minutes%1440/60) + " 小时" : "",
     minutes%60 ? minutes%60 + " 分钟" : ""].filter(Boolean).join(" ");
@@ -280,7 +312,7 @@ function quotaPercent(value) {
 }
 
 const limitLabel = window => known(window.windowDurationMins) ? limitTime(window.windowDurationMins)
-  : ({session:"会话窗",weekly:"周窗"}[window.kind] || escape(window.label || window.id)) + " · 未给时长";
+  : ({session:"5 小时",weekly:"7 天"}[window.kind] || escape(window.label || window.id)) + " · 未给时长";
 
 // The pool as the cards above have it (quota-figures.js), in their words. The cache of T3 may be a reading ahead or behind.
 function figureWindow(window, figure) {
@@ -319,8 +351,9 @@ function limitInstance(instance, now, retained, unconfirmed, figureOf) {
   const previousProbe = retained || unconfirmed || state === "last_known" || staleProbe;
   const groups = new Map();
   for (const window of instance.windows || []) {
-    // Only the cache's explicit group is authoritative. No model-name joins.
-    const name = window.group || window.label || window.id;
+    // The cache's own id or group tells whose limit it is. No model-name joins.
+    const name = googleFamily({id:window.id, groupName:window.group, poolName:window.label, windowSeconds:window.windowDurationMins*60})
+      || window.group || window.label || window.id;
     if (!groups.has(name)) groups.set(name,[]);
     groups.get(name).push(window);
   }
@@ -374,8 +407,12 @@ export function limitsMarkup(result, now = Date.now(), { retained = false } = {}
   // The figures do not say which instance of T3 an account belongs to. With one instance and one account there is no doubt.
   const figures = pageFigures.current, one = result.instances?.length === 1
     && !figures?.all().some(figure => /^google-/.test(figure.id));
-  const figureOf = window => one && window.group && known(window.windowDurationMins)
-    ? figures?.get(googleFigureId(0,{groupName:window.group, windowSeconds:window.windowDurationMins*60})) : null;
+  // The cache may name a window by its id and length alone: "gemini-5h", "Session".
+  const figureOf = window => {
+    if (!one || !known(window.windowDurationMins)) return null;
+    const pool = {groupName:window.group, poolName:window.label, windowSeconds:window.windowDurationMins*60};
+    return figures?.get(googleFigureId(0, googleFamily({id:window.id, ...pool}) === "Gemini" ? {...pool, groupName:"Gemini Models"} : pool));
+  };
   const instances = (result.instances || []).map(instance => limitInstance(instance,now,retained,result.unconfirmed,figureOf));
   if (result.state === "not_found") issues.unshift("<p>本机 T3 未配置 Antigravity。</p>");
   return [...instances,...issues].join("") || "<p>未读到 Antigravity 额度窗口。</p>";
@@ -462,10 +499,11 @@ export function bucketLabel(bin) {
   return clock(bin.from, true) + " 至 " + end;
 }
 
-function modelHtml(row) {
+// `beside` is what the cards above count for the model, `looked` marks the one whose card was clicked.
+function modelHtml(row, beside = "", looked = false) {
   const mixed = row.modelStatus === "mixed";
   const label = mixed ? (row.observedModels || []).join(" / ") || "多个模型标识"
-    : row.modelStatus === "observed" && row.model ? row.model : "模型未记录";
+    : row.modelStatus === "observed" && row.model ? row.model : "未记录模型名";
   const provider = channelName(row.provider);
   const instance = row.instances
     ? row.instances.length > 1 ? (row.instances.includes(null) ? " · 含未归属实例" : " · " + number(row.instances.length) + " 个实例")
@@ -489,9 +527,9 @@ function modelHtml(row) {
     row.requestedModels?.length ? line("请求模型", row.requestedModels.join("、")) : "",
     row.nativeUsageRecoveredTurns ? line("其中原生补读",number(row.nativeUsageRecoveredTurns) + " 轮 · " + number(row.nativeKnownTokensAdded) + " Token") : "",
   ].join("");
-  return `<details class="t3-model-row" data-model-key="${escape(modelKey(row))}">
+  return `<details class="t3-model-row" data-model-key="${escape(modelKey(row))}"${looked ? " data-looked" : ""}>
     <summary><span class="t3-chevron">${chevron}</span>
-      <span class="t3-model-name"><strong>${escape(label)}</strong><small>${mixed ? "多个模型标识 · " : ""}<b>${escape(provider)}</b><span class="${row.instances?.length > 1 ? "t3-instance-count" : "t3-instance"}">${escape(instance)}</span></small></span>
+      <span class="t3-model-name"><strong>${escape(label)}</strong><small>${mixed ? "多个模型标识 · " : ""}<b>${escape(provider)}</b><span class="${row.instances?.length > 1 ? "t3-instance-count" : "t3-instance"}">${escape(instance)}</span></small>${beside ? `<small class="t3-model-share">${escape(beside)}</small>` : ""}</span>
       <span class="t3-row-turns">${number(row.turns)} <small>轮</small></span>
       <span class="t3-row-tokens${totalKnown ? "" : " unknown"}"><strong title="${number(row.totalTokens)} Token">${formatTokens(row.totalTokens,"未记录")}</strong>${row.totalTokens >= 10000 ? `<small class="t3-exact">${number(row.totalTokens)}</small>` : ""}${incomplete ? `<small class="t3-partial-label">${incomplete}</small>` : ""}</span>
       <span class="t3-row-time">${escape(clock(row.lastActivityAt))}</span>
@@ -510,6 +548,7 @@ export function createT3Dashboard(root, api, shelf = () => null) {
   let active = false, range = "7d", supplier = null, provider = "all", grouping = "model", timer, generation = 0, data = null;
   let limitTimer, limitExpiryTimer, limitGeneration = 0, lastLimits = null, limitsFailure = "", limitsFailures = 0, usageFailures = 0;
   let handoff = null;
+  let cards = null, looked = null;
   const selectedRanges = new Map(), usageSnapshots = new Map();
   const usageIdentity = () => JSON.stringify([supplier, range, localZone()]);
   const counted = result => ["ready","partial"].includes(result?.state);
@@ -526,7 +565,7 @@ export function createT3Dashboard(root, api, shelf = () => null) {
   const headings = {
     openai: ["OpenAI · T3 记录", "本机主代理 · 与 Codex 原生账本不可相加"],
     anthropic: ["Anthropic · T3 记录", "本机主代理 · 实例不代表计费账户"],
-    google: ["Google 用量 · 其中 T3 记录到的", "T3 主代理的轮次明细，不是总数 · 按供给渠道统计，不按模型品牌归类"],
+    google: ["Google 用量 · T3 记录到的", "按供给渠道统计，不按模型品牌归类"],
     all: ["跨供应商核对", "全机 T3 主代理 · 分别核对 OpenAI 与 Anthropic"],
     other: ["其他与未归属", "T3 主代理 · 其他渠道或缺少提供方标识"],
   };
@@ -559,7 +598,7 @@ export function createT3Dashboard(root, api, shelf = () => null) {
       " 保留上次读数（" + instant(lastLimits.generatedAt) + "）。" : ""}</p>` : "";
     const readings = $("limit-readings");
     const content = text + (lastLimits ? limitsMarkup(lastLimits,now,{retained:history}) : "");
-    if (content && content !== readings.innerHTML) readings.innerHTML = content;
+    if (content && !sameMarkup(readings, content)) readings.innerHTML = content;
     if (!lastLimits || history) return;
     const deadline = Math.min(...(lastLimits.instances || []).flatMap(instance =>
       [Date.parse(instance.checkedAt) + 17*60000, ...(instance.windows || []).map(window => Date.parse(window.resetsAt))]
@@ -572,6 +611,8 @@ export function createT3Dashboard(root, api, shelf = () => null) {
     if (!active || document.hidden || supplier !== "google") return;
     const request = ++limitGeneration;
     const button = $("limit-refresh"), readings = $("limit-readings");
+    // After hours in the background "明天" may be today. The answer can take a while.
+    if (lastLimits) showLegacyLimits();
     button.setAttribute("aria-disabled","true");
     if (!lastLimits && !limitsFailure) readings.textContent = "正在读取 T3 额度缓存";
     try {
@@ -647,7 +688,7 @@ export function createT3Dashboard(root, api, shelf = () => null) {
     const select = $("trend-model");
     const entries = [...options.entries()].sort((a, b) => a[1].localeCompare(b[1]));
     const markup = '<option value="all">全部模型</option>' + entries.map(([key, label]) => `<option value="${escape(key)}">${escape(label)}</option>`).join("");
-    if (select.innerHTML !== markup) select.innerHTML = markup;
+    if (!sameMarkup(select, markup)) select.innerHTML = markup;
     select.value = trendModel; select.disabled = !options.size;
   }
 
@@ -773,9 +814,22 @@ export function createT3Dashboard(root, api, shelf = () => null) {
     $("model-count").textContent = number(rows.length) + (grouping === "instance" ? " 组实例记录" : " 组模型记录");
     const metered = rows.filter(row=>known(row.totalTokens));
     const subtotal = metered.length ? number(metered.reduce((sum,row)=>sum+row.totalTokens,0)) + " Token" : "没有已计量记录";
-    const scope = provider === "all" ? "全部渠道" : channelName(provider) + "（仅本表）";
+    const google = supplier === "google";
+    const scope = google ? "T3 主代理" : provider === "all" ? "全部渠道" : channelName(provider) + "（仅本表）";
     $("model-scope").textContent = `${ranges[data.range]} · ${scope} · 按已记录 Token 排序 · ${subtotal}。实例不代表计费账户。`;
-    const html = rows.length ? rows.map(modelHtml).join("")
+    // The cards count 48 hours of every record. Only the same 48 hours of the same model stand beside that.
+    const named = row => row.modelStatus === "mixed" ? null : row.modelStatus === "observed" && row.model || "";
+    const same = google && cards && grouping === "model" && provider === "all" && data.range === "48h"
+      && Math.abs(Date.parse(data.endsAt) - Date.parse(cards.asOf)) < 10 * 60000;
+    const beside = row => {
+      const id = named(row), all = same && id !== null && rows.filter(other => named(other) === id).length === 1
+        ? cards.models.find(([model]) => model === id)?.[1] : null;
+      if (!known(all) || !known(row.totalTokens)) return "";
+      const [total, own] = [all, row.totalTokens].map(n => formatTokens(n));
+      // Two counts, not a whole and its part: a turn counts here when it ends, and above with the time of each call.
+      return total === own && id !== looked ? "" : `上方合计 ${total} · T3 主代理记录 ${own}`;
+    };
+    const html = rows.length ? rows.map(row => modelHtml(row, beside(row), google && looked !== null && named(row) === looked)).join("")
       : '<p class="t3-empty-models">所选范围没有模型活动记录。</p>';
     if (html === lastModelHtml) return;
     list.innerHTML = lastModelHtml = html;
@@ -786,12 +840,17 @@ export function createT3Dashboard(root, api, shelf = () => null) {
     if (focused && !list.contains(document.activeElement)) $("model-title").focus({preventScroll:true});
   }
 
+  function group(next) {
+    grouping = next;
+    for (const b of root.querySelectorAll("[data-t3-group]")) b.setAttribute("aria-pressed", String(b.dataset.t3Group === next));
+  }
+
   function updateFilter() {
     const ids = [...new Set((data.models || []).map(row => row.provider))].sort((a, b) => providerName(a).localeCompare(providerName(b)));
     const select = $("provider-filter");
     if (!ids.includes(provider)) provider = "all";
     const markup = '<option value="all">全部渠道</option>' + ids.map(id => `<option value="${escape(id)}">${escape(providerName(id))}</option>`).join("");
-    if (select.innerHTML !== markup) select.innerHTML = markup;
+    if (!sameMarkup(select, markup)) select.innerHTML = markup;
     select.value = provider; select.disabled = !ids.length;
     renderModels();
   }
@@ -986,6 +1045,9 @@ export function createT3Dashboard(root, api, shelf = () => null) {
       range = selectedRanges.get(scope) ?? (scope === "google" ? "48h" : "7d");
       provider = trendModel = "all";
       trendLabel = "全部模型";
+      looked = null;
+      $("model-title").textContent = "模型明细" + (scope === "google" ? " · 仅 T3 主代理" : "");
+      $("token-title").textContent = scope === "google" ? "其中 T3 主对话" : "已记录 Token";
       $("title").textContent = headings[scope][0];
       $("subtitle").textContent = headings[scope][1];
       $("accounting").hidden = scope === "google";
@@ -1011,6 +1073,25 @@ export function createT3Dashboard(root, api, shelf = () => null) {
     void refresh();
   }
 
+  // The cards of the Google page say what they count, and which of them was clicked.
+  document.addEventListener?.("tokenscope:google-models", ({ detail }) => {
+    // The same numbers of another time may no longer stand beside those of the table.
+    cards = detail;
+    if (active && supplier === "google" && data) renderModels();
+  });
+  document.addEventListener?.("tokenscope:google-model", ({ detail }) => {
+    if (!active || supplier !== "google") return;
+    looked = detail.model;
+    provider = "all";
+    group("model");
+    // The cards count 48 hours. The range that was chosen here comes back with the next look at the page.
+    if (range !== "48h") {
+      range = "48h";
+      adoptUsageSelection();
+      void refreshUsage();
+    }
+    if (data) updateFilter();
+  });
   root.querySelector(".t3-ranges").addEventListener("click", event => {
     const next = event.target.closest("[data-t3-range]")?.dataset.t3Range;
     if (!next || next === range) return;
@@ -1034,7 +1115,7 @@ export function createT3Dashboard(root, api, shelf = () => null) {
     target.scrollIntoView({block:"start"});
   });
   $("trend-model").addEventListener("change", event => {
-    trendModel = event.target.value; trendLabel = event.target.selectedOptions[0].textContent.replace(/（此范围无记录）$/, "");
+    trendModel = event.target.value; trendLabel = sourceText(event.target.selectedOptions[0]).replace(/（此范围无记录）$/, "");
     inspecting = false; if (data) renderActivity();
   });
   root.querySelector(".t3-metric").addEventListener("click", event => {
@@ -1048,8 +1129,7 @@ export function createT3Dashboard(root, api, shelf = () => null) {
   ledger.querySelector(".t3-grouping").addEventListener("click", event => {
     const next = event.target.closest("[data-t3-group]")?.dataset.t3Group;
     if (!next || next === grouping) return;
-    grouping = next;
-    for (const b of root.querySelectorAll("[data-t3-group]")) b.setAttribute("aria-pressed", String(b.dataset.t3Group === next));
+    group(next);
     if (data) renderModels();
   });
   const inspectPoint = event => {
@@ -1201,7 +1281,7 @@ export function createSupplierPlot(slot, shell = {}) {
   const caption = slot.querySelector(".glance-caption");
   const clipId = "plot-clip-" + slot.id;
   let points = [], selection = -1, pinned = false, signature = "", from, to;
-  let context = "", summaryText = caption.textContent;
+  let context = "", summaryText = sourceText(caption);
   let width, height, left, right, current;
   function updateBand() {
     const point = points[selection];

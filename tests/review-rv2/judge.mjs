@@ -5,7 +5,7 @@ import { KEY, METERS, slotOf } from "./service.mjs";
 
 const NUMBER = /\d[\d,]*(?:\.\d+)?(?: ?[万亿]|%)?/g;
 const stamp = time => new Date(time).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
-const POOLS = { "5 小时": "five_hour", "5 小时会话池": "five_hour", "5 小时池": "five_hour", "共享周": "weekly_all", "共享周池": "weekly_all", "7 天全模型池": "weekly_all", "Opus 周": "weekly_opus", "7 天 Opus 池": "weekly_opus", "Opus 周池": "weekly_opus", "专属 Opus 周池": "weekly_opus" };
+const POOLS = { "5 小时额度": "five_hour", "7 天额度": "weekly_all", "Opus 7 天额度": "weekly_opus", "5 小时": "five_hour", "5 小时会话池": "five_hour", "5 小时池": "five_hour", "共享周": "weekly_all", "共享周池": "weekly_all", "7 天全模型池": "weekly_all", "Opus 周": "weekly_opus", "7 天 Opus 池": "weekly_opus", "Opus 周池": "weekly_opus", "专属 Opus 周池": "weekly_opus" };
 
 export function read(page, service) {
   const $ = selector => page.document.querySelector(selector), all = selector => page.document.querySelectorAll(selector);
@@ -54,18 +54,18 @@ export function read(page, service) {
     part("会话", $("#claude-sessions-body"), new RegExp(`^sessions/${slot ?? "-"}$`), { note: words($("#claude-sessions-badge")) });
     // ---- the pools of every account
     for (const box of all("#claude-pools .claude-pool")) {
-      const name = words(box.querySelector(".claude-pick")), whose = name.startsWith("学校") ? "school" : name.startsWith("个人") ? "personal" : "?";
+      const name = words(box.querySelector(".claude-pick")), whose = name.startsWith("机构") ? "school" : name.startsWith("个人") ? "personal" : "?";
       for (const line of box.querySelectorAll(".claude-pool-row")) { const label = words(line.children[0]), pool = POOLS[label]; row(`额度池 ${name.slice(0, 2)} ${label}`, line, pool ? whose + "/" + pool : null); }
     }
     for (const box of all("#claude-forecast-body .cf-account")) {
-      const name = words(box.querySelector("h3")), whose = name === "学校" ? "school" : name === "个人" ? "personal" : "?";
+      const name = words(box.querySelector("h3")), whose = name === "机构" ? "school" : name === "个人" ? "personal" : "?";
       for (const line of box.querySelectorAll(".cf-pool")) { const label = words(line.querySelector("h4")), pool = POOLS[label] ?? (/Opus/.test(label) ? "weekly_opus" : null); row(`额度卡 ${name} ${label}`, line, pool ? whose + "/" + pool : null); }
       part("额度卡 " + name + " 已核", box.querySelectorAll(".cf-note").find(el => /Credits/.test(words(el))), new RegExp(`^recorded/${whose}$`), {});
     }
     if (!$("#claude-forecast-body .cf-pool")) gaps.push({ place: "额度卡", text: words($("#claude-forecast")).slice(0, 80) });
     if (!$("#claude-pools .claude-pool-row")) gaps.push({ place: "额度池", text: words($("#claude-pools")).slice(0, 80) });
     // ---- the quick view
-    for (const [id, whose, name] of [["an-r1a", "school", "学校"], ["an-r1b", "personal", "个人"]]) {
+    for (const [id, whose, name] of [["an-r1a", "school", "机构"], ["an-r1b", "personal", "个人"]]) {
       const box = $("#" + id);
       row(`快览 ${name} 表头`, box.querySelector(".v3-meters"), whose + "/" + (whose === "school" ? "five_hour" : "weekly_all"), { quick: true });
       for (const line of box.querySelectorAll(".v3-pool-row")) { const label = words(line.querySelector(".v3-pool-name")); row(`快览 ${name} ${label}`, line, whose + "/" + POOLS[label], { quick: true }); }
@@ -115,7 +115,7 @@ export function read(page, service) {
   return { view, claims, gaps, scope, slot, chosen, notes: { label: words($("#provider-reading-label")), read: hiddenWords($("#claude-read-status")), fresh: words($("#provider-freshness")), health: words($("#provider-health")), pools: words($("#claude-pools .claude-pool-head") ?? $("#claude-pools")), card: hiddenWords($("#claude-forecast-status")), google: words($("#gg-r1a .card-head")) + " " + words($("#gg-r1b .card-head")), exact: words($("#claude-exact")).slice(0, 60), t3: hiddenWords($("#t3-notice")), ds: words($("#ds-status") ?? $("#t3-notice")) } };
 }
 // The smallest parts of the list of limits that hold one window each.
-const limitRows = all => all("#t3-limit-readings *").filter(el => /每周|5 小时/.test(words(el)) && !(/每周/.test(words(el)) && /5 小时/.test(words(el)))).filter((el, i, list) => !list.some(other => other !== el && other.contains(el)));
+const limitRows = all => all("#t3-limit-readings *").filter(el => /7 天|5 小时/.test(words(el)) && !(/7 天/.test(words(el)) && /5 小时/.test(words(el)))).filter((el, i, list) => !list.some(other => other !== el && other.contains(el)));
 const hiddenWords = el => el && !el.classList.contains("sr-only") && !el.hidden ? el.textContent.trim() : "";
 
 // What must hold at any moment, whatever happened before.

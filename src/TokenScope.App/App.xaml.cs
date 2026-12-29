@@ -10,6 +10,8 @@ using TokenScope.Core.ClaudeCode;
 using TokenScope.Core.Collectors;
 using TokenScope.Core.Configuration;
 using TokenScope.Core.Domain;
+using TokenScope.Core.Harnesses;
+using TokenScope.Core.Harnesses.Collectors;
 using TokenScope.Core.Hosting;
 using TokenScope.Core.History;
 using TokenScope.Core.Ingestion;
@@ -28,6 +30,10 @@ public partial class App : System.Windows.Application
         TimeSpan.FromSeconds(3);
     private static readonly TimeSpan ExitBackgroundTaskTimeout =
         TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan DirectExitIpcTimeout =
+        TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan BackgroundPreloadDelay =
+        TimeSpan.FromSeconds(10);
     private const int StableDashboardPort = 48_271;
     private readonly CancellationTokenSource _lifetime = new();
     private readonly SemaphoreSlim _logGate = new(1, 1);
@@ -63,6 +69,8 @@ public partial class App : System.Windows.Application
     private Task? _codexResponseLedgerTask;
     private ClaudeCodeCollector? _claudeCodeCollector;
     private Task? _claudeCodeCollectorTask;
+    private HarnessDiscoveryService? _harnessDiscovery;
+    private Task? _harnessDiscoveryTask;
     private HistoryBackfillSchedulerStatus? _historyBackfillSchedulerStatus;
     private RuntimeJournal? _runtimeJournal;
     private Task? _runtimeJournalTask;
@@ -121,6 +129,7 @@ public partial class App : System.Windows.Application
             var pipeName =
                 $"TokenScope.Desktop.{instanceSuffix}.Session"
                 + Process.GetCurrentProcess().SessionId;
+            NativeStrings.LoadPreference(dataDirectoryOverride ?? DataDirectory);
             _singleInstanceMutex = new Mutex(
                 initiallyOwned: true,
                 mutexName,
@@ -138,7 +147,7 @@ public partial class App : System.Windows.Application
                     is not SingleInstanceCommand.StartupNoop)
                 {
                     System.Windows.MessageBox.Show(
-                        "TokenScope 已在运行，但暂时无法激活现有窗口。请使用系统托盘打开。",
+                        NativeStrings.T("TokenScope 已在运行，但暂时无法激活现有窗口。请使用系统托盘打开。"),
                         "TokenScope",
                         MessageBoxButton.OK,
                         MessageBoxImage.Warning);
@@ -156,9 +165,11 @@ public partial class App : System.Windows.Application
 
             var appData = dataDirectoryOverride ?? DataDirectory;
             var databasePath = Path.Combine(appData, "tokenscope.db");
+            var newInstallation = !File.Exists(databasePath);
             _databaseProcessLease = DatabaseProcessLease.AcquireWriter(databasePath, _fixtureSources);
             _fixtureSources?.WriteStatus(appData);
             _appDataPath = appData;
+            if (newInstallation && !smokeTest && _fixtureSources is null) NativeStrings.BeginNewInstallation(appData);
             _logPath = Path.Combine(appData, "runtime.log");
             if (smokeTest)
             {
@@ -201,32 +212,37 @@ public partial class App : System.Windows.Application
             _repository = new TelemetryRepository(
                 databasePath,
                 maintenanceCoordinator: _maintenanceCoordinator);
-            await _repository.InitializeAsync(
-                _lifetime.Token,
-                runAccountingQualityDiagnostic: false);
-            if (_fixtureSources is null && !smokeTest)
-                _ = _repository.PreloadDashboardFilesAsync(_runtimeMetrics, _lifetime.Token);
             // Service runs and quota poll attempts live in their own small
             // journal (not the token/quota ledgers) so every gap in the
             // official timeline can later be explained.
             var serviceStartedAt = DateTimeOffset.UtcNow;
             _runtimeJournal = new RuntimeJournal(
                 Path.Combine(appData, "runtime-journal.db"));
-            try
-            {
-                await _runtimeJournal.StartRunAsync(
-                    Guid.NewGuid().ToString("N"),
-                    Environment.ProcessId,
-                    typeof(App).Assembly.GetName().Version?.ToString(),
-                    _fixtureSources is not null ? "fixture"
-                        : smokeTest ? "smoke"
-                        : launchOptions.IsolatedInstance ? "isolated" : "default",
-                    _lifetime.Token);
-            }
-            catch (Exception exception) when (exception is not OperationCanceledException)
-            {
-                await LogAsync("Runtime journal unavailable", exception);
-            }
+            var launchContext = _fixtureSources is not null ? "fixture"
+                : smokeTest ? "smoke"
+                : launchOptions.IsolatedInstance ? "isolated" : "default";
+            var claudeDatabasePath = Path.Combine(appData, "claude-code.db");
+
+            // Initialize the three independent SQLite stores concurrently off the UI thread
+            // after ApplyPendingDatabaseRepairAsync has already passed.
+            var repositoryInitTask = Task.Run(
+                () => _repository.InitializeAsync(
+                    _lifetime.Token,
+                    runAccountingQualityDiagnostic: false),
+                _lifetime.Token);
+            var runtimeJournalInitTask = Task.Run(
+                () => StartRuntimeJournalRunAsync(_runtimeJournal, launchContext, _lifetime.Token),
+                _lifetime.Token);
+            var claudeStoreInitTask = Task.Run(
+                () => InitializeClaudeCodeStoreAsync(claudeDatabasePath, _lifetime.Token),
+                _lifetime.Token);
+            await Task.WhenAll(repositoryInitTask, runtimeJournalInitTask, claudeStoreInitTask);
+            var claudeCodeStore = await claudeStoreInitTask;
+
+            // Warm OS page cache strictly in the background at low priority without gating
+            // TelemetryRepository.StartupReadAhead, so first-screen indexed queries never stall.
+            if (_fixtureSources is null && !smokeTest)
+                _ = StartBackgroundDashboardPreload(databasePath, _runtimeMetrics, _lifetime.Token);
             CodexOtelConfigurationInspector? otelConfigurationInspector = null;
             if (_fixtureSources is null)
             {
@@ -339,7 +355,10 @@ public partial class App : System.Windows.Application
                 officialAccountActivityLoader: officialAccountActivityLoader,
                 dashboardSnapshots: null,
                 getHistoryBackfillSchedulerStatus:
-                    GetHistoryBackfillSchedulerStatus);
+                    GetHistoryBackfillSchedulerStatus)
+            {
+                DefaultPageLanguage = static () => NativeStrings.Preference
+            };
             // The program that is used every day runs as an isolated instance. Its pages go on where those of its
             // last run ended.
             if (!smokeTest && launchOptions.IsolatedInstance)
@@ -381,39 +400,78 @@ public partial class App : System.Windows.Application
             };
             _collector.DataChanged += (_, _) => _codexResponseLedger?.NotifySourcesChanged();
             _dashboardHost.AttachCodexResponseLedger(_codexResponseLedger);
+            var currentSettings = _settings.Current;
+            var discoverHarnesses = _fixtureSources is null && !smokeTest && currentSettings.HarnessDiscoveryEnabled;
+            var wslResolver = discoverHarnesses && currentSettings.WslLocalDiscoveryEnabled
+                ? new WslLocalHomeResolver()
+                : null;
             // Claude Code usage is kept in its own database so the Codex
             // ledger, its migrations and its repair tooling stay untouched.
             // A Claude-side failure must never stop Codex monitoring.
-            try
+            if (claudeCodeStore is not null)
             {
-                var claudeCodeStore = new ClaudeCodeStore(
-                    Path.Combine(appData, "claude-code.db"));
-                await claudeCodeStore.InitializeAsync(_lifetime.Token);
-                // Roots are the union of ~/.claude, every T3 Code Claude
-                // instance directory and the configured ones; an inherited
-                // CLAUDE_CONFIG_DIR only adds a root.
-                var settingsStore = _settings;
-                _claudeCodeCollector = new ClaudeCodeCollector(
-                    claudeCodeStore,
-                    new ClaudeCodeCollectorOptions
-                    {
-                        Fixture = _fixtureSources,
-                        Discover = () => ClaudeProjectRootDiscovery.Discover(
-                            _fixtureSources?.ClaudeDiscoveryOptions()
-                            ?? ClaudeRootDiscoveryOptions.FromEnvironment(
-                                settingsStore.Current.ClaudeConfigDirectories)),
-                        Attribution = () => new ClaudeAttributionOptions(
-                            settingsStore.Current.ClaudeInstanceDirectoryAttribution)
-                    })
+                try
                 {
-                    ColdFileTiering = true
-                };
-                _dashboardHost.AttachClaudeCode(claudeCodeStore, _claudeCodeCollector);
+                    // Roots are the union of ~/.claude, every T3 Code Claude
+                    // instance directory and the configured ones; an inherited
+                    // CLAUDE_CONFIG_DIR only adds a root.
+                    var settingsStore = _settings;
+                    _claudeCodeCollector = new ClaudeCodeCollector(
+                        claudeCodeStore,
+                        new ClaudeCodeCollectorOptions
+                        {
+                            Fixture = _fixtureSources,
+                            Discover = () => ClaudeProjectRootDiscovery.Discover(
+                                _fixtureSources?.ClaudeDiscoveryOptions()
+                                ?? ClaudeRootDiscoveryOptions.FromEnvironment(
+                                    settingsStore.Current.ClaudeConfigDirectories, wslResolver)),
+                            Attribution = () => new ClaudeAttributionOptions(
+                                settingsStore.Current.ClaudeInstanceDirectoryAttribution)
+                        })
+                    {
+                        ColdFileTiering = true
+                    };
+                    _dashboardHost.AttachClaudeCode(claudeCodeStore, _claudeCodeCollector);
+                }
+                catch (Exception exception) when (exception is not OperationCanceledException)
+                {
+                    _claudeCodeCollector = null;
+                    await LogAsync("Claude Code monitoring unavailable", exception);
+                }
             }
-            catch (Exception exception) when (exception is not OperationCanceledException)
+            if (discoverHarnesses)
             {
-                _claudeCodeCollector = null;
-                await LogAsync("Claude Code monitoring unavailable", exception);
+                var harnessStore = new HarnessUsageStore(_repository.DatabasePath);
+                IHarnessCollector[] harnessCollectors =
+                [
+                    new OpenCodeStandaloneCollector(),
+                    new GeminiCliCollector(),
+                    new ClineRooCollector(HarnessIds.Cline),
+                    new ClineRooCollector(HarnessIds.RooCode),
+                    new CursorUsageCollector(),
+                    new AiderHistoryCollector(),
+                    new ContinueCollector(),
+                    new GooseCollector(),
+                    new ProbeOnlyHarnessCollector(HarnessIds.Windsurf, "Windsurf",
+                        HarnessSourceTier.WrapperHarnessTurn, supportsWsl: false),
+                    new ProbeOnlyHarnessCollector(HarnessIds.CopilotCli, "Copilot CLI",
+                        HarnessSourceTier.WrapperHarnessTurn, supportsWsl: true)
+                ];
+                var discoveryOptions = new HarnessDiscoveryOptions
+                {
+                    Enabled = true,
+                    WslDiscoveryEnabled = currentSettings.WslLocalDiscoveryEnabled,
+                    InitialDelay = TimeSpan.FromSeconds(3),
+                    UserProfileDirectory = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                    LocalAppDataDirectory = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    RoamingAppDataDirectory = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                    KnownProjectRoots = currentSettings.AiderProjectRoots,
+                    DisabledHarnesses = currentSettings.DisabledHarnesses.ToHashSet(StringComparer.Ordinal)
+                };
+                _harnessDiscovery = new HarnessDiscoveryService(
+                    harnessStore, harnessCollectors, discoveryOptions, wslResolver);
+                // Attach the same store/discovery pair atomically before the HTTP host can accept any request.
+                _dashboardHost.AttachHarnessServices(harnessStore, _harnessDiscovery);
             }
             if (launchOptions.StartDashboardHost)
             {
@@ -447,6 +505,10 @@ public partial class App : System.Windows.Application
             _claudeCodeCollectorTask = Task.Run(
                 RunClaudeCodeCollectorAsync,
                 _lifetime.Token);
+            if (_harnessDiscovery is not null)
+            {
+                _harnessDiscoveryTask = Task.Run(RunHarnessDiscoveryAsync, _lifetime.Token);
+            }
             _runtimeJournalTask = Task.Run(
                 () => RunRuntimeJournalAsync(_lifetime.Token),
                 _lifetime.Token);
@@ -508,7 +570,7 @@ public partial class App : System.Windows.Application
         {
             await LogAsync("Startup failed", exception);
             System.Windows.MessageBox.Show(
-                "TokenScope 启动失败：\n" + exception.Message,
+                NativeStrings.T("TokenScope 启动失败：\n") + exception.Message,
                 "TokenScope",
                 MessageBoxButton.OK,
                 MessageBoxImage.Error);
@@ -842,6 +904,8 @@ public partial class App : System.Windows.Application
                         await _collectorStartTask;
                     }
                 }));
+            // Stop the local HTTP host before disposing harness discovery so no in-flight
+            // POST /api/v1/harnesses/rescan can race with collector disposal during shutdown.
             cleanupFailed |= !(await RunCleanupStepAsync(
                 "Dashboard host cleanup failed",
                 async () =>
@@ -861,6 +925,10 @@ public partial class App : System.Windows.Application
                         _dashboardStartGate.Release();
                     }
                 }));
+            cleanupFailed |= !(await RunCleanupStepAsync(
+                "Harness discovery cleanup failed",
+                StopHarnessDiscoveryAsync,
+                ExitBackgroundTaskTimeout));
             cleanupFailed |= !(await RunCleanupStepAsync(
                 "Dashboard snapshot cleanup failed",
                 async () =>
@@ -946,9 +1014,23 @@ public partial class App : System.Windows.Application
         }
     }
 
+    protected override void OnSessionEnding(SessionEndingCancelEventArgs e)
+    {
+        base.OnSessionEnding(e);
+        if (!e.Cancel)
+        {
+            // Reject queued single-instance activations during OS shutdown without
+            // calling StopRunAsync / writing stopped_at, so SessionGuard can recover
+            // the service cleanly if the user cancels Windows shutdown.
+            _isExiting = true;
+        }
+    }
+
     protected override void OnExit(ExitEventArgs e)
     {
+        _isExiting = true;
         _tray?.Dispose();
+        _tray = null;
         if (!_lifetime.IsCancellationRequested)
         {
             _lifetime.Cancel();
@@ -971,15 +1053,39 @@ public partial class App : System.Windows.Application
                 // until the task has unwound.
             }
         }
+        try
+        {
+            if (_dashboardHost is { BaseUri: not null } dashboardHost)
+            {
+                Task.Run(async () =>
+                {
+                    using var stopCancellation = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                    await dashboardHost.StopAsync(stopCancellation.Token);
+                }).Wait(TimeSpan.FromSeconds(2));
+            }
+        }
+        catch
+        {
+            // Direct WPF shutdown has no async cleanup or logging loop.
+        }
+        try
+        {
+            StopHarnessDiscoveryAsync().Wait(TimeSpan.FromSeconds(2));
+        }
+        catch
+        {
+            // Direct WPF shutdown has no async cleanup or logging loop.
+        }
         if (_singleInstanceIpc is not null)
         {
             try
             {
-                _singleInstanceIpc
+                // Bounded wait prevents the UI thread from ever stalling indefinitely
+                // during direct WPF shutdown / WM_QUERYENDSESSION.
+                _ = _singleInstanceIpc
                     .DisposeAsync()
                     .AsTask()
-                    .GetAwaiter()
-                    .GetResult();
+                    .Wait(DirectExitIpcTimeout);
             }
             catch
             {
@@ -1006,6 +1112,129 @@ public partial class App : System.Windows.Application
         }
 
         base.OnExit(e);
+    }
+
+    private async Task StartRuntimeJournalRunAsync(
+        RuntimeJournal journal,
+        string launchContext,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await journal.StartRunAsync(
+                Guid.NewGuid().ToString("N"),
+                Environment.ProcessId,
+                typeof(App).Assembly.GetName().Version?.ToString(),
+                launchContext,
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            await LogAsync("Runtime journal unavailable", exception).ConfigureAwait(false);
+        }
+    }
+
+    private async Task<ClaudeCodeStore?> InitializeClaudeCodeStoreAsync(
+        string claudeDatabasePath,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var store = new ClaudeCodeStore(claudeDatabasePath);
+            await store.InitializeAsync(cancellationToken).ConfigureAwait(false);
+            return store;
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            await LogAsync("Claude Code monitoring unavailable", exception).ConfigureAwait(false);
+            return null;
+        }
+    }
+
+    internal static Task StartBackgroundDashboardPreload(
+        string databasePath,
+        RuntimeOperationMetrics metrics,
+        CancellationToken cancellationToken,
+        TimeSpan? initialDelay = null)
+    {
+        var directory = Path.GetDirectoryName(databasePath)!;
+        var files = new[]
+        {
+            (databasePath, "startup.sequential.codex"),
+            (Path.Combine(directory, "claude-code.db"), "startup.sequential.claude")
+        };
+        return Task.Run(async () =>
+        {
+            var delay = initialDelay ?? BackgroundPreloadDelay;
+            if (delay > TimeSpan.Zero)
+            {
+                try
+                {
+                    await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    return;
+                }
+            }
+
+            var previousPriority = Thread.CurrentThread.Priority;
+            try
+            {
+                Thread.CurrentThread.Priority = ThreadPriority.BelowNormal;
+            }
+            catch (PlatformNotSupportedException)
+            {
+            }
+
+            try
+            {
+                var buffer = new byte[1024 * 1024];
+                foreach (var (file, operation) in files)
+                {
+                    if (cancellationToken.IsCancellationRequested) break;
+                    if (!File.Exists(file)) continue;
+                    try
+                    {
+                        await metrics.MeasureAsync(operation, () =>
+                        {
+                            using var stream = new FileStream(
+                                file,
+                                FileMode.Open,
+                                FileAccess.Read,
+                                FileShare.ReadWrite | FileShare.Delete,
+                                1,
+                                FileOptions.SequentialScan);
+                            var through = stream.Length;
+                            while (stream.Position < through
+                                && !cancellationToken.IsCancellationRequested
+                                && stream.Read(
+                                    buffer,
+                                    0,
+                                    (int)Math.Min(through - stream.Position, buffer.Length)) != 0)
+                            {
+                            }
+
+                            return Task.CompletedTask;
+                        }).ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        // Failure is counted by runtime metrics; canonical readers still own availability.
+                    }
+                }
+            }
+            finally
+            {
+                try
+                {
+                    Thread.CurrentThread.Priority = previousPriority;
+                }
+                catch (PlatformNotSupportedException)
+                {
+                }
+            }
+        }, cancellationToken);
     }
 
     private async Task RunCollectorAsync()
@@ -1223,6 +1452,42 @@ public partial class App : System.Windows.Application
         {
             await LogAsync("Claude Code collector failed", exception);
         }
+    }
+
+    private async Task RunHarnessDiscoveryAsync()
+    {
+        var discovery = _harnessDiscovery;
+        if (discovery is null) return;
+        try { await discovery.RunAsync(_lifetime.Token); }
+        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { }
+        catch (Exception exception) { await LogAsync("Harness discovery failed", exception); }
+    }
+
+    private Task StopHarnessDiscoveryAsync()
+    {
+        var discovery = Interlocked.Exchange(ref _harnessDiscovery, null);
+        var runner = Interlocked.Exchange(ref _harnessDiscoveryTask, null);
+        if (discovery is null) return Task.CompletedTask;
+        // Keep even synchronous SQLite work off the dispatcher during direct shutdown.
+        return Task.Run(async () =>
+        {
+            try
+            {
+                if (runner is not null)
+                {
+                    await runner.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+                }
+            }
+            catch (TimeoutException)
+            {
+                // Bound runner wait so DisposeAsync can signal cancellation and drain within shutdown budget.
+            }
+            catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { }
+            finally
+            {
+                await discovery.DisposeAsync().ConfigureAwait(false);
+            }
+        });
     }
 
     private HistoryBackfillSchedulerStatus? GetHistoryBackfillSchedulerStatus()
@@ -1618,7 +1883,7 @@ public partial class App : System.Windows.Application
             if (!_isExiting)
             {
                 System.Windows.MessageBox.Show(
-                    "完整仪表盘暂时无法打开，请查看 runtime.log。",
+                    NativeStrings.T("完整仪表盘暂时无法打开，请查看 runtime.log。"),
                     "TokenScope",
                     MessageBoxButton.OK,
                     MessageBoxImage.Warning);

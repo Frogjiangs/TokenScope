@@ -81,11 +81,13 @@ internal static class CodexEarlyResetSpecs
         await world.PollAsync(-5, 0, end);
         await world.PollAsync(-4, 0, end);
         Check(await world.WindowAsync() is { Used: 0, Conflict: false }, "the last rollout from before the reset contradicted the new window");
-        // Both speak about the same window: then a difference is still a contradiction.
+        // Both speak about the same window. What was used after the poll contradicts nothing, and less than that still does.
         await world.RolloutAsync(-3, 9, end);
-        Check(await world.WindowAsync() is { Conflict: true }, "two different readings of one window agreed");
-        await world.RolloutAsync(-2, 0, end);
-        Check(await world.WindowAsync() is { Used: 0, Conflict: false }, "the sources agree again");
+        Check(await world.WindowAsync() is { Used: 9, Conflict: false }, "what was used after the poll contradicted it");
+        await world.PollAsync(-2.5, 6, end);
+        Check(await world.WindowAsync() is { Used: 6, Conflict: true }, "two different readings of one window agreed");
+        await world.RolloutAsync(-2, 6, end);
+        Check(await world.WindowAsync() is { Used: 6, Conflict: false }, "the sources agree again");
         // A window that did not begin after the older reading is another window, not a reset.
         await world.RolloutAsync(-1, 41, end.AddHours(-20));
         Check(await world.WindowAsync() is { Conflict: true }, "an unexplained other window was not reported");
@@ -145,10 +147,10 @@ internal static class CodexEarlyResetSpecs
         Check(await again.VerdictsAsync() == verdicts, "a ledger that was never stuck says something else");
     }
 
-    private sealed record Shown(double Used, bool Stale, bool LastGood, bool Conflict, double? Waiting, DateTimeOffset? WaitingSince);
+    internal sealed record Shown(double Used, bool Stale, bool LastGood, bool Conflict, double? Waiting, DateTimeOffset? WaitingSince);
 
     /// <summary>A repository with one official source and one rollout source for the weekly window of one account.</summary>
-    private sealed class World : IAsyncDisposable
+    internal sealed class World : IAsyncDisposable
     {
         private readonly string _root = Path.Combine(Path.GetTempPath(), "tokenscope-codex-reset-" + Guid.NewGuid().ToString("N"));
         private readonly TelemetryRepository _store;
@@ -178,13 +180,13 @@ internal static class CodexEarlyResetSpecs
             _polls.Add(sample);
         }
 
-        public async Task RolloutAsync(double minutes, double used, DateTimeOffset reset)
+        public async Task RolloutAsync(double minutes, double used, DateTimeOffset reset, int length = Week, string plan = "pro", double? fetched = null)
         {
             await ReadyAsync();
             var at = At(Now, minutes);
             await _store.InsertQuotaSampleAsync("rollout-" + at.ToUnixTimeSeconds(), "codex", "session", at,
-                new QuotaWindow("primary", used, Week, reset, "pro", ProvenanceGrade.OfficialLive)
-                { Source = QuotaSources.CodexLocalJsonl, FetchedAt = at });
+                new QuotaWindow("primary", used, length, reset, plan, ProvenanceGrade.OfficialLive)
+                { Source = QuotaSources.CodexLocalJsonl, FetchedAt = fetched is { } late ? At(Now, late) : at });
         }
 
         /// <summary>A reading that was stored but never decided.</summary>
@@ -235,6 +237,9 @@ internal static class CodexEarlyResetSpecs
                 named ? waiting.GetProperty("UsedPercent").GetDouble() : null,
                 named ? waiting.GetProperty("ObservedAt").GetDateTimeOffset() : null);
         }
+
+        /// <summary>What the overview and the tray name as the limit that counts.</summary>
+        public async Task<double?> LeadAsync() => (await _store.GetOverviewAsync()).Codex.QuotaAssessment.Lead?.UsedPercent;
 
         public async Task<string> StatesAsync() => await TextAsync("""
             SELECT group_concat(admission_state || ' ' || n, ', ') FROM (SELECT admission_state, COUNT(*) AS n

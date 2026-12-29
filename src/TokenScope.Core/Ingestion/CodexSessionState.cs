@@ -19,7 +19,9 @@ internal sealed class CodexSessionState
     public bool ForkAncestryConfigured { get; set; }
     public bool ForkDeclared { get; set; }
     public bool ForkPrefixComplete { get; set; }
+    public bool CommittedForkPrefixComplete { get; set; }
     public bool HasForkBootstrapGap { get; set; }
+    public bool HasQuarantinedConflict { get; set; }
     public bool HasReportedForkBootstrapGap { get; set; }
     public string? ForkedFromSessionId { get; set; }
     public string? ParentSessionId { get; set; }

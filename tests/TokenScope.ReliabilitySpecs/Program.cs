@@ -17,7 +17,7 @@ using TokenScope.Core.Monitoring;
 using TokenScope.Core.Parsing;
 using TokenScope.Core.Storage;
 
-var specs = new (string Name, Func<Task> Run)[]
+var allSpecs = new (string Name, Func<Task> Run)[]
 {
     ("runtime operation metrics stay bounded and separate failures", RuntimeInfrastructureSpecs.RuntimeMetricsAreBoundedAsync),
     ("heavy background maintenance shares one lease", RuntimeInfrastructureSpecs.MaintenanceLeaseSerializesAsync),
@@ -124,26 +124,14 @@ var specs = new (string Name, Func<Task> Run)[]
     ("local API requires a header token and disables caching", ApiRequiresHeaderTokenAsync)
 };
 
-var requestedFilters = args
-    .Where(static value => !string.IsNullOrWhiteSpace(value))
-    .ToArray();
-var selectedSpecs = requestedFilters.Length == 0
-    ? specs
-    : specs
-        .Where(spec => requestedFilters.Any(
-            filter => spec.Name.Contains(
-                filter,
-                StringComparison.OrdinalIgnoreCase)))
-        .ToArray();
-if (selectedSpecs.Length == 0)
+// Apply --part=k/n after matching spec names.
+if (!SpecSelection.TrySelect(allSpecs, args, "TokenScope.Reliability", out var specs))
 {
-    Console.Error.WriteLine(
-        "No TokenScope.Reliability spec matched the requested filter.");
     return 2;
 }
 
 var failures = new List<string>();
-foreach (var spec in selectedSpecs)
+foreach (var spec in specs)
 {
     try
     {
@@ -159,7 +147,7 @@ foreach (var spec in selectedSpecs)
 }
 
 Console.WriteLine(
-    $"RESULT total={selectedSpecs.Length} passed={selectedSpecs.Length - failures.Count} failed={failures.Count}");
+    $"RESULT total={specs.Count} passed={specs.Count - failures.Count} failed={failures.Count}");
 return failures.Count == 0 ? 0 : 1;
 
 static async Task StaleQuotaIsDowngradedAsync()

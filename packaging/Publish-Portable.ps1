@@ -730,9 +730,9 @@ $sbomSha256 = (Get-FileHash -LiteralPath $sbomPath -Algorithm SHA256).Hash.ToLow
     -LiteralPath (Join-Path $sourceSnapshotRoot "Directory.Build.props") `
     -Raw `
     -Encoding UTF8
-$portableVersion = [string]$sourceVersionProps.Project.PropertyGroup.InformationalVersion
+$portableVersion = [string]$sourceVersionProps.Project.PropertyGroup.Version
 if ([string]::IsNullOrWhiteSpace($portableVersion)) {
-    throw "Build source snapshot does not declare InformationalVersion."
+    throw "Build source snapshot does not declare Version."
 }
 $provenance = [ordered]@{
     schemaVersion = "tokenscope.portable-provenance/v2"

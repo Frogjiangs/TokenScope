@@ -38,7 +38,10 @@ public sealed class CodexSpeedMonitor(string sessionsRoot,
 {
     private static readonly TimeSpan Retention = TimeSpan.FromDays(7);
     private static readonly TimeSpan IndexSaveInterval = TimeSpan.FromMinutes(5);
-    private static readonly TimeSpan FullScanInterval = TimeSpan.FromSeconds(30);
+    // The lightest whole-tree round there is, so it runs more often than the others: asking about an old
+    // session that is written behind an open handle is also what tells every other reader about it, through
+    // the folder watcher. The other rounds are short now and spend less of each minute looking.
+    private static readonly TimeSpan FullScanInterval = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan HotWriteWindow = TimeSpan.FromMinutes(10);
     private const int IndexFormatVersion = 1;
     private readonly SafeSourceTreeScanner _scanner = new(new SourcePathStatusRegistry(), fixture?.SourceTreeAccess);
@@ -54,6 +57,9 @@ public sealed class CodexSpeedMonitor(string sessionsRoot,
     private DateTimeOffset _indexSavedAt;
     private readonly SourceFileTiering _tiering = new(FullScanInterval, HotWriteWindow);
     private bool _wasIndexing = true;
+    private bool _hasPublished;
+    private DateTimeOffset _publishedNow;
+    private DateTimeOffset _earliestFutureSampleAt = DateTimeOffset.MaxValue;
 
     /// <summary>Files restored from the saved index at startup (diagnostics).</summary>
     public int RestoredFiles { get; private set; }
@@ -131,9 +137,10 @@ public sealed class CodexSpeedMonitor(string sessionsRoot,
         using var timed = Metrics?.Measure(fullScan ? "speed.scan.full" : "speed.scan.hot");
         try
         {
-            // The physical scanner explicitly refreshes each FileInfo. Bound reuse
+            // The physical scanner confirms each FileInfo against live values. Bound reuse
             // from before the first stat, not from the end of the directory walk.
             var scanStarted = Stopwatch.GetTimestamp();
+            var samplesChanged = !_hasPublished || !indexLoaded;
             FileInfo[] sources;
             if (fullScan)
             {
@@ -149,6 +156,7 @@ public sealed class CodexSpeedMonitor(string sessionsRoot,
                     _files.Remove(path);
                     _changed.Add(path);
                     _indexDirty = true;
+                    samplesChanged = true;
                 }
             }
             else
@@ -174,11 +182,14 @@ public sealed class CodexSpeedMonitor(string sessionsRoot,
                 {
                     fixture?.RequireSourcePath(file.FullName);
                     if (fixture is not null || !fullScan || !CanUseScanMetadata(Stopwatch.GetElapsedTime(scanStarted)))
-                        file.Refresh();
+                        file.RefreshLive();
                     if (!_files.TryGetValue(file.FullName, out var state)
                         || file.Length < state.Offset
                         || file.Length == state.ObservedLength && file.LastWriteTimeUtc != state.LastWrite)
+                    {
                         _files[file.FullName] = state = new Rollout(file.FullName);
+                        samplesChanged = true;
+                    }
                     if (state.ObservedLength == file.Length && state.LastWrite == file.LastWriteTimeUtc
                         && !state.MoreToRead) continue;
 
@@ -202,6 +213,7 @@ public sealed class CodexSpeedMonitor(string sessionsRoot,
                     _changed.Add(file.FullName);
                     if (tiering) _tiering.MarkRead(file.FullName);
                     _indexDirty = true;
+                    samplesChanged = true;
                     foreach (var key in state.Samples.Where(pair => pair.Value.ObservedAt < cutoff)
                                  .Select(pair => pair.Key).ToArray())
                         state.Samples.Remove(key);
@@ -215,11 +227,50 @@ public sealed class CodexSpeedMonitor(string sessionsRoot,
                 }
             }
 
-            var samples = _files.Values.SelectMany(state => state.Samples)
-                .Where(pair => pair.Value.ObservedAt >= cutoff && pair.Value.ObservedAt <= now)
-                .DistinctBy(pair => pair.Key, StringComparer.Ordinal).Select(pair => pair.Value)
-                .OrderBy(sample => sample.ObservedAt).ToArray();
-            lock (_snapshotLock) _published = (samples, indexing);
+            CodexSpeedSample[] currentSamples;
+            bool currentIndexing;
+            lock (_snapshotLock) (currentSamples, currentIndexing) = _published;
+
+            var windowChanged = now < _publishedNow
+                || now >= _earliestFutureSampleAt
+                || (currentSamples.Length > 0 && currentSamples[0].ObservedAt < cutoff);
+
+            if (samplesChanged || windowChanged)
+            {
+                var earliestFuture = DateTimeOffset.MaxValue;
+                var deduped = new Dictionary<string, CodexSpeedSample>(StringComparer.Ordinal);
+                foreach (var state in _files.Values)
+                {
+                    foreach (var pair in state.Samples)
+                    {
+                        var observedAt = pair.Value.ObservedAt;
+                        if (observedAt > now)
+                        {
+                            if (observedAt < earliestFuture) earliestFuture = observedAt;
+                            continue;
+                        }
+
+                        if (observedAt >= cutoff)
+                        {
+                            deduped.TryAdd(pair.Key, pair.Value);
+                        }
+                    }
+                }
+
+                var samples = deduped.Values.OrderBy(static sample => sample.ObservedAt).ToArray();
+                _earliestFutureSampleAt = earliestFuture;
+                _publishedNow = now;
+                _hasPublished = true;
+                lock (_snapshotLock) _published = (samples, indexing);
+            }
+            else
+            {
+                _publishedNow = now;
+                if (currentIndexing != indexing)
+                {
+                    lock (_snapshotLock) _published = (currentSamples, indexing);
+                }
+            }
             if (indexPath is not null && _indexDirty
                 && (now - _indexSavedAt >= IndexSaveInterval || _wasIndexing && !indexing))
             {

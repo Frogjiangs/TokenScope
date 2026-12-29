@@ -132,6 +132,104 @@ internal sealed class OverviewDays<TRow> where TRow : IOverviewRow
 
     public TRow[] ToArray() => _days.SelectMany(day => day.Parts).SelectMany(part => part.Rows).ToArray();
 
+    private struct SessionCursor
+    {
+        private Part[]? _parts;
+        private int _partIndex;
+        private int _rowIndex;
+        public bool IsDirty;
+
+        public SessionCursor(Part[] parts)
+        {
+            _parts = parts;
+            _partIndex = 0;
+            _rowIndex = 0;
+            IsDirty = false;
+        }
+
+        public static SessionCursor Dirty() => new() { IsDirty = true };
+
+        public readonly bool AtEnd => _parts is not null && _partIndex >= _parts.Length;
+
+        public bool TryAdvance(TRow row)
+        {
+            if (_parts is null || _partIndex >= _parts.Length) return false;
+            var rows = _parts[_partIndex].Rows;
+            var same = typeof(TRow).IsValueType
+                ? EqualityComparer<TRow>.Default.Equals(rows[_rowIndex], row)
+                : ReferenceEquals(rows[_rowIndex], row);
+            if (!same) return false;
+            _rowIndex++;
+            if (_rowIndex >= rows.Length)
+            {
+                _partIndex++;
+                _rowIndex = 0;
+            }
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Updates this day tree from a flat array by matching each session's existing
+    /// part rows by reference. Unchanged sessions keep their parts without allocating
+    /// or requiring the previous flat array to stay pinned in memory.
+    /// </summary>
+    internal OverviewDays<TRow> DiffReplace(TRow[] after, Func<TRow, string> sessionOf)
+    {
+        var cursors = new Dictionary<string, SessionCursor>(
+            Math.Min(_sessions.Count + 4, Math.Max(4, after.Length)),
+            StringComparer.Ordinal);
+        var dirtyCount = 0;
+        for (var i = 0; i < after.Length; i++)
+        {
+            var row = after[i];
+            var session = sessionOf(row);
+            ref var cursor = ref CollectionsMarshal.GetValueRefOrAddDefault(cursors, session, out var exists);
+            if (!exists)
+            {
+                if (!_sessions.TryGetValue(session, out var parts))
+                {
+                    cursor = SessionCursor.Dirty();
+                    dirtyCount++;
+                    continue;
+                }
+                cursor = new SessionCursor(parts);
+            }
+            if (cursor.IsDirty) continue;
+            if (!cursor.TryAdvance(row))
+            {
+                cursor = SessionCursor.Dirty();
+                dirtyCount++;
+            }
+        }
+
+        Dictionary<string, List<TRow>>? changes = null;
+        foreach (var (session, cursor) in cursors)
+        {
+            if (cursor.IsDirty || !cursor.AtEnd)
+            {
+                changes ??= new Dictionary<string, List<TRow>>(dirtyCount + 4, StringComparer.Ordinal);
+                changes[session] = [];
+            }
+        }
+        foreach (var session in _sessions.Keys)
+        {
+            if (!cursors.ContainsKey(session))
+            {
+                changes ??= new Dictionary<string, List<TRow>>(StringComparer.Ordinal);
+                changes[session] = [];
+            }
+        }
+        if (changes is null) return this;
+
+        for (var i = 0; i < after.Length; i++)
+        {
+            var row = after[i];
+            if (changes.TryGetValue(sessionOf(row), out var list)) list.Add(row);
+        }
+        return Replace(changes);
+    }
+
     /// <summary>Afterwards the given sessions hold exactly the given rows; one without rows is gone.</summary>
     public OverviewDays<TRow> Replace(IEnumerable<KeyValuePair<string, List<TRow>>> sessions)
     {
@@ -357,18 +455,44 @@ internal sealed class OverviewUsage
     internal static OverviewUsage None(DateTimeOffset named) =>
         new(OverviewDays<OverviewNativeRow>.Empty, ImmutableDictionary.Create<string, Dictionary<string, OverviewAnchor>>(StringComparer.Ordinal), named);
 
-    internal OverviewNativeRow[] Rows => _rows ?? Keep(ref _rows, _days!.ToArray());
+    // Do not cache flat _rows/_anchors once _days/_turns is canonical: keeping
+    // both representations pins a full duplicate copy of every native row and
+    // anchor dictionary for the lifetime of the overview ledger.
+    internal OverviewNativeRow[] Rows =>
+        Volatile.Read(ref _rows) ?? Volatile.Read(ref _days)!.ToArray();
 
-    internal Dictionary<(string Session, string Turn), OverviewAnchor> Anchors => _anchors ?? Keep(ref _anchors,
-        _turns!.SelectMany(session => session.Value.Select(turn => ((session.Key, turn.Key), turn.Value)))
-            .ToDictionary(pair => pair.Item1, pair => pair.Value));
+    internal Dictionary<(string Session, string Turn), OverviewAnchor> Anchors =>
+        Volatile.Read(ref _anchors) ?? BuildAnchors(Volatile.Read(ref _turns)!);
 
     /// <param name="previous">What the same reader handed over before. Rows it kept are not looked at again.</param>
-    internal OverviewDays<OverviewNativeRow> Days(OverviewUsage? previous = null) => _days ?? Keep(ref _days,
-        previous?._days is { } days && previous._rows is { } before ? Exchange(days, before, _rows!) : BySession(_rows!));
+    internal OverviewDays<OverviewNativeRow> Days(OverviewUsage? previous = null)
+    {
+        var existing = Volatile.Read(ref _days);
+        if (existing is not null) return existing;
+        var rows = Volatile.Read(ref _rows);
+        if (rows is null) return Volatile.Read(ref _days)!;
+        var built = previous is not null && Volatile.Read(ref previous._days) is { } prevDays
+            ? prevDays.DiffReplace(rows, static row => row.Session ?? "")
+            : BySession(rows);
+        var kept = Keep(ref _days, built);
+        Volatile.Write(ref _rows, null);
+        return kept;
+    }
 
     /// <summary>The turns of every session; a session that was not read again keeps its object.</summary>
-    internal ImmutableDictionary<string, Dictionary<string, OverviewAnchor>> Turns => _turns ?? Keep(ref _turns, BySession(_anchors!));
+    internal ImmutableDictionary<string, Dictionary<string, OverviewAnchor>> Turns
+    {
+        get
+        {
+            var existing = Volatile.Read(ref _turns);
+            if (existing is not null) return existing;
+            var anchors = Volatile.Read(ref _anchors);
+            if (anchors is null) return Volatile.Read(ref _turns)!;
+            var kept = Keep(ref _turns, BySession(anchors));
+            Volatile.Write(ref _anchors, null);
+            return kept;
+        }
+    }
 
     /// <summary>
     /// Afterwards every given session consists of exactly these rows and turns. Rows older than
@@ -415,33 +539,14 @@ internal sealed class OverviewUsage
         return sessions.ToImmutableDictionary(StringComparer.Ordinal);
     }
 
+    private static Dictionary<(string Session, string Turn), OverviewAnchor> BuildAnchors(
+        ImmutableDictionary<string, Dictionary<string, OverviewAnchor>> turns) =>
+        turns.SelectMany(session => session.Value.Select(turn => ((session.Key, turn.Key), turn.Value)))
+            .ToDictionary(pair => pair.Item1, pair => pair.Value);
+
     private static List<OverviewNativeRow> Session(Dictionary<string, List<OverviewNativeRow>> sessions, OverviewNativeRow row)
     {
         ref var rows = ref CollectionsMarshal.GetValueRefOrAddDefault(sessions, row.Session ?? "", out _);
         return rows ??= [];
-    }
-
-    // Sessions that neither lost nor gained a row object are not looked at.
-    private static OverviewDays<OverviewNativeRow> Exchange(OverviewDays<OverviewNativeRow> days,
-        OverviewNativeRow[] before, OverviewNativeRow[] after)
-    {
-        if (OverviewChange.Between(before, after) is not var (gone, come)) return BySession(after);
-        var sessions = new Dictionary<string, List<OverviewNativeRow>>(StringComparer.Ordinal);
-        // By content: a day that came out the same has kept the rows of an earlier array.
-        var removed = new Dictionary<OverviewNativeRow, int>();
-        foreach (var row in gone)
-        {
-            Session(sessions, row);
-            CollectionsMarshal.GetValueRefOrAddDefault(removed, row, out _)++;
-        }
-        foreach (var row in come) Session(sessions, row);
-        foreach (var (session, rows) in sessions)
-            foreach (var row in days.Of(session))
-            {
-                if (removed.TryGetValue(row, out var left) && left > 0) removed[row] = left - 1;
-                else rows.Add(row);
-            }
-        foreach (var row in come) Session(sessions, row).Add(row);
-        return days.Replace(sessions);
     }
 }

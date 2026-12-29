@@ -196,6 +196,7 @@ internal sealed class NativeOverlayWindow : NativeTelemetryWindowBase
             MinWidth = 650;
             Height = 156;
             MinHeight = 156;
+            MaxHeight = 240;
             _quick = new NativeQuickLookPanel(strip: true);
             var band = new Grid();
             band.ColumnDefinitions.Add(new());
@@ -336,6 +337,10 @@ internal sealed class NativeOverlayWindow : NativeTelemetryWindowBase
 
     private void OnWindowMouseLeftButtonDown(object sender, MouseButtonEventArgs args)
     {
+        if (NativeWindowFrame.IsClientResizeZone(args.GetPosition(this), ActualWidth, ActualHeight))
+        {
+            return;
+        }
         if (ShowsBalances && args.ClickCount == 2)
         {
             args.Handled = true;

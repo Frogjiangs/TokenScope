@@ -140,6 +140,12 @@ public sealed partial class ClaudeCodeStore
 
     public string DatabasePath { get; }
 
+    public void ClearIdleConnectionPool()
+    {
+        using var poolMarker = new SqliteConnection(_connectionString);
+        SqliteConnection.ClearPool(poolMarker);
+    }
+
     public async Task InitializeAsync(CancellationToken cancellationToken = default)
     {
         await using var connection = await OpenAsync(cancellationToken);
@@ -251,6 +257,19 @@ public sealed partial class ClaudeCodeStore
                 reported_model_usage TEXT,
                 updated_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS cc_cost_state_snapshots (
+                id INTEGER PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                observed_at TEXT NOT NULL,
+                total_cost_usd REAL NOT NULL,
+                recorded_at TEXT NOT NULL
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS ux_cc_cost_state
+                ON cc_cost_state_snapshots(session_id, observed_at, total_cost_usd);
+            CREATE INDEX IF NOT EXISTS ix_cc_cost_state_time
+                ON cc_cost_state_snapshots(observed_at, recorded_at, session_id);
+            CREATE INDEX IF NOT EXISTS ix_cc_cost_state_session
+                ON cc_cost_state_snapshots(session_id, id, total_cost_usd, observed_at, recorded_at);
             CREATE TABLE IF NOT EXISTS cc_limit_events (
                 event_key TEXT PRIMARY KEY,
                 session_id TEXT NOT NULL,
@@ -305,12 +324,89 @@ public sealed partial class ClaudeCodeStore
         await ClaudeLedgerStamp.EnsureAsync(connection, cancellationToken);
         await ClaudeLedgerCorrections.EnsureAsync(connection, cancellationToken);
         await ClaudePageGuards.EnsureAsync(connection, cancellationToken);
+        await FinishResponsesKeptWithoutOutputAsync(connection, cancellationToken);
 
         await SetMetaAsync(
             connection,
             "schema_version",
             SchemaVersion.ToString(CultureInfo.InvariantCulture),
             cancellationToken);
+    }
+
+    // Once: responses stored while they were still running take the finished copy that was read after it, by the rule of
+    // ApplyAsync. Every copy is kept as an observation, so this also works for transcripts that are gone. The copy counts
+    // from the moment it was read, and says so: what is summed from the copies (the last day, the forecast) follows.
+    private static async Task FinishResponsesKeptWithoutOutputAsync(SqliteConnection connection, CancellationToken cancellationToken)
+    {
+        const string key = "finished_copies";
+        if (await GetMetaAsync(connection, key, cancellationToken) is not null) return;
+        await using var transaction = (SqliteTransaction)await connection.BeginTransactionAsync(cancellationToken);
+        var finished = new Dictionary<string, (string Model, string? Speed, long[] Counts)>(StringComparer.Ordinal);
+        var taken = new List<(string Message, long Row)>();
+        await using (var select = connection.CreateCommand())
+        {
+            select.Transaction = transaction;
+            select.CommandText = """
+                SELECT m.message_key, m.model, m.speed, o.input_tokens, o.output_tokens, o.cache_write_5m_tokens,
+                       o.cache_write_1h_tokens, o.cache_read_tokens, o.web_search_requests, o.rowid
+                FROM cc_messages AS m JOIN cc_message_observations AS o ON o.message_key = m.message_key
+                WHERE m.output_tokens = 0 AND o.output_tokens > 0
+                  AND (o.source_path = m.source_path OR EXISTS (
+                      SELECT 1 FROM cc_message_sources AS here JOIN cc_message_sources AS there
+                        ON there.message_key = here.message_key AND there.root_path = here.root_path
+                      WHERE here.message_key = m.message_key AND here.source_path = m.source_path
+                        AND there.source_path = o.source_path))
+                ORDER BY m.message_key, o.rowid;
+                """;
+            await using var reader = await select.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                long[] counts = [.. Enumerable.Range(3, 6).Select(reader.GetInt64)];
+                var message = reader.GetString(0);
+                if (finished.TryGetValue(message, out var kept) && (counts.SequenceEqual(kept.Counts)
+                    || counts.Where((count, n) => count < kept.Counts[n]).Any())) continue;
+                finished[message] = (reader.GetString(1), reader.IsDBNull(2) ? null : reader.GetString(2), counts);
+                taken.Add((message, reader.GetInt64(9)));
+            }
+        }
+
+        await using var update = connection.CreateCommand();
+        update.Transaction = transaction;
+        update.CommandText = """
+            UPDATE cc_messages SET input_tokens = $0, output_tokens = $1, cache_write_5m_tokens = $2,
+                cache_write_1h_tokens = $3, cache_read_tokens = $4, web_search_requests = $5, cost_usd = $cost
+            WHERE message_key = $key;
+            """;
+        foreach (var name in new[] { "$0", "$1", "$2", "$3", "$4", "$5", "$cost", "$key" })
+            update.Parameters.Add(new SqliteParameter(name, DBNull.Value));
+        foreach (var (message, (model, speed, n)) in finished)
+        {
+            for (var i = 0; i < n.Length; i++) Set(update, "$" + i.ToString(CultureInfo.InvariantCulture), n[i]);
+            var cost = ClaudeModelPricing.Estimate(model, n[0], n[1], n[2], n[3], n[4], speed);
+            Set(update, "$cost", cost is null ? null : (double)cost.Value);
+            Set(update, "$key", message);
+            await update.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        await using var accept = connection.CreateCommand();
+        accept.Transaction = transaction;
+        // An unfinished copy that was read after the finished one had taken the place of another unfinished one.
+        accept.CommandText = """
+            UPDATE cc_message_observations SET accepted = 1 WHERE rowid = $row AND accepted IS NOT 1;
+            UPDATE cc_message_observations SET accepted = 0
+            WHERE message_key = $key AND rowid > $row AND output_tokens = 0 AND accepted = 1;
+            """;
+        accept.Parameters.Add(new SqliteParameter("$row", DBNull.Value));
+        accept.Parameters.Add(new SqliteParameter("$key", DBNull.Value));
+        foreach (var (message, row) in taken)
+        {
+            Set(accept, "$row", row);
+            Set(accept, "$key", message);
+            await accept.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        await SetMetaAsync(connection, key, finished.Count.ToString(CultureInfo.InvariantCulture), cancellationToken, transaction);
+        await transaction.CommitAsync(cancellationToken);
     }
 
     public async Task<IReadOnlyDictionary<string, ClaudeFileState>> GetFileStatesAsync(
@@ -425,6 +521,10 @@ public sealed partial class ClaudeCodeStore
         // disagree (neither covers the other) leave the row as it is; every
         // distinct tuple stays in cc_message_observations. Only a file under
         // the root the row was first stored from may complete it.
+        // A copy without output was written while the response was still
+        // running. Some gateways estimate its whole prompt as new input there
+        // and move most of it to the cache in the last copy, which then does
+        // not cover the first: a copy with output takes its place anyway.
         message.CommandText =
             """
             INSERT INTO cc_messages (
@@ -449,7 +549,8 @@ public sealed partial class ClaudeCodeStore
                 cost_usd = excluded.cost_usd
             WHERE ($rootPrefix = ''
                    OR lower(substr(cc_messages.source_path, 1, length($rootPrefix))) = lower($rootPrefix))
-              AND excluded.input_tokens >= cc_messages.input_tokens
+              AND (cc_messages.output_tokens = 0 AND excluded.output_tokens > 0
+               OR excluded.input_tokens >= cc_messages.input_tokens
               AND excluded.output_tokens >= cc_messages.output_tokens
               AND excluded.cache_write_5m_tokens >= cc_messages.cache_write_5m_tokens
               AND excluded.cache_write_1h_tokens >= cc_messages.cache_write_1h_tokens
@@ -460,7 +561,7 @@ public sealed partial class ClaudeCodeStore
                 OR excluded.cache_write_5m_tokens > cc_messages.cache_write_5m_tokens
                 OR excluded.cache_write_1h_tokens > cc_messages.cache_write_1h_tokens
                 OR excluded.cache_read_tokens > cc_messages.cache_read_tokens
-                OR excluded.web_search_requests > cc_messages.web_search_requests);
+                OR excluded.web_search_requests > cc_messages.web_search_requests));
             """;
         foreach (var name in new[]
                  {
@@ -590,8 +691,11 @@ public sealed partial class ClaudeCodeStore
 
         var touched = new HashSet<string>(StringComparer.Ordinal);
         var segmentsChanged = false;
+        var costTotals = context.CostTotals;
+        DateTimeOffset? previousAt = null;
         foreach (var record in records)
         {
+            previousAt = record.Timestamp ?? previousAt;
             if (record.Kind == ClaudeTranscriptKind.InvalidUsage && record.Timestamp is { } invalidAt)
             {
                 await using var invalid = connection.CreateCommand();
@@ -740,6 +844,21 @@ public sealed partial class ClaudeCodeStore
                         Set(recordLink, "$session", record.SessionId);
                         await recordLink.ExecuteNonQueryAsync(cancellationToken);
                     }
+                    foreach (var (tool, name) in record.SideTools)
+                    {
+                        await using var asked = connection.CreateCommand();
+                        asked.Transaction = transaction;
+                        asked.CommandText = """
+                            INSERT OR IGNORE INTO cc_side_tool_uses(tool_use_id, message_key, observed_at, name, recorded_at)
+                            VALUES ($id, $key, $at, $name, $now);
+                            """;
+                        AddParameter(asked, "$id", tool);
+                        AddParameter(asked, "$key", record.MessageKey);
+                        AddParameter(asked, "$at", Format(record.Timestamp.Value));
+                        AddParameter(asked, "$name", name);
+                        AddParameter(asked, "$now", now);
+                        await asked.ExecuteNonQueryAsync(cancellationToken);
+                    }
                     break;
                 case ClaudeTranscriptKind.Prompt when record.MessageKey is not null
                                                       && record.Timestamp is not null:
@@ -758,6 +877,32 @@ public sealed partial class ClaudeCodeStore
                     session.ReportedCostUsd = record.ReportedCostUsd ?? session.ReportedCostUsd;
                     session.ReportedModelUsage =
                         record.ReportedModelUsageJson ?? session.ReportedModelUsage;
+                    var observed = (record.Timestamp ?? record.CostStateFallbackAt ?? previousAt) is { } costAt
+                        ? Format(costAt) : owner.MaxObservedAt;
+                    if (record.ReportedCostUsd is { } total && observed is not null)
+                    {
+                        // Follow file order even across chunks and ignored duplicates. During
+                        // replay the database tail may already belong to a later counter run.
+                        costTotals ??= new(StringComparer.Ordinal);
+                        var amount = (double)total;
+                        if (costTotals.TryGetValue(record.SessionId, out var prior) && prior == amount) break;
+                        costTotals[record.SessionId] = amount;
+                        await using var snapshot = connection.CreateCommand();
+                        snapshot.Transaction = transaction;
+                        snapshot.CommandText = """
+                            INSERT OR IGNORE INTO cc_cost_state_snapshots
+                                (session_id, observed_at, total_cost_usd, recorded_at)
+                            SELECT $session, $at, $total, $now
+                            WHERE $total IS NOT (
+                                SELECT total_cost_usd FROM cc_cost_state_snapshots
+                                WHERE session_id = $session ORDER BY id DESC LIMIT 1);
+                            """;
+                        AddParameter(snapshot, "$session", record.SessionId);
+                        AddParameter(snapshot, "$at", observed);
+                        AddParameter(snapshot, "$total", amount);
+                        AddParameter(snapshot, "$now", now);
+                        changed |= await snapshot.ExecuteNonQueryAsync(cancellationToken) != 0;
+                    }
                     break;
                 case ClaudeTranscriptKind.LimitHit when record.Timestamp is not null:
                     await using (var limit = connection.CreateCommand())
@@ -1000,13 +1145,15 @@ public sealed partial class ClaudeCodeStore
         command.Transaction = transaction;
         // A copied or resumed session does not carry a permanent account
         // grant. Only consume a receipt bounded to the stored response.
+        // This runs after every round and mostly finds nothing: it goes through the receipts and passes over the
+        // assigned ones (CROSS JOIN keeps that order), not through every message there is (54 ms against 8 ms).
         command.CommandText = """
             INSERT OR IGNORE INTO cc_desktop_message_accounts (message_key, account_key)
             SELECT evidence.message_key, evidence.account_key
             FROM cc_desktop_account_evidence AS evidence
-            JOIN cc_messages AS messages USING(message_key)
-            LEFT JOIN cc_desktop_message_accounts AS assigned USING(message_key)
-            WHERE assigned.message_key IS NULL
+            CROSS JOIN cc_messages AS messages USING(message_key)
+            WHERE NOT EXISTS (SELECT 1 FROM cc_desktop_message_accounts AS assigned
+                              WHERE assigned.message_key = evidence.message_key)
               AND messages.entrypoint = 'claude-desktop'
               AND messages.observed_at >= evidence.starts_at
               AND messages.observed_at < evidence.ends_at;
@@ -1284,7 +1431,8 @@ public sealed partial class ClaudeCodeStore
         // Dec 21 only adds Opus 5.6. Limit this upgrade to previously unpriced
         // messages since release, using the existing time index. Older cards
         // can also have changed prices and still need a full reconciliation.
-        var opusOnly = priorSource == ClaudeModelPricing.PreviousSourceId;
+        // These cards lacked only the models released on 2026-12-21. Every other row keeps its cost.
+        var newModelsOnly = priorSource is ClaudeModelPricing.PreviousSourceId or ClaudeModelPricing.Opus56SourceId;
         await using var transaction =
             (SqliteTransaction)await connection.BeginTransactionAsync(cancellationToken);
         var rows = new List<(string Key, string Model, long Input, long Output, long C5, long C1, long Read, string? Speed)>();
@@ -1298,7 +1446,7 @@ public sealed partial class ClaudeCodeStore
                 FROM cc_messages
                 """;
             select.Transaction = transaction;
-            if (opusOnly)
+            if (newModelsOnly)
             {
                 select.CommandText += " WHERE observed_at >= $from AND cost_usd IS NULL";
                 select.Parameters.AddWithValue("$from", Format(ClaudeModelPricing.Opus56EffectiveAt));
@@ -1307,7 +1455,7 @@ public sealed partial class ClaudeCodeStore
             while (await reader.ReadAsync(cancellationToken))
             {
                 var model = reader.GetString(1);
-                if (opusOnly && ClaudeModelPricing.NormalizeModel(model) != ClaudeModelPricing.CurrentOpus) continue;
+                if (newModelsOnly && !ClaudeModelPricing.IsNewSince(model, priorSource!)) continue;
                 rows.Add((
                     reader.GetString(0),
                     model,
@@ -1356,7 +1504,10 @@ public sealed partial class ClaudeCodeStore
         await connection.OpenAsync(cancellationToken);
         await SqliteSession.ConfigureAsync(connection, cancellationToken);
         await using var pragma = connection.CreateCommand();
-        pragma.CommandText = "PRAGMA busy_timeout = 5000; PRAGMA synchronous = NORMAL; PRAGMA mmap_size=2147483648;";
+        // A ledger like the main one: every commit is flushed, and the log is
+        // folded back every 32 MB instead of SQLite's 4 MB, because each time
+        // writes the pages of the whole log once more.
+        pragma.CommandText = "PRAGMA busy_timeout = 5000; PRAGMA synchronous = FULL; PRAGMA wal_autocheckpoint = 8192; PRAGMA mmap_size=2147483648;";
         await pragma.ExecuteNonQueryAsync(cancellationToken);
         await ClaudeCodeStore.EnableWriteGuardsAsync(connection, cancellationToken);
         return connection;

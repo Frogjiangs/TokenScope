@@ -629,49 +629,11 @@ public sealed class CodexQuotaCollector
                     window));
         }
 
-        var accountScope = TryCreateAccountScope(result);
-        int storedSlots = 0;
-        if (accountScope is not null && writes.Count > 0)
-        {
-            var outcomes = await _repository.StoreQuotaSamplesV12Async(
-                writes
-                    .Select(
-                        write => TelemetryRepository.CreateQuotaEnvelopeV12(
-                            write,
-                            accountScope))
-                    .ToArray(),
-                cancellationToken);
-            // All writes in one poll have the same timestamp. The repository
-            // returns dispositions in timestamp, then requested-key order.
-            var index = 0;
-            foreach (var write in writes.OrderBy(w => w.EventKey, StringComparer.Ordinal))
-                if (!outcomes[index++].Duplicate) storedSlots |= QuotaPollEvidence.Slot(write.Quota.WindowName);
-        }
-        else
-        {
-            // The legacy-compatible path remains intentionally visible when
-            // account/read is unavailable. Schema v12 records the bounded
-            // unscoped anomaly and admits the current sample as
-            // legacy_current_v12; quota must not disappear due to an optional
-            // identity failure.
-            foreach (var write in writes)
-            {
-                if (await _repository.TryInsertQuotaSampleAsync(write, cancellationToken))
-                    storedSlots |= QuotaPollEvidence.Slot(write.Quota.WindowName);
-            }
-        }
-
-        await StoreRateLimitObservationsAsync(result, storedSlots, accountScope?.AccountScopeHash, cancellationToken);
-        _parsedWindows += result.Windows.Count;
-        if (!string.Equals(result.State, "ready", StringComparison.Ordinal))
-        {
-            _fetchErrors++;
-        }
-
-        var diagnosticState = result.Windows.Count > 0
-            ? string.Equals(result.State, "ready", StringComparison.Ordinal)
-                ? "healthy"
-                : "degraded"
+        var ready = string.Equals(result.State, "ready", StringComparison.Ordinal);
+        var parsedWindows = _parsedWindows + result.Windows.Count;
+        var fetchErrors = _fetchErrors + (ready ? 0 : 1);
+        var diagnosticState = result.Windows.Count > 0 && ready
+            ? "healthy"
             : "degraded";
         var safeFailure = string.IsNullOrWhiteSpace(result.FailureCode)
             ? "none"
@@ -681,85 +643,70 @@ public sealed class CodexQuotaCollector
             : string.Join(
                 ",",
                 result.Windows.Select(static item => item.WindowName));
-        var previousDiagnostic = (await _repository.GetDiagnosticsAsync(cancellationToken))
-            .FirstOrDefault(
-                static item => item.SourceId == DiagnosticSourceId);
-        var acceptedUsableBatch = result.Windows.Count > 0;
-        var lastSuccessAt = acceptedUsableBatch
-            ? result.FetchedAt
-            : previousDiagnostic?.LastSuccessAt;
-        var lastFailureCode = string.Equals(
-                result.State,
-                "ready",
-                StringComparison.Ordinal)
-            && string.IsNullOrWhiteSpace(result.FailureCode)
-                ? null
-                : safeFailure == "none"
-                    ? result.State
-                    : safeFailure;
-        await _repository.UpsertSourceDiagnosticAsync(
-            new SourceDiagnostic(
-                DiagnosticSourceId,
-                "codex",
-                diagnosticState,
-                $"Codex app-server quota v{CodexAppServerQuotaClient.ProtocolVersion}; "
-                + $"windows={windowNames}; status={result.State}; code={safeFailure}.",
-                result.FetchedAt,
-                _parsedWindows,
-                _fetchErrors,
-                0,
-                result.Windows.Count > 0 ? 100 : 0,
-                LastAttemptAt: result.FetchedAt,
-                LastSuccessAt: lastSuccessAt,
-                LastFailureCode: lastFailureCode),
+        var lastFailureCode = ready && string.IsNullOrWhiteSpace(result.FailureCode)
+            ? null
+            : safeFailure == "none"
+                ? result.State
+                : safeFailure;
+        var accountScope = TryCreateAccountScope(result);
+        // One transaction for the readings, the observations, their account
+        // links and the diagnostic: one flush per poll, and never half a poll.
+        var stored = await _repository.StoreCodexQuotaPollAsync(
+            new CodexQuotaPollWrite(
+                writes,
+                accountScope,
+                result.RateLimitObservations,
+                storedSlots => CreateAccountLinks(result, storedSlots, accountScope?.AccountScopeHash),
+                new SourceDiagnostic(
+                    DiagnosticSourceId,
+                    "codex",
+                    diagnosticState,
+                    $"Codex app-server quota v{CodexAppServerQuotaClient.ProtocolVersion}; "
+                    + $"windows={windowNames}; status={result.State}; code={safeFailure}.",
+                    result.FetchedAt,
+                    parsedWindows,
+                    fetchErrors,
+                    0,
+                    result.Windows.Count > 0 ? 100 : 0,
+                    LastAttemptAt: result.FetchedAt,
+                    LastSuccessAt: result.Windows.Count > 0 ? result.FetchedAt : null,
+                    LastFailureCode: lastFailureCode)),
             cancellationToken);
+        _parsedWindows = parsedWindows;
+        _fetchErrors = fetchErrors;
+        if (stored.Refused is { } refused)
+        {
+            // Counted, but it changes neither the readings nor the schedule.
+            CodexRateLimitObservationTelemetry.RecordAppServerFailure(refused);
+        }
+        else if (result.RateLimitObservations.Count > 0)
+        {
+            CodexRateLimitObservationTelemetry.RecordAppServerInserted(stored.Observations, stored.Links);
+        }
+
         _notifyDataChanged?.Invoke();
         return result;
     }
 
-    /// <summary>
-    /// Appends the poll's rate-limit readings to codex_rate_limit_observations
-    /// (INSERT OR IGNORE). Isolated: a failure here is counted but never changes
-    /// quota sample storage, diagnostics or the polling schedule.
-    /// </summary>
-    private async Task StoreRateLimitObservationsAsync(
+    /// <summary>The poll's account links, with the windows it stored as their evidence.</summary>
+    private static IReadOnlyList<CodexRateLimitAccountLink> CreateAccountLinks(
         CodexQuotaFetchResult result,
         int storedSlots,
-        string? admissionScope,
-        CancellationToken cancellationToken)
+        string? admissionScope)
     {
-        if (result.RateLimitObservations.Count == 0)
+        var evidence = result.RateLimitAccountLinks;
+        if (evidence.Count == 0)
         {
-            return;
+            return evidence;
         }
 
-        try
-        {
-            var observations = await _repository.InsertCodexRateLimitObservationsAsync(
-                result.RateLimitObservations,
-                cancellationToken);
-            var evidence = result.RateLimitAccountLinks;
-            if (evidence.Count != 0)
-            {
-                var reference = QuotaPollEvidence.Reference(QuotaPollEvidence.Fingerprint(result.FetchedAt, admissionScope), storedSlots);
-                evidence = evidence.Select(link => link is
-                    { ScopeKind: CodexRateLimitAccountEvidence.ScopeObservation,
-                      EvidenceType: CodexRateLimitAccountEvidence.AppServerAccountHash,
-                      Relation: CodexRateLimitAccountEvidence.Asserts }
-                    && link.EvidenceRef?.StartsWith("batch:", StringComparison.Ordinal) == true
-                    ? link with { EvidenceRef = reference } : link).ToArray();
-            }
-            var links = await _repository.InsertCodexRateLimitAccountLinksAsync(evidence, cancellationToken);
-            CodexRateLimitObservationTelemetry.RecordAppServerInserted(observations, links);
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception exception)
-        {
-            CodexRateLimitObservationTelemetry.RecordAppServerFailure(exception);
-        }
+        var reference = QuotaPollEvidence.Reference(QuotaPollEvidence.Fingerprint(result.FetchedAt, admissionScope), storedSlots);
+        return evidence.Select(link => link is
+            { ScopeKind: CodexRateLimitAccountEvidence.ScopeObservation,
+              EvidenceType: CodexRateLimitAccountEvidence.AppServerAccountHash,
+              Relation: CodexRateLimitAccountEvidence.Asserts }
+            && link.EvidenceRef?.StartsWith("batch:", StringComparison.Ordinal) == true
+            ? link with { EvidenceRef = reference } : link).ToArray();
     }
 
     private static QuotaAccountScopeV12? TryCreateAccountScope(

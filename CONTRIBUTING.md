@@ -1,37 +1,17 @@
 # Contributing to TokenScope
 
-[← README](README.md) · [简体中文](README.zh-CN.md) · [Changelog](CHANGELOG.md) · [Privacy](PRIVACY.md) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md)
-
-TokenScope is a Windows dashboard for local usage and quota data from OpenAI, Anthropic, Google and DeepSeek. For bugs, include the client, provider, time range and a synthetic example. Report vulnerabilities through the [security policy](SECURITY.md).
+Thank you for helping improve TokenScope. The project is currently a Windows-first beta that covers OpenAI, Anthropic, Google and DeepSeek. Contributions should strengthen that coherent product before adding providers, remote services, or new deployment modes.
 
 ## Before opening a change
 
 Use an issue or discussion for changes that introduce any of the following:
 
-- A new provider or data source.
+- Another provider.
 - A remote service, account system, telemetry backend, or LAN listener.
 - A new dependency, plugin model, permission model, storage schema, or deployment mode.
 - Changes to the exact-accounting contract or migration behavior.
 
 Small bug fixes, documentation improvements, synthetic fixtures, accessibility improvements, and focused UI corrections can proceed directly.
-
-## Project structure
-
-```text
-TokenScope.sln              Solution: Core, App, Cli, and executable specification projects
-src/
-  TokenScope.Core/          Collectors, accounting ledger, quota history, runway forecasting, OTLP receiver, storage
-  TokenScope.App/           Windows tray host, native WPF Quick Look and floating bars, loopback dashboard and wwwroot assets
-  TokenScope.Cli/           Read-only status and doctor commands on the zero-write diagnostic path
-tests/
-  TokenScope.Ui.Specs/      Node.js specs for web assets, bilingual UI, desktop contracts, and API smoke checks
-  TokenScope.*Specs/        Executable C# harnesses: Specs, UsageSpecs, History.Specs, OtelSpecs, AnalyticsSpecs,
-                            ReliabilitySpecs, App.Specs, ReviewSpecs
-scripts/verify.ps1          Verification entry point (`focused`, `public-beta`, `full` profiles)
-packaging/                  Portable assembly, installer, and source-snapshot contract checks
-deployment/                 Launcher, autostart, and session-guard scripts
-docs/                       Accuracy and data sources, architecture, collectors, signing and releases
-```
 
 ## Development setup
 
@@ -39,16 +19,14 @@ Requirements:
 
 - Windows 10 version 2004 or later, x64.
 - The .NET 8 SDK selected by `global.json`.
-- PowerShell 7 and Node.js 22 for the verification scripts.
+- Node.js only when running browser UI specification scripts that require it.
 
 Build the solution:
 
 ```powershell
-dotnet restore TokenScope.sln --locked-mode --configfile NuGet.Config
+dotnet restore TokenScope.sln --configfile NuGet.Config
 dotnet build TokenScope.sln -c Release --no-restore
 ```
-
-For a focused check, run `./scripts/verify.ps1 -Profile focused`. To reproduce the main Windows CI checks, run `./scripts/verify.ps1 -Profile public-beta`.
 
 Run the application:
 
@@ -63,17 +41,6 @@ dotnet run --project tests/TokenScope.Specs/TokenScope.Specs.csproj -c Release -
 dotnet run --project tests/TokenScope.UsageSpecs/TokenScope.UsageSpecs.csproj -c Release --no-build
 ```
 
-### Verification quick reference
-
-| Check | Command |
-| --- | --- |
-| Restore locked dependencies | `dotnet restore TokenScope.sln --locked-mode --configfile NuGet.Config` |
-| Build Release | `dotnet build TokenScope.sln -c Release --no-restore` |
-| Bilingual UI assets | `node --test tests/TokenScope.Ui.Specs/i18n-bilingual.spec.mjs` |
-| Static UI and dashboard assets | `node tests/TokenScope.Ui.Specs/ui-static.spec.mjs` |
-| Focused repository verification | `./scripts/verify.ps1 -Profile focused` |
-| Main Windows CI checks | `./scripts/verify.ps1 -Profile public-beta` |
-
 Accounting, history, OpenTelemetry, analytics, and reliability changes require their corresponding harnesses. Public release candidates require the repository's release verification path, packaging checks, and synthetic-data visual review.
 
 Read-only CLI changes must preserve the `status`, `doctor`, `doctor --full`, and
@@ -86,12 +53,12 @@ file header, and doctor modes fail closed until the database is quiescent.
 
 - Preserve the separation between `local exact`, `estimated`, and `legacy_unknown`.
 - Never write estimated values into the exact ledger.
-- Use stable identifiers for accounting. Task titles and project labels can change.
+- Treat task titles, project labels, and display normalization as presentation metadata, not accounting identities.
 - Deduplicate cumulative snapshots and forked histories using canonical source identity, not visible names.
 - Fail conservatively on unknown schema fields or unavailable sources.
 - Keep the full dashboard loopback-only and keep `4319` as a configurable OpenTelemetry default.
-- Do not patch clients, inject code, extract cookies or store provider credentials.
-- Keep message capture off by default. Document any derived titles or account information in [Privacy](PRIVACY.md).
+- Do not patch or inject into Codex, extract cookies, or store Codex credentials.
+- Keep the Public Beta default metadata-only; prompt and response bodies must not be indexed by default.
 
 ## Tests and fixtures
 
@@ -105,6 +72,20 @@ file header, and doctor modes fail closed until the database is quiescent.
   enabled. Treat total-tree working set and private memory as independent
   evidence; use 120 MiB (`hidden`), 250 MiB (`compact`), and 650 MiB
   (`dashboard`) unless a review explicitly defines both custom limits.
+
+## Version and changelog
+
+- `Version` in `Directory.Build.props` is the only place that states the
+  version. The assembly, file and package versions, the support summary and the
+  packaging scripts take it from there. Do not write it anywhere else.
+- Raise the beta number by one for every build that gets installed, for example
+  from `6.8.0-beta.1` to `6.8.0-beta.2`. The same commit adds the entry of that
+  version to `CHANGELOG.md`, dated with the day of the installation.
+- Until then, collect changes under `Unreleased`. Write what a user notices,
+  under Added, Changed or Fixed, with a short Chinese summary on top. Leave out
+  refactoring, tests and tools.
+- The version does not control migrations or caches. Those have schema and
+  format numbers of their own.
 
 ## Release-candidate discipline
 
@@ -132,6 +113,6 @@ file header, and doctor modes fail closed until the database is quiescent.
 
 ## Compatibility
 
-TokenScope is in public beta. Public interfaces and storage details may change, but migrations must preserve auditability and must not silently convert unknown history into exact data.
+TokenScope is pre-1.0. Public interfaces and storage details may change, but migrations must preserve auditability and must not silently convert unknown history into exact data.
 
 By contributing, you agree that your contribution is licensed under the repository's [Apache License 2.0](LICENSE) and that you will follow the [Code of Conduct](CODE_OF_CONDUCT.md).

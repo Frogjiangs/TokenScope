@@ -165,7 +165,7 @@ internal static class ClaudePools
             e.Through <= latest && latest <= e.At).Select(e => e.Key).ToArray();
         var closed = evidence.Where(e => e.Kind == "window_close" && e.At >= p.Id.Reset).Select(e => e.Key).ToArray();
         return new ClaudeEndpoint(r.Key, r.FrameKey, r.At, effective, visible, value, low, high, capacity.Value,
-            factor, meter, censored, exact, r.IsActive ?? source != "S2", exact && low == capacity.Value,
+            factor, meter, censored, exact, r.IsActive == false ? percent > 0 : r.IsActive ?? source != "S2", exact && low == capacity.Value,
             false, water, closed) { Revision = r.Revision };
     }
 
@@ -201,7 +201,8 @@ internal static class ClaudePools
         }
         if (applied == 0) return null;
         var sameEpoch = x.Owner?.Regime == p.Id.Regime && x.Owner.Plan == p.Id.Plan;
-        if (x.Owner?.Regime is not null && !sameEpoch) return null;
+        // A regime goes on after a login file was read in steps. What was used under another one in between is a gap, not nothing.
+        if (x.Owner?.Regime is not null && !sameEpoch && (x.At <= p.Frames[0].Fact.At || x.At >= p.Last.Fact.At)) return null;
         var route = x.Owner is null ? "unattributed" : !sameEpoch ? "unverified_epoch" :
             applied == paths.Length ? "plan" : x.Payment == "unknown_route" ? "unknown_route" : "route_conflict";
         return new ClaudeDebit(x.Key, x.At, x.Raw.RecordedAt!.Value, x.Visible, x.Raw.ChargeRevision,
@@ -423,7 +424,7 @@ internal static class ClaudePools
         var current = frames.LastOrDefault(x => x.Key == last.Key);
         var phase = snap.T >= id.Reset ? "reset_pending" :
             snap.T - (last.Latest ?? last.At) > TimeSpan.FromMinutes(15) ? "stale" :
-            last.IsActive == false || current is not { Active: true } || id.Scope is not null && id.Members.Length == 0
+            current is not { Active: true } || id.Scope is not null && id.Members.Length == 0
                 ? "no_window" : current.Exhausted ? "exhausted" : "active";
         var (pairs, excluded) = Pair(frames, db, gaps, starts.Skip(1).Select(x => x.From).ToArray());
         var scale = Scale(pairs);

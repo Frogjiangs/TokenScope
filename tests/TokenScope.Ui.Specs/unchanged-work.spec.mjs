@@ -125,7 +125,7 @@ async function overview(t) {
   const orchestrator = loader.createVariantOrchestrator({ document, store: feed.store, shell: {}, api: null,
     heroApi: async () => { seen.asked++; return { openai: { models: [] }, anthropic: { accounts: [] }, google: { windows: [] } }; },
     config: loader.parseVariantConfig("?variant=v2&mix=hero:v4,quota:v3,flow:v3&preview=0"),
-    accountLabels: { school: "学校", personal: "个人" },
+    accountLabels: { school: "机构", personal: "个人" },
     format: { localZone: () => "Etc/UTC", number: String, formatTokens: String, modelSeries: () => "model-1", windowLabel: () => "7 天" },
     importModule: async name => name === "./shared-cards-ui.js" ? cards
       : name === "./shared-charts-ui.js" ? { createSyncCrosshairBus: () => ({}) }

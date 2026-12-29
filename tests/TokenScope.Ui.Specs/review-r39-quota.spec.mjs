@@ -95,12 +95,12 @@ function page() {
   };
 }
 const stamp = at => new Date(at).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
-const kept = ["近期满额用量", "30.78 亿", "近 6 个触顶周期 · 入账中位数"];
+const kept = ["近期满额用量", "30.78 亿", "最近 6 次用满一轮，取中间值"];
 function opened(used = 54) {
   const h = page();
   h.live(h.reading(used));
   h.bill(used);
-  assert.deepEqual(h.used, ["本周期已用", used.toFixed(1) + "%", "7 天周期 · 42 个读数"]);
+  assert.deepEqual(h.used, ["本周期已用", used.toFixed(1) + "%", "7 天额度 · 42 个读数"]);
   assert.deepEqual(h.cycles, kept);
   return h;
 }

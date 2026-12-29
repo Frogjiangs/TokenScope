@@ -10,9 +10,25 @@ using TokenScope.Core.Monitoring;
 using TokenScope.Core.Parsing;
 using TokenScope.Core.Storage;
 
-var specs = new List<(string Name, Func<Task> Run)>
+var allSpecs = new List<(string Name, Func<Task> Run)>
 {
     ("History replay skips covered session writes without suppressing changes", CollectorAccuracySpecs.HistorySkipsCoveredSessionWritesAsync),
+    ("r46-p2: CodexCollector live append deduplicates continuity reads while preserving tamper detection", R46P2CodexIoSpecs.CodexCollectorAppendDeduplicatesAndDetectsTamperAsync),
+    ("r46-p2: CodexCollector rejects a block 0 rewrite at 500000 plus append", () => R46P2CodexIoSpecs.CollectorBlockZeroRewriteAsync(duringRead: false)),
+    ("r46-p2: CodexCollector rejects a block 0 rewrite at 500000 during read", () => R46P2CodexIoSpecs.CollectorBlockZeroRewriteAsync(duringRead: true)),
+    ("r46-p2: CodexCollector rejects a trailing-block rewrite before the 64 KiB tail window during read", R46P2CodexIoSpecs.CollectorTrailingBlockRewriteDuringReadAsync),
+    ("r46-p2: CodexCollector rejects an aligned complete trailing-block rewrite during read", R46P2CodexIoSpecs.CollectorAlignedTrailingBlockRewriteDuringReadAsync),
+    ("r46-p2: CodexCollector rebases after an incomplete tail shrinks above the committed offset", R46P2CodexIoSpecs.CollectorIncompleteTailShrinksAsync),
+    ("r46-p2: CodexRateLimitObservationCollector verifies block 0 on a cached append", R46P2CodexIoSpecs.RateLimitCollectorAppendDeduplicatesAndDetectsTamperAsync),
+    ("r46-p2: rate-limit proof rejects a block 0 rewrite at 500000 during read", R46P2CodexIoSpecs.RateLimitPostReadRewriteAsync),
+    ("r46-p2: rate-limit proof rejects a trailing-block rewrite before the 64 KiB tail window during read", R46P2CodexIoSpecs.RateLimitPostReadTailRewriteAsync),
+    ("r46-p2: rate-limit proof rejects an aligned complete trailing-block rewrite during read", R46P2CodexIoSpecs.RateLimitPostReadAlignedTailRewriteAsync),
+    ("r46-p2: ActivePrefixRead shares VerifiedPrefixCache across history and quota-history and invalidates on mutation", R46P2CodexIoSpecs.SharedVerifiedPrefixCacheAcrossLanesAndMutationInvalidationAsync),
+    ("r46-p2: ActiveSampleLookupSql uses token_ordinal partial covering index with identical results", R46P2CodexIoSpecs.ActiveSampleLookupUsesOrdinalIndexAsync),
+    ("r46-p2: v12 preflight precedes the optional ordinal index lock and retries after contention", R46P2CodexIoSpecs.OrdinalIndexDefersOnBusyAsync),
+    ("r46-p2: CodexResponseLedgerService reuses in-memory checkpoints across zero-change full sweeps", R46P2CodexIoSpecs.ResponseLedgerZeroChangeShortCircuitAsync),
+    ("r46-p2: CodexSpeedMonitor skips resorting on zero-change ticks and rebuilds on change or expiry", R46P2CodexIoSpecs.SpeedMonitorZeroChangeShortCircuitAsync),
+    ("r46-p2: CodexQuotaHistoryBackfill skips unchanged zero-progress diagnostic writes", R46P2CodexIoSpecs.QuotaHistoryZeroChangeDiagnosticShortCircuitAsync),
     ("Codex speed counts timed responses and follows live appends once", CodexSpeedSpecs.RunAsync),
     ("Codex speed tiering reads existing files on the first full scan", CodexSpeedSpecs.ColdTieringFirstScanAsync),
     ("Codex speed tiering discovers a new file only on the next full scan", CodexSpeedSpecs.ColdTieringNewFileAsync),
@@ -29,8 +45,11 @@ var specs = new List<(string Name, Func<Task> Run)>
     ("WS-F reliability: sampling cadence, fresh summary, runway fast path, oversized records, gap journal, startup receipt, source inventory", WsfReliabilitySpecs.RunAllAsync),
     ("Rollout reader streams .jsonl and .jsonl.zst lines with offsets and oversized reports", RolloutLineReaderSpecs.RunAllAsync),
     ("Codex rate-limit observations keep two-layer identity, exact credits and append-only account links", RateLimitObservationSpecs.RunAllAsync),
+    ("Codex rate-limit active-link revoke checks never scan links after ANALYZE with zero revokes", RateLimitRevokePlanSpecs.RunAsync),
     ("Codex quota history owners verify each official poll before minute selection", QuotaHistoryOwnerSpecs.RunAsync),
     ("Codex quota history owners require independent reset evidence before sampling", QuotaHistoryOwnerSpecs.ResetsAsync),
+    ("Codex quota history owners cache warm resolutions by watermark and invalidate immediately", QuotaHistoryOwnersCacheSpecs.RunAsync),
+    ("Dashboard idle release keeps SQLite connection pool warm and StopAsync clears it", DashboardIdlePoolRetentionSpecs.RunAsync),
     ("Codex quota poll evidence cannot claim another tick in the same millisecond", QuotaPollEvidenceSpecs.DifferentTicksAsync),
     ("Codex quota poll evidence covers only windows written at the same tick", QuotaPollEvidenceSpecs.SameTickAsync),
     ("Codex quota poll evidence preserves verified owners across retries and offsets", QuotaPollEvidenceSpecs.VerifiedAsync),
@@ -84,6 +103,11 @@ var specs = new List<(string Name, Func<Task> Run)>
     ("Codex early reset: the window names the reading that waits", CodexEarlyResetSpecs.WaitingIsNamedAsync),
     ("Codex early reset: a reading from before it contradicts nothing", CodexEarlyResetSpecs.OtherSourceAsync),
     ("Codex early reset: readings an older rule left waiting recover", CodexEarlyResetSpecs.StuckReadingsAsync),
+    ("Codex quota sources: what was used between two readings is no contradiction", CodexQuotaSourcesSpecs.RiseAsync),
+    ("Codex quota sources: a rise is one account's own, never two accounts'", CodexQuotaSourcesSpecs.AccountsAsync),
+    ("Codex quota sources: a limit that is overdrawn is a limit that is used up", CodexQuotaSourcesSpecs.OverdrawnAsync),
+    ("Codex quota sources: finding them takes no longer in a big ledger", CodexQuotaSourcesSpecs.ManyReadingsAsync),
+    ("Codex quota history: a poll without a series does not cut the line of its own login", QuotaHistorySeriesBreakSpecs.RunAsync),
     ("workline D official-account, rate-card, process, and OTel contracts", WorklineDContractSpecs.RunAllAsync),
     ("Codex optional telemetry drift preserves valid token totals", OptionalTelemetryDriftPreservesTotalsAsync),
     ("Codex invalid timestamps fail closed", InvalidTimestampFailsClosedAsync),
@@ -111,6 +135,20 @@ var specs = new List<(string Name, Func<Task> Run)>
         VisibleTaskActivityAccountingAsync),
     ("Startup diagnostics use atomic conditional replacement", SourceDiagnosticConditionalWriteSpecs.RunAllAsync),
     ("Collector checkpoint and continuity marker publish atomically", CollectorStateAtomicitySpecs.RunAllAsync),
+    ("Ledger writes: one quota poll is one transaction", LedgerWriteSpecs.PollIsOneTransactionAsync),
+    ("Ledger writes: a power cut leaves a whole quota poll or none of it", LedgerWriteSpecs.PollSurvivesAPowerCutWholeAsync),
+    ("Ledger writes: refused rate-limit evidence never costs a quota reading", LedgerWriteSpecs.PollFailuresStayApartAsync),
+    ("Ledger writes: quota savepoint failures preserve storage errors for backoff", LedgerWriteSpecs.PollPreservesStorageFailureAsync),
+    ("Ledger writes: quota savepoints are released after refusal and success", LedgerWriteSpecs.PollReleasesSavepointAsync),
+    ("Ledger writes: the main ledger flushes every commit", LedgerWriteSpecs.MainLedgerFlushesEveryCommitAsync),
+    ("Ledger writes: the Claude ledger flushes every commit", LedgerWriteSpecs.ClaudeLedgerFlushesEveryCommitAsync),
+    ("Ledger writes: the runtime journal does not flush every entry", LedgerWriteSpecs.RuntimeJournalDoesNotFlushEveryEntryAsync),
+    ("Source positions wait while new rows are stored at once", SourceProgressSpecs.NewRowsAreNeverLateAsync),
+    ("Source positions that wait to be stored survive a power cut at any moment", SourceProgressSpecs.PowerCutAtAnyMomentAsync),
+    ("Source positions of one lane and file are stored together or not at all", SourceProgressSpecs.PositionsStayPairedAsync),
+    ("Source positions survive equal markers and failed publications", SourceProgressSpecs.RollbacksKeepWaitingPositionsAsync),
+    ("Source positions are announced before the next writer validates them", SourceProgressSpecs.WritersWaitForAnnouncementAsync),
+    ("Source positions of a quiet source are stored in time", SourceProgressSpecs.QuietSourcesAreStoredInTimeAsync),
     ("Historical metadata-only shells are hidden reversibly without changing metrics",
         HistoricalGhostVisibilityAsync),
     ("Source lifecycle refreshes avoid unchanged database write amplification",
@@ -127,6 +165,8 @@ var specs = new List<(string Name, Func<Task> Run)>
     ("Shared reader advances safely across oversized lines", SharedReaderSkipsOversizedLineAsync),
     ("Codex process samples are shared across simultaneous views", ProcessSamplesAreCoalescedAsync),
     ("desktop launch options reject ambiguous CLI and map IPC commands", AppLaunchOptionsAreStrictAsync),
+    ("single-instance IPC detaches from UI sync context and disposes without deadlock", SingleInstanceIpcSpecs.DisposeUnderBlockedSyncContextDoesNotDeadlockAsync),
+    ("single-instance IPC delivers commands off UI sync context and cancels partial line without deadlock", SingleInstanceIpcSpecs.CommandDeliveryAndPartialLineCancelOffUiSyncContextAsync),
     ("fixture launch requires isolation and preserves the normal source contract", FixtureSourcesSpecs.LaunchAndDefaultPathsAsync),
     ("fixture source resolution denies external T3 homes and prevents ledger reuse across roots", FixtureSourcesSpecs.ConfinesSourcesAsync),
     ("fixture history replays only provenance-tracked decoded copies and preserves ordinary backfill", FixtureSourcesSpecs.DecodedHistoryProvenanceAsync),
@@ -227,25 +267,22 @@ var specs = new List<(string Name, Func<Task> Run)>
     ,("Truncated trusted sources stay unknown after later appends", CollectorAccuracySpecs.TruncatedTrustedSourceStaysUnknownAfterAppendAsync)
     ,("Collector fails closed after large same-length middle rewrites", CollectorAccuracySpecs.LargeMiddleRewriteFailsClosedAsync)
     ,("Legacy continuity reuse avoids full-file migration and upgrades on append", CollectorAccuracySpecs.LegacyContinuityReuseDefersUpgradeUntilAppendAsync)
+    ,("R46 P6 TelemetryIngestor evicts cold rollout states and resurrects appended lines equivalently", R46P6MemoryAndProcessSpecs.TelemetryIngestorColdEvictionAndResurrectionEquivalenceAsync)
+    ,("R46 P6 TelemetryIngestor reconstruction retries after cancellation or transient SQLite failure and honors head-tail boundaries", R46P6MemoryAndProcessSpecs.TelemetryIngestorReconstructionRetryAndBoundarySpecsAsync)
+    ,("R46 P6 CodexProcessMonitor excludes self app-server children without false-killing real Codex", R46P6MemoryAndProcessSpecs.ProcessMonitorExcludesSelfAppServerWithoutFalseKillsAsync)
+    ,("Cross-harness orthogonal model, v12 sidecar tables, and 4-tier dedup", HarnessCoreAndDedupSpecs.RunAllAsync)
+    ,("Cross-harness PR2: probe-first discovery keeps zero cost when uninstalled", HarnessDiscoveryAndWslSpecs.DiscoveryZeroCostAndProbeFirstAsync)
+    ,("Cross-harness PR2: WSL2 resolver enforces registry allowlist and backoff", HarnessDiscoveryAndWslSpecs.WslResolverSecurityAndBackoffAsync)
+    ,("Cross-harness PR2: path security gates and WSL root discovery", HarnessDiscoveryAndWslSpecs.PathGatesAndRootDiscoveryAsync)
+    ,("Cross-harness PR2: OpenCode standalone SQLite and Gemini CLI collectors", LocalHarnessCollectorsSpecs.OpenCodeAndGeminiAsync)
+    ,("Cross-harness PR2: Cline/Roo streaming and Cursor state.vscdb collectors", LocalHarnessCollectorsSpecs.ClineRooAndCursorAsync)
+    ,("Cross-harness PR2: Aider, Continue, Goose, and probe-only collectors", LocalHarnessCollectorsSpecs.AiderContinueGooseAndProbesAsync)
 };
 
-var requestedFilters = args
-    .Where(static value => !string.IsNullOrWhiteSpace(value))
-    .ToArray();
-if (requestedFilters.Length > 0)
+// Apply --part=k/n after matching spec names.
+if (!SpecSelection.TrySelect(allSpecs, args, "TokenScope.Core", out var specs))
 {
-    specs = specs
-        .Where(spec => requestedFilters.Any(
-            filter => spec.Name.Contains(
-                filter,
-                StringComparison.OrdinalIgnoreCase)))
-        .ToList();
-    if (specs.Count == 0)
-    {
-        Console.Error.WriteLine(
-            "No TokenScope.Core spec matched the requested filter.");
-        return 2;
-    }
+    return 2;
 }
 
 var failures = new List<string>();
@@ -697,18 +734,24 @@ static async Task Version2SourceContinuityFingerprintAsync()
 
 static async Task ProjectIdentityResolutionAsync()
 {
+    var alpha = FixturePath.Rooted("Repos", "Alpha");
     var equivalentPaths = new[]
     {
-        @"C:\Repos\Alpha\",
-        "c:/repos/alpha",
-        @"C:\Repos\Alpha\."
+        alpha + Path.DirectorySeparatorChar,
+        FixturePath.Respelled(alpha),
+        Path.Combine(alpha, ".")
     };
     var equivalent = equivalentPaths
         .Select(path => ProjectIdentityResolver.Resolve(path, "session-equivalent", "Alpha"))
         .ToArray();
     Expect(
         equivalent.Select(item => item.ProjectId).Distinct(StringComparer.Ordinal).Count() == 1,
-        "Equivalent Windows path spellings produced different project IDs.");
+        "Equivalent path spellings produced different project IDs.");
+    Expect(
+        OperatingSystem.IsWindows()
+        == (ProjectIdentityResolver.Resolve(alpha.ToLowerInvariant(), "session-equivalent", "Alpha").ProjectId
+            == equivalent[0].ProjectId),
+        "Case has to join two spellings on Windows, and only there.");
     Expect(
         equivalent[0].ProjectId.StartsWith("p1:", StringComparison.Ordinal)
         && !equivalent[0].ProjectId.Contains("repos", StringComparison.OrdinalIgnoreCase)
@@ -722,11 +765,11 @@ static async Task ProjectIdentityResolutionAsync()
         "An ordinary path did not retain its display name and honest provenance.");
 
     var sameLeafA = ProjectIdentityResolver.Resolve(
-        @"C:\Team-A\shared",
+        FixturePath.Rooted("Team-A", "shared"),
         "session-team-a",
         "shared");
     var sameLeafB = ProjectIdentityResolver.Resolve(
-        @"D:\Team-B\shared",
+        FixturePath.Rooted("Team-B", "shared"),
         "session-team-b",
         "shared");
     Expect(
@@ -734,19 +777,19 @@ static async Task ProjectIdentityResolutionAsync()
         "Projects with the same leaf under different roots were merged.");
 
     var genericLeaf = ProjectIdentityResolver.Resolve(
-        @"C:\Work\Meaningful\code",
+        FixturePath.Rooted("Work", "Meaningful", "code"),
         "session-generic",
         "code");
     var opaqueLeaf = ProjectIdentityResolver.Resolve(
-        @"C:\Work\Meaningful\00000000-0000-4000-8000-00000000f001",
+        FixturePath.Rooted("Work", "Meaningful", "00000000-0000-4000-8000-00000000f001"),
         "session-opaque");
     var meaningfulRoot = ProjectIdentityResolver.Resolve(
-        @"C:\Work\Meaningful",
+        FixturePath.Rooted("Work", "Meaningful"),
         "session-meaningful");
     var anonymousLeaf = ProjectIdentityResolver.Resolve(
-        @"C:\Work\Meaningful\anonymous",
+        FixturePath.Rooted("Work", "Meaningful", "anonymous"),
         "session-anonymous",
-        @"C:\Work\Meaningful\anonymous");
+        FixturePath.Rooted("Work", "Meaningful", "anonymous"));
     Expect(
         genericLeaf.DisplayName == "Meaningful"
         && opaqueLeaf.DisplayName == "Meaningful"
@@ -932,6 +975,34 @@ static async Task ProjectIdentityResolutionAsync()
             && stillCached.Source == ProjectIdentityResolver.ObservedCwdSource
             && afterGit.Source == ProjectIdentityResolver.GitWorktreeSource,
             "A negative project cache could not be explicitly refreshed after .git appeared.");
+
+        // The paths of one query ask each folder once, and say what they say alone.
+        var shared = Path.Combine(gitFixture, "shared-parents");
+        var paths = new[] { "a", "a/b", "a/b/c", "a/b/d", "e/f", "e/g", "e/g/h", "with-manifest/x", "with-manifest/x/y" }
+            .Select(name => Path.Combine(shared, name.Replace('/', Path.DirectorySeparatorChar)))
+            .ToArray();
+        foreach (var path in paths) Directory.CreateDirectory(path);
+        File.WriteAllText(Path.Combine(shared, "with-manifest", "package.json"), "{}");
+        ProjectIdentity[] ResolveAll(ProjectIdentityResolver.FolderLookups? folders)
+        {
+            foreach (var path in paths) ProjectIdentityResolver.InvalidateCache(path);
+            return paths.Select(path => ProjectIdentityResolver.Resolve(path, "session-shared", null, folders)).ToArray();
+        }
+        var folders = new ProjectIdentityResolver.FolderLookups();
+        var alone = ResolveAll(null);
+        Expect(
+            ResolveAll(folders).SequenceEqual(alone)
+            && alone.Count(static project => project.Source == ProjectIdentityResolver.ProjectManifestSource) == 2,
+            "A query that asks each folder once named another project.");
+        var above = 0;
+        for (var folder = shared; folder is not null; folder = Path.GetDirectoryName(folder)) above++;
+        Expect(
+            folders.Asked >= 11 && folders.Asked <= 11 + above,
+            $"The paths of one query asked {folders.Asked} times; there are {11 + above} folders.");
+        File.WriteAllText(Path.Combine(shared, "e", "go.mod"), "module late");
+        Expect(
+            ResolveAll(new()).Count(static project => project.Source == ProjectIdentityResolver.ProjectManifestSource) == 5,
+            "The next query did not see a new project file above its paths.");
 
         var genericGitRootA = Path.Combine(gitFixture, "generic-a", "code");
         var genericGitRootB = Path.Combine(gitFixture, "generic-b", "code");
@@ -2092,9 +2163,9 @@ static async Task ProjectPathEvidenceOrderingAsync()
         await IngestMetadataAsync(
             ingestor,
             sourcePath,
-            TurnContextLine("2026-07-26T02:10:00Z", @"C:\turn-context-newer"));
+            TurnContextLine("2026-07-26T02:10:00Z", FixturePath.Rooted("turn-context-newer")));
         Expect(
-            ingestor.GetSessionSnapshot(sourcePath)?.ProjectPath == @"C:\turn-context-newer",
+            ingestor.GetSessionSnapshot(sourcePath)?.ProjectPath == FixturePath.Rooted("turn-context-newer"),
             "Initial turn_context cwd was not retained.");
 
         await IngestMetadataAsync(
@@ -2103,24 +2174,24 @@ static async Task ProjectPathEvidenceOrderingAsync()
             SessionMetaLine(
                 "2026-07-26T02:00:00Z",
                 sessionId,
-                @"C:\canonical-session"));
+                FixturePath.Rooted("canonical-session")));
         Expect(
-            ingestor.GetSessionSnapshot(sourcePath)?.ProjectPath == @"C:\canonical-session",
+            ingestor.GetSessionSnapshot(sourcePath)?.ProjectPath == FixturePath.Rooted("canonical-session"),
             "Canonical session_meta did not override a newer lower-rank turn_context.");
 
         await IngestMetadataAsync(
             ingestor,
             sourcePath,
-            TurnContextLine("2026-07-26T03:00:00Z", @"C:\late-turn-context"));
+            TurnContextLine("2026-07-26T03:00:00Z", FixturePath.Rooted("late-turn-context")));
         await IngestMetadataAsync(
             ingestor,
             sourcePath,
             SessionMetaLine(
                 "2026-07-26T01:00:00Z",
                 sessionId,
-                @"C:\older-session-meta"));
+                FixturePath.Rooted("older-session-meta")));
         Expect(
-            ingestor.GetSessionSnapshot(sourcePath)?.ProjectPath == @"C:\canonical-session",
+            ingestor.GetSessionSnapshot(sourcePath)?.ProjectPath == FixturePath.Rooted("canonical-session"),
             "A lower-rank or older same-rank observation rewrote the canonical cwd.");
 
         await IngestMetadataAsync(
@@ -2129,9 +2200,9 @@ static async Task ProjectPathEvidenceOrderingAsync()
             SessionMetaLine(
                 "2026-07-26T04:00:00Z",
                 sessionId,
-                @"C:\newer-session-meta"));
+                FixturePath.Rooted("newer-session-meta")));
         Expect(
-            ingestor.GetSessionSnapshot(sourcePath)?.ProjectPath == @"C:\newer-session-meta",
+            ingestor.GetSessionSnapshot(sourcePath)?.ProjectPath == FixturePath.Rooted("newer-session-meta"),
             "A newer same-rank canonical cwd was not retained.");
         var storedSession = (await repository.GetSessionsAsync(10))
             .Single(item => item.SessionId == sessionId);
@@ -2139,7 +2210,7 @@ static async Task ProjectPathEvidenceOrderingAsync()
             storedSession.Project?.ProjectId.StartsWith("p1:", StringComparison.Ordinal) == true
             && storedSession.Project.DisplayName == "newer-session-meta"
             && storedSession.ProjectName == storedSession.Project.DisplayName
-            && storedSession.ProjectPath == @"C:\newer-session-meta",
+            && storedSession.ProjectPath == FixturePath.Rooted("newer-session-meta"),
             "Session reads did not attach the unified project identity while retaining path detail.");
 
         const string tieA = "20000000-0000-0000-0000-000000000001";
@@ -2148,8 +2219,8 @@ static async Task ProjectPathEvidenceOrderingAsync()
         var tieSourceB = $"rollout-2026-07-26T02-00-00-{tieB}.jsonl";
         foreach (var item in new[]
                  {
-                     (Source: tieSourceA, Session: tieA, First: @"C:\tie-a", Second: @"C:\tie-z"),
-                     (Source: tieSourceB, Session: tieB, First: @"C:\tie-z", Second: @"C:\tie-a")
+                     (Source: tieSourceA, Session: tieA, First: FixturePath.Rooted("tie-a"), Second: FixturePath.Rooted("tie-z")),
+                     (Source: tieSourceB, Session: tieB, First: FixturePath.Rooted("tie-z"), Second: FixturePath.Rooted("tie-a"))
                  })
         {
             await IngestMetadataAsync(
@@ -2161,7 +2232,7 @@ static async Task ProjectPathEvidenceOrderingAsync()
                 item.Source,
                 SessionMetaLine("2026-07-26T05:00:00Z", item.Session, item.Second));
             Expect(
-                ingestor.GetSessionSnapshot(item.Source)?.ProjectPath == @"C:\tie-z",
+                ingestor.GetSessionSnapshot(item.Source)?.ProjectPath == FixturePath.Rooted("tie-z"),
                 "Equal-time project path tie-breaking depended on ingestion order.");
         }
     }
@@ -2192,11 +2263,11 @@ static async Task ForkBootstrapRejectsParentProjectAsync()
         await IngestMetadataAsync(
             ingestor,
             sourcePath,
-            SessionMetaLine("2026-07-26T02:00:00Z", parentId, @"C:\parent-project"));
+            SessionMetaLine("2026-07-26T02:00:00Z", parentId, FixturePath.Rooted("parent-project")));
         await IngestMetadataAsync(
             ingestor,
             sourcePath,
-            TurnContextLine("2026-07-26T02:01:00Z", @"C:\parent-project"));
+            TurnContextLine("2026-07-26T02:01:00Z", FixturePath.Rooted("parent-project")));
         var awaitingCanonical = ingestor.GetSessionSnapshot(sourcePath);
         Expect(
             awaitingCanonical is not null
@@ -2209,10 +2280,10 @@ static async Task ForkBootstrapRejectsParentProjectAsync()
         await IngestMetadataAsync(
             ingestor,
             sourcePath,
-            SessionMetaLine("2026-07-26T02:02:00Z", childId, @"C:\child-project"));
+            SessionMetaLine("2026-07-26T02:02:00Z", childId, FixturePath.Rooted("child-project")));
         var canonical = ingestor.GetSessionSnapshot(sourcePath);
         Expect(
-            canonical?.ProjectPath == @"C:\child-project"
+            canonical?.ProjectPath == FixturePath.Rooted("child-project")
             && canonical.Project?.DisplayName == "child-project",
             "The canonical child cwd was not accepted after copied fork metadata.");
     }
@@ -2236,7 +2307,7 @@ static async Task ForkProjectInheritanceIsPathSafeAsync()
         await repository.InitializeAsync();
         var ingestor = new TelemetryIngestor(new CodexEventParser(), repository);
         const string parentId = "31000000-0000-0000-0000-000000000001";
-        const string parentProject = @"C:\workspace\focused-project";
+        var parentProject = FixturePath.Rooted("workspace", "focused-project");
         var timestamp = DateTimeOffset.Parse("2026-07-26T02:00:00Z");
         await repository.UpsertSessionAsync(
             new SessionSnapshot
@@ -2258,7 +2329,7 @@ static async Task ForkProjectInheritanceIsPathSafeAsync()
                 timestamp.AddSeconds(1),
                 childId,
                 parentId,
-                @"C:\workspace"));
+                FixturePath.Rooted("workspace")));
         Expect(
             ingestor.GetSessionSnapshot(childSource)?.ProjectPath == parentProject,
             "A direct child did not inherit its parent's more specific descendant project path.");
@@ -2273,13 +2344,13 @@ static async Task ForkProjectInheritanceIsPathSafeAsync()
                 timestamp.AddSeconds(2),
                 grandchildId,
                 childId,
-                @"C:\workspace"));
+                FixturePath.Rooted("workspace")));
         Expect(
             ingestor.GetSessionSnapshot(grandchildSource)?.ProjectPath == parentProject,
             "The inherited specific project path did not propagate across another fork level.");
 
         const string neighborId = "31000000-0000-0000-0000-000000000004";
-        const string neighborProject = @"C:\workspace-neighbor";
+        var neighborProject = FixturePath.Rooted("workspace-neighbor");
         var neighborSource =
             $"rollout-2026-07-26T02-00-03-{neighborId}.jsonl";
         await IngestMetadataAsync(
@@ -2295,7 +2366,7 @@ static async Task ForkProjectInheritanceIsPathSafeAsync()
             "A neighboring child path was incorrectly replaced by the parent's project path.");
 
         const string specificChildId = "31000000-0000-0000-0000-000000000005";
-        const string specificChildProject = @"C:\workspace\focused-project\src";
+        var specificChildProject = FixturePath.Rooted("workspace", "focused-project", "src");
         var specificChildSource =
             $"rollout-2026-07-26T02-00-04-{specificChildId}.jsonl";
         await IngestMetadataAsync(
@@ -3044,8 +3115,8 @@ static async Task RealSubAgentMetadataPersistsAsync()
 static async Task ToolWorkdirOverridesBroadSessionCwdAsync()
 {
     const string sessionId = "20000000-0000-0000-0000-000000000010";
-    const string broadCwd = @"C:\workspace";
-    const string explicitWorkdir = @"C:\workspace\focused-project";
+    var broadCwd = FixturePath.Rooted("workspace");
+    var explicitWorkdir = FixturePath.Rooted("workspace", "focused-project");
     var timestamp = DateTimeOffset.UtcNow;
     var arguments = System.Text.Json.JsonSerializer.Serialize(
         new { cmd = "dotnet test", workdir = explicitWorkdir });
@@ -3142,13 +3213,13 @@ static async Task ToolWorkdirOverridesBroadSessionCwdAsync()
 
         await ingestor.IngestCodexLineAsync(
             sourcePath,
-            ToolWithWorkdir(timestamp.AddMilliseconds(2), "call-temp", @"C:\Temp"),
+            ToolWithWorkdir(timestamp.AddMilliseconds(2), "call-temp", FixturePath.Rooted("Temp")),
             includeContent: false,
             treatTokenAsBaseline: false,
             coverage: "live_exact");
         await ingestor.IngestCodexLineAsync(
             sourcePath,
-            ToolWithWorkdir(timestamp.AddMilliseconds(3), "call-prefix-collision", @"C:\workspace2"),
+            ToolWithWorkdir(timestamp.AddMilliseconds(3), "call-prefix-collision", FixturePath.Rooted("workspace2")),
             includeContent: false,
             treatTokenAsBaseline: false,
             coverage: "live_exact");
@@ -3188,10 +3259,10 @@ static async Task ToolWorkdirOverridesBroadSessionCwdAsync()
             toolPaths["call-workdir"] == explicitWorkdir,
             "Focused tool event kept the broad session cwd.");
         Expect(
-            toolPaths["call-temp"] == @"C:\Temp",
+            toolPaths["call-temp"] == FixturePath.Rooted("Temp"),
             "Temporary tool workdir was not preserved on its own event.");
         Expect(
-            toolPaths["call-prefix-collision"] == @"C:\workspace2",
+            toolPaths["call-prefix-collision"] == FixturePath.Rooted("workspace2"),
             "A sibling path sharing only a string prefix was not preserved per event.");
     }
     finally
@@ -5104,4 +5175,16 @@ static void Expect(bool condition, string message)
     {
         throw new InvalidOperationException(message);
     }
+}
+
+internal static class FixturePath
+{
+    // Absolute on every system: C:\workspace\a on Windows, /workspace/a elsewhere. Only the words count, nothing is created there.
+    // Not below the temporary folder: a .git in one of the folders above it would change the project.
+    internal static string Rooted(params string[] parts) =>
+        Path.Combine([Path.GetPathRoot(Path.GetTempPath())!, .. parts]);
+
+    // The same folder as another program may write it: c:/workspace/a on Windows. Elsewhere case matters: //workspace//a.
+    internal static string Respelled(string path) =>
+        OperatingSystem.IsWindows() ? path.ToLowerInvariant().Replace('\\', '/') : path.Replace("/", "//");
 }

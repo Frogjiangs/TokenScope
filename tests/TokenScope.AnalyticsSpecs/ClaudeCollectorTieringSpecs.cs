@@ -19,6 +19,7 @@ internal static class ClaudeCollectorTieringSpecs
         await FullThenHotWithinTheIntervalAsync();
         await HotAppendMatchesFullRoundAsync();
         await ColdAppendWaitsForFullRoundAsync();
+        await ColdAppendBehindOpenHandleAsync();
         await NamedColdAppendReadsInHotRoundAsync();
         await NamedNewFileForcesFullRoundAsync();
         await NameOutsideRootsIsIgnoredAsync();
@@ -132,6 +133,26 @@ internal static class ClaudeCollectorTieringSpecs
         var after = await store.GetMessagesAsync(At.AddMinutes(-1), At.AddHours(1));
         Expect(after.Count == 2 && after.Any(static row => row.MessageKey == "msg_second"),
             "cold/full: the appended cold file was not stored after the full round.");
+    });
+
+    // The listed length of an open transcript lags on NTFS; the full round must not go by it.
+    private static Task ColdAppendBehindOpenHandleAsync() => WithCollectorAsync(true, async (projects, store, collector, clock) =>
+    {
+        var path = Path.Combine(projects, "proj", "resumed.jsonl");
+        Write(path, Assistant("s1", At, "msg_first", 10, 1));
+        File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddDays(-20));
+        await StepAsync(collector, true, "held/first");
+        clock.Advance(30_000);
+        await StepAsync(collector, true, "held/second-full");
+        using var writer = new FileStream(path, FileMode.Append, FileAccess.Write,
+            FileShare.ReadWrite | FileShare.Delete, bufferSize: 0);
+        writer.Write(System.Text.Encoding.UTF8.GetBytes(Assistant("s1", At.AddMinutes(1), "msg_second", 20, 2) + "\n"));
+        var listed = new DirectoryInfo(Path.GetDirectoryName(path)!).EnumerateFiles().Single();
+        Expect(!OperatingSystem.IsWindows() || listed.Length < writer.Length,
+            "held: the fixture must show a folder entry that lags its open file.");
+        clock.Advance(30_000);
+        var (_, records) = await StepAsync(collector, true, "held/full");
+        Expect(records == 1, $"held/full: the full round did not read a transcript still held open ({records}).");
     });
 
     private static Task NamedColdAppendReadsInHotRoundAsync() => WithCollectorAsync(true, async (projects, store, collector, clock) =>

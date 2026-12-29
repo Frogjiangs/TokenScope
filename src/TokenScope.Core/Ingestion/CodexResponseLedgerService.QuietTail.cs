@@ -18,6 +18,10 @@ public sealed partial class CodexResponseLedgerService
     // Touched only by the sweeps, which _sweepGate serializes.
     private readonly Dictionary<string, QuietTail> _quietTails = new(StringComparer.OrdinalIgnoreCase);
 
+    // Files with nothing but zero bytes after the cursor, by their last read (see RolloutLineReader.IncompleteTailIsBlank).
+    // They stay unfinished and are read again when they change, but they are no gap in the coverage.
+    private readonly HashSet<string> _blankTails = new(StringComparer.OrdinalIgnoreCase);
+
     private sealed record QuietTail(SourceGeneration Generation, CodexResponseLedgerCheckpoint Checkpoint);
 
     // True only while the file is still the generation whose unterminated tail was last read in

@@ -91,18 +91,6 @@
   box-shadow: none;
 }
 
-/* Floating fallback when a view/variant hides the topbar (e.g., overlay or stale blocker) */
-.ts-lang-toggle.ts-lang-toggle--floating {
-  position: fixed;
-  top: var(--ts-lang-float-top, 12px);
-  right: 12px;
-  z-index: 10001;
-  background: color-mix(in srgb, var(--card-solid, #121920) 92%, transparent);
-  border-color: var(--line-strong);
-  box-shadow: var(--shadow, 0 12px 32px rgba(0, 0, 0, 0.28));
-  backdrop-filter: blur(16px);
-}
-
 /* Responsive parity with styles.css topbar rules */
 @media (max-width: 1000px) {
   .topbar-actions button.ts-lang-toggle {
@@ -153,5 +141,55 @@ html[data-reduce-motion="true"] .ts-lang-toggle .ts-lang-opt {
   .ts-lang-toggle,
   .ts-lang-toggle .ts-lang-opt {
     transition: none;
+  }
+}
+
+html[data-lang="en"] .identity-badge.lineage-kind {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+/* Labels that the style sheets write themselves, under the same conditions as there. */
+html[data-lang="en"] {
+  & .child-counts small::before { content: "("; }
+  & .child-counts small::after { content: ")"; }
+  & .card.data-stale:is(.metric-card,.quota-card) .card-head h2::after { content: "Stale"; }
+  & .card.data-stale:not(#analytics,.metric-card,.quota-card)::before { content: "Stale"; }
+  & .forecast-models tr:has([data-model-reading]:is(:focus,:hover)) :is(.range-reading,.plan-value)[title]::after {
+    content: "Estimate · " attr(title);
+  }
+  & .ts-chart-readout:has([data-quota-label]):has(> .ts-chart-reading:nth-child(5)) > .ts-readout-time:not(:empty)::after {
+    content: " · left";
+  }
+}
+@container (width < 720px) {
+  html[data-lang="en"] .forecast-models tbody td:last-child::before { content: "Basis · "; }
+}
+@media (max-width: 475px) {
+  html[data-lang="en"] {
+    & #ds-detail td:nth-child(3)::before { content: "New input"; }
+    & #ds-detail td:nth-child(4)::before { content: "Cache read"; }
+    & #ds-detail td:nth-child(5)::before { content: "Output"; }
+    & #ds-detail td:last-child::before { content: "Total "; }
+  }
+}
+@container (max-width: 480px) {
+  html[data-lang="en"] {
+    & [data-card-id="sessions"] tbody td:nth-child(1)::before { content: "Status"; }
+    & [data-card-id="sessions"] tbody td:nth-child(2)::before { content: "Task name"; }
+    & [data-card-id="sessions"] tbody td:nth-child(3)::before { content: "Project"; }
+    & [data-card-id="sessions"] tbody td:nth-child(4)::before { content: "Model"; }
+    & [data-card-id="sessions"] tbody td:nth-child(5)::before { content: "Tokens"; }
+    & [data-card-id="sessions"] tbody td:nth-child(6)::before { content: "Context"; }
+    & [data-card-id="sessions"] tbody td:nth-child(7)::before { content: "Last activity"; }
+    & [data-card-id="sessions"] tbody td:nth-child(8)::before { content: "Data"; }
+    & .advanced-report-table tbody td:nth-child(1)::before { content: "Period"; }
+    & .advanced-report-table tbody td:nth-child(2)::before { content: "Dimension"; }
+    & .advanced-report-table tbody td:nth-child(3)::before { content: "Input"; }
+    & .advanced-report-table tbody td:nth-child(4)::before { content: "Cached input"; }
+    & .advanced-report-table tbody td:nth-child(5)::before { content: "Output"; }
+    & .advanced-report-table tbody td:nth-child(6)::before { content: "Reasoning"; }
+    & .advanced-report-table tbody td:nth-child(7)::before { content: "Total"; }
+    & .advanced-report-table tbody td:nth-child(8)::before { content: "Coverage"; }
   }
 }

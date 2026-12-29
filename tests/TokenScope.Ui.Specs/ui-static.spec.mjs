@@ -134,7 +134,7 @@ const [
     ),
     "utf8",
   ),
-]);
+]).then(files => files.map(text => text.replace(/\r\n/g, "\n")));
 const providers = await readFile(path.join(webRoot, "providers.js"), "utf8");
 
 const specs = [
@@ -1691,7 +1691,7 @@ const specs = [
        result = {
          live: activeLayout() === balanced,
          cached: restoreAppearance() && placed[0] === balanced,
-         older: [previousBalancedLayout, legacyBalancedLayout, migratedServerLegacy]
+         older: [narrowPairLayout, previousBalancedLayout, legacyBalancedLayout, migratedServerLegacy]
            .every(layout => presentationLayout(layout) === balanced),
          custom: custom.every(layout => {
            state.settings = { ...dbDefaults, layoutProfiles: { [monitorLayoutKey()]: layout } };
@@ -1738,7 +1738,7 @@ const specs = [
     assert.match(html, /已归档与不可见活动单独汇总/);
     assert.match(
       js,
-      /function sessionSourceScopeLabel[\s\S]*active: "原始记录正在活动"[\s\S]*archived: "原始记录已归档"[\s\S]*missing: "原始记录已移出或缺失"/,
+      /function sessionSourceScopeLabel[\s\S]*active: ""[\s\S]*archived: "原始记录已归档"[\s\S]*missing: "原始记录已移出或缺失"/,
     );
     assert.match(js, /const scopeLabel = "Codex 当前可见且有正式名称的任务"/);
     assert.match(js, /第 \$\{integer\.format\(pageNumber\)\} \/ \$\{integer\.format\(pageCount\)\} 页/);
@@ -2112,7 +2112,7 @@ const specs = [
     assert.equal(context.result.subagentIsRoot, false);
     assert.equal(context.result.zeroDelta, 0);
     assert.equal(context.result.missingDelta, null);
-    assert.equal(context.result.lowConfidenceProject, "工作区 · 低置信度");
+    assert.equal(context.result.lowConfidenceProject, "按文件夹推测");
     assert.equal(context.result.unknownProject, "未归属");
     assert.equal(context.result.merged.length, 1);
     assert.equal(context.result.merged[0].derivedTitle, "保留标题");
@@ -2830,7 +2830,7 @@ const specs = [
       js,
       /function formatCompactCardInteger\(value\)[\s\S]*view === "compact" \? formatInteger\(value\) : formatTokens\(value\)/,
     );
-    assert.match(html, /data-session-sort="tokens">真实监测增量<\/button>/);
+    assert.match(html, /data-session-sort="tokens">Token 用量<\/button>/);
     assert.match(js, /const exactDelta = sessionExactDeltaTokens\(item\)/);
     assert.match(js, /const exactDeltaLabel = exactDelta == null \? "未覆盖" : formatTokens\(exactDelta\)/);
     assert.match(js, /Number\.isFinite\(item\.periodExactDeltaTokens\)/);
@@ -3252,7 +3252,7 @@ const specs = [
     v1.completedUsage = {cycles:2,medianTokens:51234567};
     paint({...sample,currentCycleReading:fresh,currentCycleUsedPercent:0});
     assert.equal(capacity.strong.textContent,"51234567");
-    assert.match(capacity.small.textContent,/2 个触顶周期/);
+    assert.match(capacity.small.textContent,/最近 2 次用满一轮/);
     live.accountKeySource=null;
     paint({...sample,currentCycleReading:fresh,currentCycleUsedPercent:0});
     assert.match(capacity.small.textContent,/账户未核对/);

@@ -152,7 +152,7 @@ internal static class CodexCapacitySpecs
             "A single quantized step was assigned a finite maximum.");
         var paired = Snapshot(input with { Calls = [Call(1) with { ChargeLatest = null }] });
         Require(paired.Capacity!.Models.Single(m => m.ModelId == Sol).FullTokens == sol.FullTokens &&
-            paired.Capacity.BasisText.Contains("条件"), "Native paired card scenario lost its conditions.");
+            paired.Capacity.BasisText.Contains("前提是"), "Native paired card scenario lost its conditions.");
         var mismatched = input with { Readings = [Read(0, 0), Read(1, 10), Read(2, 40)] };
         var same = Snapshot(mismatched with { Calls = [Call(1), Call(2)] });
         var different = Snapshot(mismatched with { Calls = [output, Call(2)] });
@@ -211,8 +211,10 @@ internal static class CodexCapacitySpecs
             && combined.Ruler.Basis == "combined_windows"
             && combined.Capacity!.BasisText.Contains("本轮 6 个百分点")
             && combined.Capacity.BasisText.Contains("上一轮 20 个百分点")
-            && !combined.Capacity.BasisText.Contains("本窗用于换算的 26"),
+            && !combined.Capacity.BasisText.Contains("26 个百分点"),
             "The combined scale must identify both cycles without adding prior usage to this window.");
+        Require(CodexCapacityMeter.Spent(0.00495m) == "0.00495" && CodexCapacityMeter.Spent(2.5m) == "2.5" && CodexCapacityMeter.Spent(13617.61499m) == "13,618",
+            "A spent amount is rounded, and never to nothing.");
         Require(Combined(4, 200_000).Ruler.Basis == "historical_window"
             && Combined(10, 500_000).Ruler.Basis == "current_window"
             && Combined(6, 1_000_000).Ruler.Basis == "current_window",
@@ -500,16 +502,16 @@ internal static class CodexCapacitySpecs
                 "An anonymous poll erased, refreshed or impersonated the verified account reading.");
         }
         foreach (var poll in new[] { extra with { Used = 91 }, extra with { Reset = Reset.AddMinutes(1) },
-            extra with { Plan = "plus" }, extra with { Break = true }, Poll(Read(18, 88)),
+            extra with { Plan = "plus" }, extra with { Break = true },
             trailing with { Used = 89 }, trailing with { Reset = Reset.AddSeconds(1) },
-            trailing with { ConfirmedReset = true }, trailing with { ClockAmbiguous = true },
-            trailing with { At = At(18), Fetched = At(18), Earliest = At(18), Latest = At(18) } })
+            trailing with { ConfirmedReset = true }, trailing with { ClockAmbiguous = true } })
         {
             var result = QuotaForecastV2Service.CalculateCapacity(input with { Readings = [.. native, poll] }, poll.At);
             Require(result.Window.AccountKeySource is null && result.Window.ObservedAt == poll.At &&
                 result.Capacity!.Models.All(m => m.FullTokens is null && m.RemainingTokens is null),
-                "A changed, unverified or expired reading inherited another frame's account capacity.");
+                "A changed or unverified reading inherited another frame's account capacity.");
         }
+        RepeatedReadingKeepsItsTime();
         var swapped = Snapshot(input with
         {
             Readings = [.. native, Read(3, 88) with { Account = "aaaabbbbcc" }]
@@ -517,6 +519,28 @@ internal static class CodexCapacitySpecs
         Require(swapped.Window.AccountKey == "aaaabbbbcc" && swapped.Window.ObservedAt == At(3) &&
             swapped.Capacity!.Models.All(m => m.FullTokens is null && m.RemainingTokens is null),
             "Identical percentages hid an actual account switch.");
+    }
+
+    // A verified reading, and unassigned ones that repeat it. It becomes old before they do. Its time does not go forward and
+    // back again, it is not called fresh because of them, and what is worked out from it is the same as without them.
+    public static void RepeatedReadingKeepsItsTime()
+    {
+        var native = new[] { Read(0, 0) with { Break = true }, Read(1, 88), Read(2, 88) };
+        var call = Call(1) with { ChargeLatest = null, Input = 59_883_314, Cached = 21_679_119, Output = 12, Tokens = 59_883_326 };
+        var bad = new List<string>();
+        foreach (var source in new[] { "codex_rollout", "codex_app_server" })
+        {
+            ForecastReading Repeat(int minute) => Read(minute, 88) with { Source = source, Account = null, HasNativeAccountId = false, Session = "copy" };
+            foreach (var now in new[] { 13, 16, 18, 26, 28, 60 })
+            {
+                var shown = QuotaForecastV2Service.CalculateCapacity(new([.. native, Repeat(8), Repeat(12)], [call], [], []), At(now));
+                var alone = QuotaForecastV2Service.CalculateCapacity(new(native, [call], [], []), At(now));
+                if (shown.Window.ObservedAt != At(2) || shown.Window.AccountKeySource != "codex_account_id" || CapacityJson(shown) != CapacityJson(alone)
+                    || shown.Capacity!.Models.All(m => m.RemainingTokens is null) != (now > 17) || (shown.Window.Freshness.State == "fresh") != (now <= 17))
+                    bad.Add($"{source}, minute {now}: read at {shown.Window.ObservedAt - At(0)}, {shown.Window.Freshness.State}, account {shown.Window.AccountKeySource ?? "unknown"}, with Tokens: {shown.Capacity!.Models.Any(m => m.RemainingTokens is not null)}");
+            }
+        }
+        Require(bad.Count == 0, string.Join(Environment.NewLine, bad));
     }
 
     private static async Task OrdinaryReaderAsync()

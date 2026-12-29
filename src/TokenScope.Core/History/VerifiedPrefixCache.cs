@@ -1,11 +1,9 @@
 namespace TokenScope.Core.History;
 
 /// <summary>
-/// Remembers, per lane and source, the last boundary whose whole prefix was proven. A later proof
-/// then hashes only from that boundary on. The first proof after the entry is older than the
-/// interval covers the whole prefix again, so an in-place rewrite of already proven bytes is noticed
-/// at the first append after that interval; a source nobody appends to is not proven again. A new
-/// process, another file identity or any mismatch starts from a whole-prefix proof.
+/// History lanes extend a whole-prefix proof until the interval expires, then recheck the prefix.
+/// Live collectors use separate caches for boundary witnesses. Their FullProofAt dates the last
+/// cache refresh, not a proof of every interior block. They verify block 0 even on cache hits.
 /// </summary>
 internal sealed class VerifiedPrefixCache(TimeSpan fullProofInterval, Func<TimeSpan>? clock = null)
 {
@@ -17,8 +15,15 @@ internal sealed class VerifiedPrefixCache(TimeSpan fullProofInterval, Func<TimeS
     private long _fullProofs;
     private long _incrementalProofs;
 
-    private sealed record Entry(string Identity, long Offset, string Fingerprint, TimeSpan FullProofAt,
-        byte[]? Witness);
+    private sealed record Entry(
+        string Identity,
+        long Offset,
+        string Fingerprint,
+        TimeSpan FullProofAt,
+        byte[]? Witness,
+        long? ObservedLength,
+        long? LastWriteTicks,
+        long? ChangeTimeTicks);
 
     internal long FullProofs => Interlocked.Read(ref _fullProofs);
     internal long IncrementalProofs => Interlocked.Read(ref _incrementalProofs);
@@ -35,7 +40,70 @@ internal sealed class VerifiedPrefixCache(TimeSpan fullProofInterval, Func<TimeS
                 var age = _clock() - entry.FullProofAt;
                 if (age >= TimeSpan.Zero && age < fullProofInterval)
                 {
-                    prior = new(entry.Offset, entry.Fingerprint, entry.FullProofAt, entry.Witness);
+                    prior = new(
+                        entry.Offset,
+                        entry.Fingerprint,
+                        entry.FullProofAt,
+                        entry.Witness,
+                        entry.ObservedLength,
+                        entry.LastWriteTicks,
+                        entry.ChangeTimeTicks);
+                    return true;
+                }
+            }
+
+            prior = default;
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// False when nothing is remembered, the identity differs, the whole-prefix proof is due,
+    /// the file shrank, or its mtime/change time moved without growing (same-length in-place edit).
+    /// </summary>
+    internal bool TryGet(
+        string key,
+        string identity,
+        long observedLength,
+        long lastWriteTicks,
+        long? changeTimeTicks,
+        out VerifiedPrefix prior)
+    {
+        lock (_sync)
+        {
+            if (_entries.TryGetValue(key, out var entry)
+                && string.Equals(entry.Identity, identity, StringComparison.Ordinal))
+            {
+                var age = _clock() - entry.FullProofAt;
+                if (age >= TimeSpan.Zero && age < fullProofInterval)
+                {
+                    if (entry.ObservedLength is { } prevLen)
+                    {
+                        if (observedLength < prevLen)
+                        {
+                            prior = default;
+                            return false;
+                        }
+
+                        if (observedLength == prevLen
+                            && ((entry.LastWriteTicks is { } prevWrite && lastWriteTicks != prevWrite)
+                                || (entry.ChangeTimeTicks is { } prevChange
+                                    && changeTimeTicks is { } curChange
+                                    && curChange != prevChange)))
+                        {
+                            prior = default;
+                            return false;
+                        }
+                    }
+
+                    prior = new(
+                        entry.Offset,
+                        entry.Fingerprint,
+                        entry.FullProofAt,
+                        entry.Witness,
+                        entry.ObservedLength,
+                        entry.LastWriteTicks,
+                        entry.ChangeTimeTicks);
                     return true;
                 }
             }
@@ -56,7 +124,20 @@ internal sealed class VerifiedPrefixCache(TimeSpan fullProofInterval, Func<TimeS
     /// <param name="witness">Hash of the bytes just before the boundary, checked again before extending.</param>
     /// <param name="fullProofAt">The time of the whole-prefix proof this one extends; null when this is one.</param>
     internal void Record(string key, string identity, long offset, string fingerprint, byte[]? witness,
-        TimeSpan? fullProofAt)
+        TimeSpan? fullProofAt) =>
+        Record(key, identity, offset, fingerprint, witness, fullProofAt,
+            observedLength: null, lastWriteTicks: null, changeTimeTicks: null);
+
+    internal void Record(
+        string key,
+        string identity,
+        long offset,
+        string fingerprint,
+        byte[]? witness,
+        TimeSpan? fullProofAt,
+        long? observedLength,
+        long? lastWriteTicks,
+        long? changeTimeTicks)
     {
         lock (_sync)
         {
@@ -65,7 +146,15 @@ internal sealed class VerifiedPrefixCache(TimeSpan fullProofInterval, Func<TimeS
                 _entries.Remove(_entries.MinBy(static pair => pair.Value.FullProofAt).Key);
             }
 
-            _entries[key] = new(identity, offset, fingerprint, fullProofAt ?? _clock(), witness);
+            _entries[key] = new(
+                identity,
+                offset,
+                fingerprint,
+                fullProofAt ?? _clock(),
+                witness,
+                observedLength,
+                lastWriteTicks,
+                changeTimeTicks);
         }
 
         if (fullProofAt is null) Interlocked.Increment(ref _fullProofs);
@@ -95,4 +184,11 @@ internal sealed class VerifiedPrefixCache(TimeSpan fullProofInterval, Func<TimeS
     }
 }
 
-internal readonly record struct VerifiedPrefix(long Offset, string Fingerprint, TimeSpan FullProofAt, byte[]? Witness);
+internal readonly record struct VerifiedPrefix(
+    long Offset,
+    string Fingerprint,
+    TimeSpan FullProofAt,
+    byte[]? Witness,
+    long? ObservedLength = null,
+    long? LastWriteTicks = null,
+    long? ChangeTimeTicks = null);

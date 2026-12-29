@@ -22,6 +22,10 @@ public sealed record JsonlReadResult(
 
     public long ContinuityPrefixBytesRead { get; init; }
 
+    internal byte[]? TailWitness { get; init; }
+
+    internal byte[]? AppendedWitness { get; init; }
+
     /// <summary>
     /// Oversized records whose head proves a non-token record type (for
     /// example a Codex <c>compacted</c> history replacement). They are skipped
@@ -92,7 +96,9 @@ public static class SharedJsonlReader
         FileStream stream, long offset, int maxBytesToRead, int maxLineBytes,
         bool discardLeadingOversizedLine, CancellationToken cancellationToken,
         bool captureContinuityProof, string? previousContinuityFingerprint,
-        bool leadingOversizedLineIsNonToken = false)
+        bool leadingOversizedLineIsNonToken = false,
+        SourceContinuityFingerprint.Capture? existingCapture = null,
+        bool trackPostReadWitness = false)
     {
         if (offset < 0)
         {
@@ -105,13 +111,16 @@ public static class SharedJsonlReader
                 $"JSONL offset {offset} is beyond the current source length {stream.Length}.");
         }
 
-        using var continuityCapture = captureContinuityProof
+        var ownsCapture = existingCapture is null && captureContinuityProof;
+        var continuityCapture = existingCapture ?? (captureContinuityProof
             ? await SourceContinuityFingerprint.CreateCaptureAsync(
                 stream,
                 offset,
                 previousContinuityFingerprint,
-                cancellationToken)
-            : null;
+                cancellationToken,
+                trackTailWitness: trackPostReadWitness,
+                trackAppendedFromOffset: trackPostReadWitness ? offset : -1)
+            : null);
         stream.Position = offset;
         var lines = new List<string>();
         var lineEndOffsets = new List<long>();
@@ -257,6 +266,8 @@ public static class SharedJsonlReader
                     continuityCapture?.CreateFingerprint(),
                 ContinuityPrefixBytesRead =
                     continuityCapture?.PrefixBytesRead ?? 0,
+                TailWitness = continuityCapture?.CreateTailWitness(),
+                AppendedWitness = continuityCapture?.CreateAppendedWitness(),
                 SkippedNonTokenOversizedLines = skippedNonTokenOversized,
                 IsDiscardingNonTokenOversizedLine =
                     discardingOversized && discardingNonToken,
@@ -267,6 +278,11 @@ public static class SharedJsonlReader
         }
         finally
         {
+            if (ownsCapture)
+            {
+                continuityCapture?.Dispose();
+            }
+
             ArrayPool<byte>.Shared.Return(chunk);
             ArrayPool<byte>.Shared.Return(lineBuffer);
         }

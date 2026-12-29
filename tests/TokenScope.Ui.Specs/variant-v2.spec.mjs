@@ -5,7 +5,7 @@ import { test } from "node:test";
 import * as charts from "../../src/TokenScope.App/wwwroot/shared-charts-ui.js";
 import * as cards from "../../src/TokenScope.App/wwwroot/shared-cards-ui.js";
 import { createSupplierStore } from "../../src/TokenScope.App/wwwroot/supplier-store.js";
-import { applyVariantConfig, parseVariantConfig } from "../../src/TokenScope.App/wwwroot/variant-loader.js";
+import { applyVariantConfig, DEFAULT_PRODUCTION_CONFIG, parseVariantConfig } from "../../src/TokenScope.App/wwwroot/variant-loader.js";
 import { renderQuotaHistoryChart, renderTokenFlowChart } from "../../src/TokenScope.App/wwwroot/variants/v2/charts-wiring.js";
 import { slots } from "../../src/TokenScope.App/wwwroot/variants/v2/index.js";
 
@@ -277,7 +277,7 @@ function record() {
 function context(rec, extra = {}) {
   return { ...rec, cards, tz: "UTC", panel: { header: base, balances: [], usage: [], history: [], flow: [], models: [],
     googleMeta: new Map() }, rangeState: { quotaDays: 1, flowKey: "1h" }, filterState: {},
-    accountLabels: { school: "学校", personal: "个人" }, schemeB: { activeAccount: "school", header: base, accounts: [] },
+    accountLabels: { school: "机构", personal: "个人" }, schemeB: { activeAccount: "school", header: base, accounts: [] },
     agObs: { header: base, pools: [], flow: [], usage: [], instances: [] }, store: { fence: () => base },
     format: { modelSeries: () => "model-1", windowLabel: seconds => seconds + " 秒",
       number: value => Number(value).toLocaleString("zh-CN"), formatTokens: String }, ...extra };
@@ -951,8 +951,8 @@ test("Claude detail keeps native readings and deadlines separate by account and 
     { at: at(-7), remainingPercent: 100, isReset: true, resetAt: end + hour },
     { at: at(-6), isGap: true, isReset: true, resetAt: end + hour },
   ]);
-  assert.equal(native.label, "Anthropic · 学校 · 7 天 Opus 池");
-  assert.equal(other.label, "Anthropic · 学校 · 7 天 Sonnet 池");
+  assert.equal(native.label, "Anthropic · 机构 · 7 天 Opus 池");
+  assert.equal(other.label, "Anthropic · 机构 · 7 天 Sonnet 池");
   assert.deepEqual(other.points, [{ at: at(-9), remainingPercent: 100, resetAt: end + 100 * minute }]);
 });
 
@@ -1056,7 +1056,7 @@ test("Anthropic all-account flow is explicit; Google fallback keeps its own cloc
   ctx.schemeB.accounts = [school, personal];
   const slot = doc.one("#an-r2b"), handle = renderTokenFlowChart(slot, ctx);
   t.after(() => handle.dispose());
-  assert.match(slot.one("h2").textContent, /学校/);
+  assert.match(slot.one("h2").textContent, /机构/);
   assert.equal(rec.last().opts.filterOptions.length, 0);
   assert.deepEqual(slot.querySelectorAll("button[data-range]").map(el => el.dataset.range), ["1h", "6h", "24h", "7d"]);
   assert.equal(slot.one('.v2-scope button[aria-pressed=true]').dataset.chartAction, "account");
@@ -1065,7 +1065,7 @@ test("Anthropic all-account flow is explicit; Google fallback keeps its own cloc
   assert.equal(ep.calls.length, 0);
   slot.one('button[data-chart-action="aggregate"]').click();
   await drain();
-  assert.match(slot.one("h2").textContent, /学校/);
+  assert.match(slot.one("h2").textContent, /机构/);
   assert.equal(active(slot), "1h");
   assert.deepEqual(ep.last().args, { bucketSeconds: "60", range: "1h", tz: "UTC", view: "anthropic" });
   ep.last().finish([flowLine("anthropic", 60, [bucket(-60, -59, 33)])]);
@@ -1081,12 +1081,12 @@ test("Anthropic all-account flow is explicit; Google fallback keeps its own cloc
   assert.equal(ep.last().signal.aborted, true);
   ep.last().finish([]);
   await drain();
-  assert.equal(slot.one("h2").textContent, "Anthropic 学校 · 近 1 小时 Token 流");
+  assert.equal(slot.one("h2").textContent, "Anthropic 机构 · 近 1 小时 Token 流");
   assert.equal(rec.last().opts.series[0].points[0].totalTokens, 11);
   slot.one('button[data-range="6h"]').click();
   await drain();
   assert.equal(ep.last().args.range, "6h");
-  assert.equal(slot.one("h2").textContent, "Anthropic 学校 · 近 1 小时 Token 流");
+  assert.equal(slot.one("h2").textContent, "Anthropic 机构 · 近 1 小时 Token 流");
   ep.last().finish([flowLine("anthropic", 300, [bucket(-5, 0, 44)])]);
   await drain();
   assert.equal(slot.one("h2").textContent, "Anthropic 全账户 · 近 6 小时 Token 流");
@@ -1412,6 +1412,11 @@ test("the usage strip names an earlier reading of a supplier also when the packe
   assert.equal(strip(95, row({}), { today: whole }), "18:02 的用量（含 OpenAI 18:00、Anthropic 18:01、Google 18:01、DeepSeek 18:01） · 更新中");
 });
 
+const collapsedOverview = [
+  'html[data-ui-variant="v2"] body[data-provider="overview"] :is(#dashboard-nav, #nav-toggle)',
+  'html[data-ui-variant="v2"] #overview-dashboard > .glance-below',
+];
+
 test("V2 overview gives each chart a full-width row and drops its anchor bar; provider pages keep the chart pair", () => {
   const css = readFileSync(new URL("variant.css", variant), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
   const rule = selector => {
@@ -1427,11 +1432,57 @@ test("V2 overview gives each chart a full-width row and drops its anchor bar; pr
   assert.ok(providers, "shared overview / provider grid");
   assert.match(providers, area("r2a", "3 / 1 / 4 / 7"));
   assert.match(providers, area("r2b", "3 / 7 / 4 / -1"));
-  const bar = rule('html[data-ui-variant="v2"] body[data-provider="overview"] :is(#dashboard-nav, #nav-toggle)');
-  for (const declaration of ["block-size: 0;", "min-block-size: 0;", "padding: 0;", "margin: 0;", "border: 0;",
-    "overflow: hidden;", "pointer-events: none;"]) {
-    assert.ok(bar.includes(declaration), declaration);
+  for (const selector of collapsedOverview) {
+    const block = rule(selector);
+    for (const declaration of ["block-size: 0;", "min-block-size: 0;", "padding: 0;", "margin: 0;", "border: 0;",
+      "overflow: hidden;", "pointer-events: none;", "interactivity: inert;", "visibility: hidden;"]) {
+      assert.ok(block.includes(declaration), selector + " · " + declaration);
+    }
   }
+});
+
+test("V2 reveals #ov-compare below both charts on target/hash while keeping other below-fold tables collapsed", () => {
+  const css = readFileSync(new URL("variant.css", variant), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+  const collapseAt = css.indexOf('html[data-ui-variant="v2"] #overview-dashboard > .glance-below {');
+  const revealSelector = 'html[data-ui-variant="v2"] #overview-dashboard > #ov-compare:is(:target, :has(:target), [data-v2-revealed="true"])';
+  const revealAt = css.indexOf(revealSelector + " {");
+  assert.ok(collapseAt >= 0 && revealAt > collapseAt, "reveal rule must follow collapsed .glance-below rule");
+  const revealBlock = css.slice(revealAt, css.indexOf("\n}", revealAt));
+  for (const decl of [
+    "grid-area: auto / 1 / auto / -1;",
+    "align-self: start;",
+    "block-size: auto;",
+    "pointer-events: auto;",
+    "interactivity: auto;",
+    "visibility: visible;",
+    "padding: var(--card-pad);",
+    "border: 1px solid var(--line);",
+    "overflow-x: auto;",
+    "outline: 2px solid var(--accent-2);",
+    "@media (max-width: 900px)",
+    "margin-block-end: 12px;",
+    "@media (max-width: 600px)",
+    "padding: 12px;",
+  ]) {
+    assert.ok(revealBlock.includes(decl), "reveal rule missing " + decl);
+  }
+  const doc = fixture();
+  const compare = doc.one("#ov-compare");
+  applyVariantConfig(doc, parseVariantConfig("", DEFAULT_PRODUCTION_CONFIG));
+  assert.equal(compare.getAttribute("data-v2-revealed"), null);
+  doc.location.hash = "#ov-compare";
+  applyVariantConfig(doc, parseVariantConfig("", DEFAULT_PRODUCTION_CONFIG));
+  assert.equal(compare.getAttribute("data-v2-revealed"), "true");
+  doc.location.hash = "#ov-compare-openai-primary-gpt-6.3-astra";
+  applyVariantConfig(doc, parseVariantConfig("?variant=v2"));
+  assert.equal(compare.getAttribute("data-v2-revealed"), "true");
+  applyVariantConfig(doc, parseVariantConfig("?variant=v4"));
+  assert.equal(compare.getAttribute("data-v2-revealed"), null);
+  applyVariantConfig(doc, parseVariantConfig("?variant=off", DEFAULT_PRODUCTION_CONFIG));
+  assert.equal(doc.documentElement.dataset.uiVariant, undefined);
+  assert.equal(doc.documentElement.getAttribute("data-slot-variant-hero"), null);
+  assert.equal(doc.one("#anthropic-view").getAttribute("data-variant-unified"), null);
+  assert.equal(compare.getAttribute("data-v2-revealed"), null);
 });
 
 test("remounts retain exactly one listener per persistent target and disposal releases each one", () => {
@@ -1456,13 +1507,21 @@ test("remounts retain exactly one listener per persistent target and disposal re
 test("V2 sources have no native tooltip, concealment, placeholder timer or destructive switch; mixed slot scopes stay independent", () => {
   for (const name of readdirSync(variant).filter(name => /\.(js|css)$/.test(name))) {
     const src = readFileSync(new URL(name, variant), "utf8");
+    // Only the two zero-height overview rules above need a fallback for engines without inert.
+    let checked = src;
+    if (name === "variant.css") for (const selector of collapsedOverview) {
+      const start = checked.indexOf(selector + " {");
+      const end = checked.indexOf("}", start);
+      assert.ok(start >= 0 && end > start, selector);
+      checked = checked.slice(0, start) + checked.slice(start, end).replace("visibility: hidden;", "") + checked.slice(end);
+    }
     const rules = [
       /阶段\s*A/,
       /\btitle\s*=|\.title\s*=|setAttribute\(\s*["']title["']/i,
       /\.hidden\s*=\s*true\b|\bdisplay\s*:\s*none\b|\.style\.display\s*=\s*["']none|visibility\s*:\s*hidden\b|<\s*details\b/i,
       /\bscrollTo\s*\(\s*0\b/,
     ];
-    for (const rule of rules) assert.equal(rule.exec(src)?.[0], undefined, name + " · " + rule);
+    for (const rule of rules) assert.equal(rule.exec(checked)?.[0], undefined, name + " · " + rule);
     const nonCalendar = src.replace(/midnight = setTimeout\(\(\) => \{\s*cards\.usage\(dates\.at\(Date\.now\(\)\)\);\s*watchDay\(\);\s*\}, hi - Date\.now\(\)\);/, "");
     assert.equal(/\bsetTimeout\s*\(/.test(nonCalendar), false, name + " contains a non-calendar timer");
   }
@@ -1489,7 +1548,7 @@ test("real V2 sibling integration: all six slots, interactions and preserved leg
         { provider: "openai", exact: 130 }, { provider: "anthropic", exact: 40 }, { provider: "google", exact: 7 },
       ], reasons: [],
     }));
-    ctx.accountLabels = { school: "学校", personal: "个人" };
+    ctx.accountLabels = { school: "机构", personal: "个人" };
     ctx.schemeB.setActiveAccount = slot => { ctx.schemeB.activeAccount = slot; };
     ctx.slotVariants = Object.fromEntries(["hero", "usage", "quota", "flow", "anthropic", "google"].map(name => [name, "v2"]));
     const ids = ["ov-r1a", "ov-r1b", "ov-r2a", "ov-r2b", "anthropic-view", "google-view"];

@@ -175,9 +175,11 @@ public sealed partial class TelemetryRepository
         AddParameter(command, "$path", marker.SourcePath);
         var state = await command.ExecuteScalarAsync(token);
         if (state is null) throw new InvalidDataException("conflict");
-        if (state is "clean")
-            await UpsertSourceContinuityMarkerCoreAsync(connection, transaction,
-                marker with { Scope = "history-v10-shadow-dirty" }, token);
+        // Only the marker's presence is ever asked for.
+        const string scope = "history-v10-shadow-dirty";
+        if (state is "clean" && await ReadStoredContinuityMarkerAsync(
+                connection, transaction, scope, marker.SourcePath, token) is null)
+            await UpsertSourceContinuityMarkerCoreAsync(connection, transaction, marker with { Scope = scope }, token);
     }
 
     private const string EffectiveFingerprintSources = """

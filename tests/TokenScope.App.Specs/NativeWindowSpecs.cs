@@ -20,7 +20,7 @@ using TokenScope.Core.Storage;
 /// Responsiveness of the tray panel and the strips. Every window here lives on a private desktop
 /// that is never switched to, so nothing appears on the screen of whoever runs the specs.
 /// </summary>
-internal static class NativeWindowSpecs
+internal static partial class NativeWindowSpecs
 {
     private const BindingFlags Any =
         BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
@@ -30,6 +30,7 @@ internal static class NativeWindowSpecs
         ("dashboard background work finishes while the UI thread is busy", HostLoopsLeaveTheUiThreadAsync),
         ("a native window is filled before it is shown", WindowIsFilledBeforeItIsShownAsync),
         ("a native window says what a number is worth", WindowSaysWhatANumberIsWorthAsync),
+        ("a native window keeps the reset of an old reading outside", WindowKeepsTheResetOfAnOldReadingAsync),
     ];
 
     private static Task HostLoopsLeaveTheUiThreadAsync() => OnPrivateDesktop(root =>
@@ -118,9 +119,74 @@ internal static class NativeWindowSpecs
         window.ShowWithoutActivation();
         var shown = Texts((DependencyObject)window.Content);
         window.Close();
-        foreach (var part in new[] { "|已重置|等新读数|", "|上次 62%|已过期|", "|冲突|上次 63%|", "|上次 65%|账户待核|", "|上次 66%|暂时读不到|" })
+        foreach (var part in new[] { "|已重置|等新读数|", "|来源不一致|上次 63%|" })
             Expect(shown.Contains(part, StringComparison.Ordinal), $"The small window does not say {part}: {shown}");
         Expect(!shown.Contains("64%", StringComparison.Ordinal), "The limit of one model passes for that of the account: " + shown);
+    });
+
+    // An old reading still tells when its limit begins anew. That stands outside, and what is wrong with the reading beside its time,
+    // in the same three lines: neither window grows, and no line breaks at the smallest width.
+    private static Task WindowKeepsTheResetOfAnOldReadingAsync() => OnPrivateDesktop(root =>
+    {
+        var now = DateTimeOffset.Now;
+        DateTimeOffset reset = now.AddDays(3), today = now.AddMinutes(-20), before = now.AddDays(-1);
+        static string At(DateTimeOffset value) => value.LocalDateTime.ToString(value.LocalDateTime.Date == DateTime.Today ? "HH:mm" : "MM/dd HH:mm",
+            System.Globalization.CultureInfo.InvariantCulture);
+        static string Read(DateTimeOffset value) => At(value) + (value.LocalDateTime.Date == DateTime.Today ? " 读数" : "");
+        QuickLookSnapshot Of(bool old, DateTimeOffset read, DateTimeOffset? resets)
+        {
+            QuotaFigure One(string id, string provider, string slot, double left, string? hold = null) => new QuotaFigure(id, provider, slot,
+                id.EndsWith("5h", StringComparison.Ordinal) ? 300 : 10080, "claude_native", left, read, old && hold is null ? now.AddMinutes(-5) : now.AddMinutes(5),
+                resets, old ? hold : null).At(now);
+            return new(now, now.AddDays(1), [], 1_000_000, "complete")
+            {
+                Quota =
+                [
+                    One("openai.5h", "openai", "current", 61), One("openai.7d", "openai", "current", 62, "waiting"),
+                    One("claude.personal.5h", "anthropic", "personal", 63, "unconfirmed"), One("claude.personal.7d", "anthropic", "personal", 64, "lost"),
+                    One("claude.school.5h", "anthropic", "school", 65), One("claude.school.7d", "anthropic", "school", 66, "waiting"),
+                ]
+            };
+        }
+        QuickLookSnapshot? look = null;
+        var settings = new SettingsStore(Path.Combine(root, "settings.json"));
+        foreach (var make in new Func<NativeTelemetryWindowBase>[]
+                 {
+                     () => new NativeCompactWindow(Sampler(root, () => look), settings, () => { }),
+                     () => new NativeOverlayWindow(Sampler(root, () => look), settings, () => { }, balances: true)
+                 })
+        {
+            (string Text, double Height, string Broken) Draw(QuickLookSnapshot shown)
+            {
+                look = shown;
+                var window = make();
+                window.ShowWithoutActivation();
+                window.Width = window.MinWidth;
+                window.UpdateLayout();
+                var panel = Walk((DependencyObject)window.Content).OfType<NativeQuickLookPanel>().Single();
+                var broken = Walk(panel).OfType<TextBlock>().Where(static line => line.IsVisible && line.Text.Length > 0
+                    && line.ActualHeight > line.FontSize * 2).Select(static line => $"{line.Text} ({line.ActualWidth:F0})");
+                var result = (Texts((DependencyObject)window.Content), panel.ActualHeight, string.Join(", ", broken));
+                window.Close();
+                return result;
+            }
+            var name = make().GetType().Name;
+            var current = Draw(Of(false, today, reset));
+            foreach (var read in new[] { today, before })
+            {
+                var last = Draw(Of(true, read, reset));
+                foreach (var (left, why) in new[] { (61, "已过期"), (62, "新数待核"), (63, "账户待核"), (64, "读不到") })
+                    Expect(last.Text.Contains($"上次 {left}%|{At(reset)} 重置|{Read(read)}{(Read(read).Contains('/') ? " " : " · ")}{why}|", StringComparison.Ordinal),
+                        $"{name} does not say when {left}% begins anew: {last.Text}");
+                Expect(last.Broken.Length == 0, $"{name} breaks a line: {last.Broken}");
+                Expect(last.Height <= current.Height + 0.5, $"{name} grew from {current.Height} to {last.Height}.");
+            }
+            // Without a known reset there is nothing to put in its place, and a round that is over only waits.
+            Expect(Draw(Of(true, today, null)).Text.Contains($"上次 61%|已过期|{Read(today)}|", StringComparison.Ordinal), name + " lost the reason.");
+            var ended = now.AddMinutes(-1);
+            var over = Draw(Of(true, today, ended)).Text;
+            Expect(over.Contains("已重置|等新读数|", StringComparison.Ordinal) && !over.Contains($"|{At(ended)} 重置|", StringComparison.Ordinal), $"{name} names a reset that is past: {over}");
+        }
     });
 
     private static NativeTelemetrySampler Sampler(string root, Func<QuickLookSnapshot?> look) => new(

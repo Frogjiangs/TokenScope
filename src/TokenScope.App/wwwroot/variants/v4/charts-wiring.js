@@ -11,11 +11,11 @@ const filterOptions = [{ key: "all", label: "全部" }, ...Object.entries(names)
 const quotaFilterOptions = filterOptions.filter(option => option.key === "all" || quotaProviders.includes(option.key));
 const flowDashes = { anthropic: "6 4", google: "1 4", deepseek: "10 3 2 3" };
 const seriesColor = provider => provider === "deepseek" ? "var(--series-deepseek, #5186f8)" : "var(--series-" + provider + ")";
-const accountNames = { school: "学校", personal: "个人" };
+const accountNames = { school: "机构", personal: "个人" };
 const poolNames = {
-  primary: "5 小时池", secondary: "周池", five_hour: "5 小时会话池",
-  weekly_all: "7 天全模型池", weekly_opus: "7 天 Opus 池", weekly_fable: "7 天 Fable 池",
-  weekly_oauth_apps: "7 天 OAuth 应用池", weekly_cowork: "7 天 Cowork 池", weekly_sonnet: "7 天 Sonnet 池",
+  primary: "5 小时额度", secondary: "7 天额度", five_hour: "5 小时额度",
+  weekly_all: "7 天额度", weekly_opus: "Opus 7 天额度", weekly_fable: "Fable 7 天额度",
+  weekly_oauth_apps: "OAuth 应用 7 天额度", weekly_cowork: "Cowork 7 天额度", weekly_sonnet: "Sonnet 7 天额度",
 };
 const shortWindow = 18000, weekWindow = 604800;
 const openaiWindows = { primary: shortWindow, secondary: weekWindow };
@@ -38,7 +38,7 @@ const dedicatedPool = scope => scope?.startsWith("weekly_") && scope !== "weekly
 function anthroPool(scope, model) {
   if (!scope) return "池名待方案 B 读数";
   if (scope === "weekly_scoped" && model === "claude-fable-5-2") return poolNames.weekly_fable;
-  return poolNames[scope] ?? "模型专属周池";
+  return poolNames[scope] ?? "专属 7 天额度";
 }
 
 function openaiPool(poolKey, seconds) {

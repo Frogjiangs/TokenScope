@@ -52,12 +52,12 @@ test("an opted-in bootstrap shares the snapshot without a second request or a pe
 test("compare both windows, separate zero, stale and missing, and never label local tokens as balance", () => {
   const paint = (at, used = false) => markup(quick.rows, { now:at, used, open:"anthropic-school" });
   const left = paint(now);
-  assert.match(left,/OpenAI[\s\S]*70%[\s\S]*3%[\s\S]*Anthropic[\s\S]*个人[\s\S]*0%[\s\S]*学校/);
+  assert.match(left,/OpenAI[\s\S]*70%[\s\S]*3%[\s\S]*Anthropic[\s\S]*个人[\s\S]*0%[\s\S]*机构/);
   assert.match(left,/上次 55%/);
   assert.match(left,/data-alert="empty"/);
   assert.match(left,/data-alert="low"/);
   assert.match(left,/Google[\s\S]*&gt;99\.9%/);
-  assert.match(left,/DeepSeek[\s\S]*今日已核[\s\S]*Token/);
+  assert.match(left,/DeepSeek[\s\S]*今天用了[\s\S]*Token/);
   assert.match(left,/部分来源/);
   assert.doesNotMatch(left, /同步中|100%|口径更新说明/);
   assert.match(paint(now,true), /已用[\s\S]*30%[\s\S]*97%/);
@@ -66,7 +66,8 @@ test("compare both windows, separate zero, stale and missing, and never label lo
   assert.doesNotMatch(paint(now+15*60000), /value="70"/);
   assert.doesNotMatch(paint(now+3600000), /120\.0?5 万|1,200,450/);
   for (const [left, text] of [[0, "0%"], [100, "100%"], [0.001, "<0.1%"], [99.999, ">99.9%"]]) assert.equal(leftText(left), text);
-  assert.doesNotMatch(markup([row("openai","current",300,91,{observedAt:iso(50000)})],{now}), /91%/);
+  assert.match(markup([row("openai","current",300,91,{observedAt:iso(50000)})],{now}), /91%/);
+  assert.doesNotMatch(markup([row("openai","current",300,91,{observedAt:iso(60001)})],{now}), /91%/);
 });
 test("no preference or unavailable storage keeps the user's classic layout", () => {
   assert.equal(loadLookPreferences(null).enabled,false);

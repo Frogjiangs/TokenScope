@@ -18,7 +18,8 @@ public sealed partial class ClaudeCodeStore
 
     private sealed class ModelTotals
     {
-        internal decimal Input, Read, Five, Hour, Unsplit, Output, Subagent;
+        internal decimal Input, Read, Five, Hour, Unsplit, Output, Subagent, Today;
+        internal decimal? Side, SideUsd;
         internal decimal Total => Input + Read + Five + Hour + Unsplit + Output;
         internal readonly HashSet<string> Reasons = [];
 
@@ -26,7 +27,8 @@ public sealed partial class ClaudeCodeStore
         {
             long? Safe(decimal count) => SafeCount(count, Reasons);
             return new(model is "" or "unknown" or "<unknown>" ? null : model, Safe(Total), Safe(Subagent),
-                new(Safe(Input), Safe(Read), Safe(Five), Safe(Hour), Safe(Unsplit), Safe(Output)), Reasons.ToArray());
+                new(Safe(Input), Safe(Read), Safe(Five), Safe(Hour), Safe(Unsplit), Safe(Output)), Reasons.ToArray())
+                { Today = Safe(Today), Side = Side is { } side ? Safe(side) : null, SideUsd = SideUsd };
         }
     }
 
@@ -34,30 +36,37 @@ public sealed partial class ClaudeCodeStore
     // message before accumulating: conflicting evidence cannot multiply usage.
     internal static async Task<SchemeBUsage> ReadSchemeBUsageAsync(SqliteConnection connection,
         SqliteTransaction tx, DateTimeOffset at, string account16, DateTimeOffset? through,
-        DateTimeOffset[] invalid, CancellationToken token)
+        DateTimeOffset[] invalid, CancellationToken token, TimeZoneInfo? zone = null, IEnumerable<ClaudeSideRow>? side = null)
     {
+        zone ??= TimeZoneInfo.Local;
+        // The same midnight as in the overview.
+        var today = Domain.AnalyticsCalendar.Midnight(TimeZoneInfo.ConvertTime(at, zone).Date, zone);
         await using var command = connection.CreateCommand();
         command.Transaction = tx;
+        // Two days of responses first, then their accounts: an account's own
+        // responses are its whole history. CROSS JOIN keeps this order, and
+        // the plus sign keeps the grouping from choosing the index instead.
         command.CommandText = $"""
             SELECT m.observed_at,m.model,m.is_sidechain,m.input_tokens,m.cache_read_tokens,m.output_tokens,
                    m.cache_write_5m_tokens,m.cache_write_1h_tokens,COUNT(e.split_kind),MIN(e.split_kind),
                    EXISTS(SELECT 1 FROM cc_write_evidence_v1 AS old WHERE old.message_key=m.message_key)
             FROM cc_messages AS m
-            JOIN cc_message_attribution AS a ON a.message_key=m.message_key
+            CROSS JOIN cc_message_attribution AS a ON a.message_key=m.message_key
             LEFT JOIN cc_write_evidence_v1 AS e ON e.message_key=m.message_key
               AND m.cache_write_5m_tokens=e.write_5m_tokens+e.write_unsplit_tokens
               AND m.cache_write_1h_tokens=e.write_1h_tokens
             WHERE a.account=$account16 AND m.observed_at >= $from AND m.observed_at < $to
               AND {TokenScope.Core.Analytics.DeepSeekUsage.ClaudeOnly("m.model")}
-            GROUP BY m.message_key;
+            GROUP BY +m.message_key;
             """;
         AddParameter(command, "$account16", account16);
         AddParameter(command, "$from", Format(at.AddHours(-48)));
         AddParameter(command, "$to", Format(at));
         var models = new Dictionary<string, ModelTotals>(StringComparer.Ordinal);
-        var start = at.AddHours(-1);
-        var buckets = new decimal[60];
-        var seen = new bool[60];
+        // Whole minutes, as the overview draws them: the first holds the start of the hour, the last one ends now.
+        var start = new DateTimeOffset(at.AddHours(-1).UtcTicks / TimeSpan.TicksPerMinute * TimeSpan.TicksPerMinute, TimeSpan.Zero);
+        var buckets = new decimal[(at.UtcTicks - 1 - start.UtcTicks) / TimeSpan.TicksPerMinute + 1];
+        var seen = new bool[buckets.Length];
         await using var rows = await command.ExecuteReaderAsync(token);
         while (await rows.ReadAsync(token))
         {
@@ -92,20 +101,39 @@ public sealed partial class ClaudeCodeStore
             }
             var count = (decimal)input + read + output + five + hour;
             if (rows.GetBoolean(2)) totals.Subagent += count;
+            if (time >= today) totals.Today += count;
             if (time < start || time >= at) continue;
             var bucket = (int)((time - start).Ticks / TimeSpan.TicksPerMinute);
             buckets[bucket] += count;
             seen[bucket] = true;
         }
 
+        foreach (var (time, _, _, model, _, timed, used) in (side ?? []).Where(row => row.Account == account16 && row.At >= at.AddHours(-48) && row.At < at))
+        {
+            if (!models.TryGetValue(model, out var totals)) models[model] = totals = new();
+            totals.Input += used.Input;
+            totals.Read += used.CacheRead;
+            totals.Five += used.Write5m;
+            totals.Hour += used.Write1h;
+            totals.Output += used.Output;
+            totals.Side = (totals.Side ?? 0) + used.Total;
+            totals.SideUsd = (totals.SideUsd ?? 0) + used.Usd;
+            if (time >= today) totals.Today += used.Total;
+            // Of the others only the turn is known, not the minute.
+            if (!timed || time < start) continue;
+            var bucket = (int)((time - start).Ticks / TimeSpan.TicksPerMinute);
+            buckets[bucket] += used.Total;
+            seen[bucket] = true;
+        }
+
         var reasons = new HashSet<string>();
         var invalidMinutes = invalid.Where(t => t >= start && t < at)
             .Select(t => (int)((t - start).Ticks / TimeSpan.TicksPerMinute)).ToHashSet();
-        var flow = new ClaudeSchemeBMinute[60];
+        var flow = new ClaudeSchemeBMinute[buckets.Length];
         for (var i = 0; i < flow.Length; i++)
         {
             var from = start.AddMinutes(i);
-            var to = from.AddMinutes(1);
+            var to = from.AddMinutes(1) < at ? from.AddMinutes(1) : at;
             var gap = invalidMinutes.Contains(i) ? "invalid_usage"
                 : through is null || to > through ? "collector_lag" : null;
             var value = !seen[i] && gap is not null ? null : SafeCount(buckets[i], reasons);
@@ -121,7 +149,7 @@ public sealed partial class ClaudeCodeStore
     }
 
     internal static async Task<SchemeBRest> ReadSchemeBRestAsync(SqliteConnection connection, SqliteTransaction tx,
-        DateTimeOffset at, string? school, string? personal, bool complete, CancellationToken token)
+        DateTimeOffset at, string? school, string? personal, bool complete, CancellationToken token, IEnumerable<ClaudeSideRow>? side = null)
     {
         await using var command = connection.CreateCommand();
         command.Transaction = tx;
@@ -144,6 +172,12 @@ public sealed partial class ClaudeCodeStore
             var usage = (decimal)rows.GetInt64(1) + rows.GetInt64(2) + rows.GetInt64(3) + rows.GetInt64(4) + rows.GetInt64(5);
             if (rows.IsDBNull(0)) unassigned = (unassigned ?? 0) + usage;
             else other = (other ?? 0) + usage;
+        }
+        foreach (var row in side ?? [])
+        {
+            if (row.At < at.AddHours(-48) || row.At >= at) continue;
+            if (row.Account is null) unassigned = (unassigned ?? 0) + row.Tokens.Total;
+            else if (row.Account != school && row.Account != personal) other = (other ?? 0) + row.Tokens.Total;
         }
         List<DateTimeOffset> invalid = [];
         await rows.NextResultAsync(token);

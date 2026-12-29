@@ -259,10 +259,10 @@ internal static class OverviewAccountSpecs
         while (service.Rebuilding(Utc)) await Task.Delay(1, stop.Token);
         (broken, twoWindows) = (false, true);
         clock.At = clock.At.AddMinutes(2);
-        (string?, string?)[] School(OverviewSnapshot shown) => [.. shown.Data.Views.Overview.Balances.Where(b => b is { Provider: "anthropic", Slot: "school" }).Select(b => (b.Slot, b.Model))];
-        var both = School(await SettledAsync());
+        (string?, string?)[] Organization(OverviewSnapshot shown) => [.. shown.Data.Views.Overview.Balances.Where(b => b is { Provider: "anthropic", Slot: "school" }).Select(b => (b.Slot, b.Model))];
+        var both = Organization(await SettledAsync());
         tracker.Advance(SnapshotSource.Claude, scopeChanged: true);
-        var gapsLeft = School(service.Get(Utc));
+        var gapsLeft = Organization(service.Get(Utc));
         Check(both.Length > both.Distinct().Count() && gapsLeft.SequenceEqual(both.Distinct()), $"{both.Length} windows left {gapsLeft.Length} gaps: {string.Join(", ", gapsLeft)}.");
         Console.WriteLine("PASS another account empties nothing but its own windows");
     }

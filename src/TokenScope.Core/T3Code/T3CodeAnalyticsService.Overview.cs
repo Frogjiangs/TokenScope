@@ -160,7 +160,7 @@ public sealed partial class T3CodeAnalyticsService
         await using var tx = db.BeginTransaction(deferred: true);
         var ledger = await ReadClaudeFactsAsync(db, tx, ClaudeCutoff(at), token);
         await tx.CommitAsync(token);
-        return WithCurrentCoverage(ledger);
+        return WithCurrentCoverage(ledger with { Side = await _claudeLedger.Side.ReadAsync(token) });
     }
 
     // Serialized and closed by the host's Claude ledger gate. Its handle
@@ -171,6 +171,7 @@ public sealed partial class T3CodeAnalyticsService
     {
         _claudeBook?.Dispose();
         _claudeBook = null;
+        _claudeLedger?.Side.Close();
     }
 
     private static string ClaudeCutoff(DateTimeOffset at) =>
@@ -184,8 +185,10 @@ public sealed partial class T3CodeAnalyticsService
         if (path != _claudeBook?.Path) CloseClaudePass();
         _claudeBook ??= new(path);
         // A native message always contributes to usage. The lines it was read from only matter where T3 names one.
-        return WithCurrentCoverage(await _claudeBook.ReadAsync(
-            ClaudeCodeStore.ParseTime(ClaudeCutoff(at)), turns?.Turns, metrics, token));
+        var ledger = await _claudeBook.ReadAsync(ClaudeCodeStore.ParseTime(ClaudeCutoff(at)), turns?.Turns, metrics, token);
+        // After the messages, see ClaudeSideLedger. It stays open for as long as the book does.
+        _claudeLedger.Side.Keep = true;
+        return WithCurrentCoverage(ledger with { Side = await _claudeLedger.Side.ReadAsync(token) });
     }
 
     // The whole ledger, read from the start. This is what the book above has to agree with, and what is

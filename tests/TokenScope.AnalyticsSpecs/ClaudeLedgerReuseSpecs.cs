@@ -37,7 +37,12 @@ internal static class ClaudeLedgerReuseSpecs
             await signals.InsertBatchAsync([], "spec.cursor", "next", default);
             status = status with { TranscriptScanPending = true };
             var cursor = await service.ReadClaudePassAsync(at, metrics, default);
-            Check(ReferenceEquals(original.Rows, cursor.Rows) && ReferenceEquals(original.Anchors, cursor.Anchors),
+            Check(ReferenceEquals(original.Usage, cursor.Usage)
+                && ReferenceEquals(original.Usage.Days(), cursor.Usage.Days())
+                && ReferenceEquals(original.Usage.Turns, cursor.Usage.Turns)
+                && original.Rows.SequenceEqual(cursor.Rows)
+                && original.Anchors.Count == cursor.Anchors.Count
+                && original.Anchors.All(p => cursor.Anchors.GetValueOrDefault(p.Key) == p.Value),
                 "Moving only the quota cursor rebuilt the entire Claude message ledger.");
             Check(!cursor.Complete, "Reusing message facts froze collector coverage.");
 
@@ -96,7 +101,11 @@ internal static class ClaudeLedgerReuseSpecs
             var first = await service.ReadClaudePassAsync(at, metrics, default);
             await Change("UPDATE cc_messages SET cost_usd=13.7", "reprice only");
             var repriced = await service.ReadClaudePassAsync(at, metrics, default);
-            Check(ReferenceEquals(first.Rows, repriced.Rows), "Repricing rebuilt message usage.");
+            Check(ReferenceEquals(first.Usage, repriced.Usage)
+                && ReferenceEquals(first.Usage.Days(), repriced.Usage.Days())
+                && ReferenceEquals(first.Usage.Turns, repriced.Usage.Turns)
+                && first.Rows.SequenceEqual(repriced.Rows),
+                "Repricing rebuilt message usage.");
             await Change("UPDATE cc_messages SET input_tokens=31 WHERE message_key='m1'", "in-place usage");
             Check(initialEpoch == await Epoch(), "An in-file change dirtied the shared metadata page.");
             await Change("UPDATE cc_record_uuids SET message_key='m2' WHERE uuid='u1'", "alias remap");
@@ -145,7 +154,11 @@ internal static class ClaudeLedgerReuseSpecs
             using (var check = peer.CreateCommand())
             {
                 check.CommandText = "SELECT COUNT(*) FROM sqlite_schema WHERE name='cc_overview_unrelated'";
-                Check(ReferenceEquals(restored.Rows, reused.Rows) && (await Epoch()).Length == 32
+                Check(ReferenceEquals(restored.Usage, reused.Usage)
+                    && ReferenceEquals(restored.Usage.Days(), reused.Usage.Days())
+                    && ReferenceEquals(restored.Usage.Turns, reused.Usage.Turns)
+                    && restored.Rows.SequenceEqual(reused.Rows)
+                    && (await Epoch()).Length == 32
                     && await check.ExecuteScalarAsync() is 1L, "Initialization did not repair only its own proof.");
             }
             await Change("DROP TRIGGER cc_overview_cc_messages_UPDATE", "a missing trigger");

@@ -394,23 +394,32 @@ public sealed partial class TelemetryRepository
 
             command.Parameters.Clear();
             await CheckCompetitorsAsync(command, windowStart, windowEnd, token);
-            Run? current = null;
+            FindRuns();
+        }
+
+        // Polls that were stored without a series are a line of their own beside the one that has one. Where both are of the
+        // same login nobody else came in between, and neither line is broken by the other. Another login, one that nobody
+        // knows and a break still end both.
+        private void FindRuns()
+        {
+            Run? named = null, unnamed = null;
             foreach (var poll in _polls)
             {
-                if (poll.Ambiguous || poll.Account is null
-                    || (poll.NeedsPeerProof && !poll.HasBothWrites()))
+                var kind = poll.Kind;
+                if (poll.Ambiguous || poll.Account is null || (poll.NeedsPeerProof && !poll.HasBothWrites()))
                 {
-                    current = null;
+                    named = unnamed = null;
                     continue;
                 }
-                if (current is null || poll.Kind.BreakBefore || poll.Kind.WindowName != current.Window
-                    || poll.Kind.SeriesKey != current.Series || poll.Account != current.Account)
-                {
-                    current = new(poll.Kind.WindowName, poll.Kind.SeriesKey, poll.At, poll.Account);
-                    _runs.Add(current);
-                }
+                if (kind.BreakBefore || !Same(named)) named = null;
+                if (kind.BreakBefore || !Same(unnamed)) unnamed = null;
+                ref var current = ref (kind.SeriesKey is null ? ref unnamed : ref named);
+                if (current?.Series != kind.SeriesKey) current = null;
+                if (current is null) _runs.Add(current = new(kind.WindowName, kind.SeriesKey, poll.At, poll.Account));
                 current.Through = poll.At;
                 poll.Owner = current;
+
+                bool Same(Run? run) => run is not null && run.Window == kind.WindowName && run.Account == poll.Account;
             }
         }
 

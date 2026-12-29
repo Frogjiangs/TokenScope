@@ -1,3 +1,4 @@
+import { pageFigures } from "../../src/TokenScope.App/wwwroot/quota-figures.js";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
@@ -170,10 +171,35 @@ test("normal entry reads only v1, keeps actual spend separate, and shows one off
   assert.doesNotMatch(panel(h)+support(h),/99999|54321|用尽时点|续航|个人构成/u);
   assert.equal((panel(h).match(/46%/gu) || []).length, 1);
   assert.match(headline(h),/官方剩余 46%[\s\S]*pro[\s\S]*下次重置/u);
+  assert.match(headline(h),/官方剩余 46%[\s\S]*?共用一份 \d+ (小时|天)额度/u);
   assert.doesNotMatch(headline(h),/<table/u);
   assert.doesNotMatch(comparison(h),/balance-dial|官方剩余|下次重置/u);
   assert.match(h.node("#quota-rate-observations").innerHTML,/0 Token\/h/u);
   assert.doesNotMatch(h.node("#quota-rate-observations").innerHTML,/54321|折算/u);
+});
+
+test("until the first conversion both cards stand with the percentage of the shared figure", async t => {
+  const h = harness();
+  const figure = left => ({ id:"openai.7d", provider:"openai", minutes:10080, left, readAt:stamp(-1000), resetsAt:stamp(hour),
+    state:"current", plan:"pro" });
+  let shown = figure(39);
+  pageFigures.current = { all:() => [shown], get:() => shown };
+  t.after(() => { pageFigures.current = null; });
+  const deferred = h.defer(), complete = h.refreshForecast();
+  h.renderForecast();
+  const card = /<article class="balance-feature [^>]*data-waiting>[\s\S]*?额度剩余<[\s\S]*?39%[\s\S]*?预计剩余 Token<[\s\S]*?换算中/gu;
+  assert.equal(headline(h).match(card)?.length, 2);
+  assert.match(headline(h), /GPT-6\.3 Astra[\s\S]*GPT-6\.2 Sol/u);
+  shown = { ...shown, state:"last" };
+  h.renderForecast();
+  assert.match(headline(h), /上次额度剩余<[\s\S]*39%/u);
+  shown = { ...shown, state:"reset" };
+  h.renderForecast();
+  assert.doesNotMatch(headline(h), /data-waiting/u, "a round that is over has no percentage to show");
+  shown = figure(46);
+  deferred.finish(fixture());
+  await complete;
+  assert.doesNotMatch(headline(h), /data-waiting|换算中/u);
 });
 
 test("live first paint uses matching capacity without populating forecast, billing or usage state", async () => {
@@ -558,11 +584,11 @@ test("other windows stay scoped; an updated secondary observation marks only tha
   h.liveQuota.current.windows.push(secondary);
   await h.request(d);
   assert.match(table(h),/8,800,000/u);
-  assert.match(panel(h),/次窗 · 7 天 · 官方剩余 78%[\s\S]*40,000,000/u);
+  assert.match(panel(h),/7 天额度 · 官方剩余 78%[\s\S]*40,000,000/u);
   h.liveQuota.current.windows[1] = {...secondary,usedPercent:23,observedAt:stamp(-15000)};
   h.renderForecast();
   assert.match(table(h),/4,000,000/u);
-  assert.match(panel(h),/次窗 · 7 天 · 上次观测剩余 78%[\s\S]*40,000,000/u);
+  assert.match(panel(h),/7 天额度 · 上次观测剩余 78%[\s\S]*40,000,000/u);
 });
 
 test("account switch invalidates an in-flight reply; ledger remains independent on a capacity failure", async () => {
@@ -646,10 +672,10 @@ test("tariff choice re-denominates the same official interval without using a pe
 
 test("no response keeps capacity columns and an explicit empty state at both breakpoints", () => {
   const waiting = capacity.capacityTable(null, "", true);
-  assert.match(waiting, /整轮可用[\s\S]*末报剩余[\s\S]*colspan="4">正在读取容量/);
+  assert.match(waiting, /整轮可用[\s\S]*剩余可用[\s\S]*colspan="4">正在读取容量/);
   const active = capacity.capacityTable(fixture(), "", false);
   assert.match(active, /data-cap-label="整轮可用"/);
-  assert.match(active, /data-cap-label="末报剩余"/);
+  assert.match(active, /data-cap-label="剩余可用"/);
   assert.doesNotMatch(active, /oa-cap-empty/);
 });
 
@@ -797,6 +823,7 @@ test("trusted metered on a fresh verified primary window is the default point le
   sol.historyMix = historyMix();
   await h.request(d);
   assert.match(panel(h), /<select id="capacity-tariff"><option value="metered" selected>按模型估算<\/option><option value="mix">历史构成<\/option><option value="input">新输入等值<\/option><option value="cached">缓存输入等值<\/option><option value="output">输出等值<\/option><option value="all">全部费率范围<\/option><\/select>/u);
+  assert.match(headline(h), /共用一份 7 天额度[\s\S]*只用 Sol 时剩余 Token/u);
   assert.match(headline(h), /GPT-6\.2 Sol[\s\S]*title="612,920,000" data-value="612920000" data-metered="true">约 6\.13 亿[\s\S]*title="1,393,000,000" data-value="1393000000" data-metered="true">约 13\.93 亿/u);
   assert.doesNotMatch(panel(h), /7\.12 亿|3\.12 亿|balance-mix-parts|取整条件范围|data-low=|data-high=/u);
   const solRow = rowMarkup(table(h), "gpt-6.2-sol");
@@ -916,7 +943,7 @@ test("zero metered remaining stays an exact zero point instead of missing or a r
   await h.request(d);
   assert.match(panel(h), /<option value="metered" selected>按模型估算<\/option>/u);
   assert.match(headline(h), /title="0" data-value="0" data-metered="true">0<\/strong>/u);
-  assert.match(table(h), /data-quote="gpt-6\.2-sol:oa-cap-bound:末报剩余"[\s\S]*?title="0" data-value="0" data-metered="true">0<\/strong>/u);
+  assert.match(table(h), /data-quote="gpt-6\.2-sol:oa-cap-bound:剩余可用"[\s\S]*?title="0" data-value="0" data-metered="true">0<\/strong>/u);
   assert.match(table(h), /title="1,393,000,000" data-value="1393000000" data-metered="true">约 13\.93 亿/u);
   const solRow = rowMarkup(table(h), "gpt-6.2-sol");
   assert.doesNotMatch(solRow, /未换算 Token|约 0/u);
@@ -957,6 +984,7 @@ test("metered rows without trusted evidence keep history composition or an expli
   assert.doesNotMatch(unknownRow, /data-metered|balance-track|按模型校准/u);
   const spot = headline(h);
   assert.match(spot, /GPT-6\.3 Astra[\s\S]*约 2\.12 亿[\s\S]*约 5\.12 亿[\s\S]*balance-history-note"><b class="balance-no-history">按历史构成<\/b>[\s\S]*GPT-6\.2 Sol[\s\S]*约 6\.13 亿[\s\S]*约 13\.93 亿/u);
+  assert.match(spot, /只用 Astra 时剩余 Token[\s\S]*只用 Sol 时剩余 Token/u, "one limit, two ways to use it");
   const astraCard = spot.slice(spot.indexOf("GPT-6.3 Astra"), spot.indexOf("GPT-6.2 Sol"));
   assert.match(astraCard, /按历史构成/u);
   assert.doesNotMatch(astraCard, /data-metered="true"|6\.13 亿|13\.93 亿/u);

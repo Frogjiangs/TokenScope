@@ -11,7 +11,7 @@ function coverageStart(value) {
 export function quotaHistoryForAccount(snapshot, account, range = {}) {
   if (!Array.isArray(snapshot?.accountRuns)) return snapshot;
   const key = row => JSON.stringify([row.windowName, row.seriesKey ?? null]);
-  const groups = new Map(), windows = new Set(), own = [], resets = new Map();
+  const groups = new Map(), own = [], resets = new Map();
   const additional = [];
   for (const run of snapshot.accountRuns) {
     if (run?.accountKeySource !== "codex_account_id" || !run.accountKey) continue;
@@ -26,14 +26,22 @@ export function quotaHistoryForAccount(snapshot, account, range = {}) {
       additional.push(...additionalResets);
       own.push(identity);
     } else own.push(run);
-    windows.add(run.windowName);
     if (run.resetTimes?.length) {
       if (!resets.has(id)) resets.set(id, new Set());
       for (const time of run.resetTimes) resets.get(id).add(time);
     }
   }
-  for (const group of groups.values()) group.sort((a, b) => a.from - b.from);
-  const previous = new Map(), points = [], sampled = new Set();
+  for (const group of groups.values()) {
+    group.sort((a, b) => a.from - b.from);
+    let maxThrough = -Infinity, foreignThrough = -Infinity;
+    for (const item of group) {
+      maxThrough = Math.max(maxThrough, item.through);
+      if (account && item.run.accountKey !== account) foreignThrough = Math.max(foreignThrough, item.through);
+      item.maxThrough = maxThrough;
+      item.foreignThrough = foreignThrough;
+    }
+  }
+  const previous = new Map(), sectionStarts = new Map(), points = [], sampled = new Set();
   const inRange = time => (range.start == null || time >= range.start)
     && (range.end == null || time < range.end || (range.includeEnd && time === range.end));
   for (const point of snapshot.points) {
@@ -50,18 +58,25 @@ export function quotaHistoryForAccount(snapshot, account, range = {}) {
       else hi = mid;
     }
     const match = group[lo - 1];
-    const owner = match && time <= match.through && !(group[lo - 2]?.through >= time) ? match.run : null;
-    // Without a verified series keep that window's unclaimed observations.
-    // The insertion index distinguishes gaps on either side of a known run.
-    if (account && (owner ? owner.accountKey !== account : windows.has(point.windowName))) continue;
-    if (resets.has(id) && inRange(time)) sampled.add(id);
+    const owner = match && time <= match.through && !(group[lo - 2]?.maxThrough >= time) ? match.run : null;
+    // Exclude only runs proven to belong to another login. Unclaimed official
+    // polls stay visible on the same series, separated from verified runs and
+    // never counted toward verified resets.
+    // A shorter overlapping run cannot erase an earlier foreign claim.
+    if (match && time <= match.foreignThrough) continue;
+    if (owner && resets.has(id) && inRange(time)) sampled.add(id);
     const section = owner ?? lo;
-    const separated = previous.has(id) && previous.get(id) !== section;
+    // A sampled-out run can regain its reset below, before the first retained point.
+    const separated = previous.has(id) ? previous.get(id) !== section : !owner && lo > 0;
+    if (previous.get(id) !== section || point.breakBefore) sectionStarts.set(id, point.observedAt);
     previous.set(id, section);
-    const clip = owner && coverageStart(point.continuousSince) < match.from;
-    points.push(separated || clip
+    const prevThrough = lo > 0 ? group[lo - 1].maxThrough : -Infinity;
+    const clipOwner = owner && coverageStart(point.continuousSince) < match.from;
+    const clipUnclaimed = !owner && lo > 0 && coverageStart(point.continuousSince) <= prevThrough;
+    const clipStart = clipOwner ? owner.from : clipUnclaimed ? sectionStarts.get(id) : null;
+    points.push(separated || clipStart != null
       ? { ...point, ...(separated ? { breakBefore: true } : {}),
-          ...(clip ? { continuousSince: owner.from } : {}) }
+          ...(clipStart != null ? { continuousSince: clipStart } : {}) }
       : point);
   }
   const events = snapshot.resetEvents ?? [];

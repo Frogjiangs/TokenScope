@@ -28,6 +28,24 @@
   padding-inline: 9px;
   white-space: nowrap;
 }
+.ts-chart-pills button[aria-disabled="true"] {
+  position: relative;
+  color: color-mix(in srgb, var(--muted) 55%, transparent);
+  cursor: not-allowed;
+}
+.ts-chart-pills button[aria-disabled="true"] > * { opacity: .45; }
+.ts-chart-pills button[aria-disabled="true"]:is(:hover, :focus-visible)::after {
+  content: attr(data-why);
+  position: absolute;
+  z-index: 3;
+  inset: calc(100% + 6px) auto auto 0;
+  padding: 4px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: 7px;
+  background: var(--card-solid);
+  color: var(--text);
+  font-weight: 500;
+}
 .ts-chart-pills button:focus-visible {
   outline-offset: -2px;
 }
@@ -138,6 +156,8 @@
   min-inline-size: 0;
   max-inline-size: 100%;
   inline-size: 100%;
+  container-type: inline-size;
+  container-name: ts-readout;
 }
 .ts-chart-readout {
   display: flex;
@@ -163,27 +183,29 @@
 .ts-chart-readout small { color: var(--subtle); font-size: inherit; }
 .ts-chart-readout b.gap,
 .plot-readout .ts-chart-readout b.gap { color: var(--subtle); font-weight: 500; }
-/* The desktop Token flow keeps one fixed track per series. Quota readings
-   below wrap at the width of the card, including half-width desktop cards. */
+/* The desktop Token flow keeps one fixed track per series on wide cards
+   without clipping wrapped details, and wraps in narrow half-width cards.
+   Quota readings below always wrap at the width of the card. */
 @media (min-width: 761px) {
   .ts-chart-readout {
     display: grid;
     grid-template-columns: 9em repeat(var(--ts-cols, 1), minmax(0, 1fr));
     align-items: baseline;
-    gap: 0 10px;
-    block-size: 24px;
+    gap: 2px 10px;
     min-block-size: 24px;
-    overflow: hidden;
+    block-size: auto;
+    overflow: visible;
   }
   .ts-chart-readout > .ts-readout-time {
     white-space: nowrap;
   }
   .ts-chart-readout > .ts-chart-reading {
     display: flex;
+    flex-wrap: wrap;
     align-items: baseline;
-    gap: 4px;
+    gap: 1px 4px;
     min-inline-size: 0;
-    white-space: nowrap;
+    white-space: normal;
   }
   .ts-chart-readout > .ts-chart-reading > .ts-readout-label {
     flex: 0 0 auto;
@@ -193,7 +215,16 @@
   .ts-chart-readout > .ts-chart-reading > .ts-readout-meta {
     flex: 0 1 auto;
     min-inline-size: 0;
-    white-space: nowrap;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+}
+@container ts-readout (inline-size < 720px) {
+  .ts-chart-readout:not(:has([data-quota-label])) {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 3px 10px;
   }
 }
 .ts-chart-legend {
@@ -226,6 +257,8 @@
   overflow-wrap: anywhere;
 }
 .ts-chart-key .legend-line { border-top-color: currentColor; }
+/* A dashed border this short is drawn solid by the browser: two dashes, as on the line itself. */
+.ts-chart-key .legend-line[style*="dashed"] { height: 2.5px; border-top-width: 0; background: linear-gradient(90deg, currentColor 6px, transparent 6px 10px, currentColor 10px); }
 .ts-chart-key .quota-reset-legend { flex: none; width: 4px; }
 :root:is([data-theme="colorblind"], [data-theme="high-contrast"]) :is(#overview-dashboard, .ts-chart)
   .ts-chart-frame .line-path[data-provider="anthropic"] { stroke-dasharray: 6 4; }

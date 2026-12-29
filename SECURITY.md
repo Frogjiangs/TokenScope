@@ -1,7 +1,5 @@
 # Security Policy
 
-[← README](README.md) · [简体中文](README.zh-CN.md) · [Changelog](CHANGELOG.md) · [Privacy](PRIVACY.md) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md)
-
 ## Supported versions
 
 TokenScope is Public Beta software and does not yet promise a stable public API. Security fixes are provided on a best-effort basis for the latest published Public Beta only. Older private builds, development snapshots, and superseded release candidates are not supported.
@@ -10,7 +8,7 @@ The current Public Beta release line is unsigned. Code signing status is a distr
 
 ## Reporting a vulnerability
 
-Keep vulnerability details private. Include the affected version, the impact and minimal steps to reproduce with synthetic data.
+Do not open a public issue containing a vulnerability proof, credentials, access tokens, private paths, database contents, prompt text, or response text.
 
 If GitHub Private Vulnerability Reporting is available in the repository's **Security** tab, use it. If it is not available, open a minimal public issue asking a maintainer to establish a private contact channel. Include no exploit details or sensitive diagnostics in that issue.
 
@@ -18,34 +16,36 @@ This project does not currently promise a response or remediation SLA. A maintai
 
 ## Data to remove before reporting
 
-Keep these items out of reports and attachments.
+Never attach these files unredacted:
 
-- Provider account files, `auth.json`, cookies, credentials and bearer tokens.
+- Codex `auth.json`, cookies, credentials, or bearer tokens.
 - TokenScope dashboard URLs or URL fragments containing a runtime access token.
 - Prompt or assistant-response bodies.
-- Real databases, client transcripts, session indexes and unredacted logs.
+- A real TokenScope database, Codex JSONL session file, or session index.
 - User names, home-directory paths, project paths, task titles, or repository names.
 
 Prefer a synthetic reproduction. If logs are necessary, review every line and replace identifying values with stable placeholders so relationships remain debuggable.
 
 ## Security boundaries
 
-TokenScope relies on Windows account isolation. Local state is stored under `%LOCALAPPDATA%\TokenScope` (or a configured custom data directory). Protect that directory and [local source files](PRIVACY.md) accordingly.
+TokenScope is a local observability tool, not a security boundary between processes running as the same Windows user.
 
-- The full dashboard and optional OpenTelemetry receiver bind to loopback (`127.0.0.1`) only.
-- The dashboard prefers `127.0.0.1:48271` and falls back to a free dynamic port on `127.0.0.1`.
-- The OpenTelemetry receiver defaults to `127.0.0.1:4319` and can be disabled or moved to another port.
-- The dashboard access token is runtime-scoped, read from the URL fragment, removed from the address bar and browser history, and kept in session storage for that browser tab. Another process running as the same user may still be able to inspect local process state, files, or traffic.
+- The full dashboard and optional OpenTelemetry receiver bind to loopback only.
+- The dashboard uses a runtime-scoped access token, but another process running as the same user may still be able to inspect local process state, files, or traffic.
+- The default OpenTelemetry receiver is `127.0.0.1:4319`; it is optional and configurable.
+- The dashboard prefers a local port and falls back to a free dynamic port.
 - TokenScope does not intentionally expose a LAN or internet listener.
+
+If an attacker can read the user's Codex directory or `%LOCALAPPDATA%\TokenScope`, TokenScope cannot restore confidentiality for data already available to that account.
 
 ## Security invariants
 
-Changes must preserve the following properties.
+Changes must preserve these properties:
 
-- No client patching, renderer injection, DLL injection, or browser-cookie extraction.
-- No storage or transmission of provider credentials by TokenScope.
+- No Codex app patching, renderer injection, DLL injection, or browser-cookie extraction.
+- No storage or transmission of Codex credentials.
 - No remote dashboard binding by default.
-- No silent editing of client configuration.
+- No silent editing of Codex configuration.
 - No prompt or response body indexing by default in a Public Beta artifact.
 - No exact-accounting claim for estimated or `legacy_unknown` data.
 - No real user data in tests, screenshots, or issue templates.

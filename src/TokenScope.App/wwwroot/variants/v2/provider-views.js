@@ -11,7 +11,7 @@ const periods = new Map([
 const count = n => Number.isSafeInteger(n) && n >= 0;
 const percent = n => Number.isFinite(n) && n >= 0 && n <= 100;
 const join = (...parts) => parts.filter(Boolean).join(" · ");
-const accountName = (ctx, slot) => ctx.accountLabels?.[slot] ?? (slot === "school" ? "学校" : "个人");
+const accountName = (ctx, slot) => ctx.accountLabels?.[slot] ?? (slot === "school" ? "机构" : "个人");
 const markup = new WeakMap();
 
 function put(node, html) {
@@ -206,7 +206,7 @@ function nativeMeter(ctx, dates, { name, value, reason, observed, reset, withdra
   const label = reason ? (withdrawn ? "余量已撤" : "未取得") : value + "%";
   return ctx.cards.renderBalanceOverview({
     state: reason ? (withdrawn ? "withdrawn" : "gap") : "live", remainingPercent: reason ? null : value, label,
-    meta: join(name, reason, time && (reason || !reset ? "末报 " : "观测 ") + time),
+    meta: join(name, reason, time && (reason || !reset ? "最近读数 " : "观测 ") + time),
     resetHeading: reset ? (Date.parse(reset) <= dates.now ? "已过重置" : "下次重置") : "",
     resetsAtLabel: reset || !reason ? dates.stamp(reset) || "重置时间未报告" : "",
   });

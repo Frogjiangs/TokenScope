@@ -51,7 +51,7 @@ internal static class CanonicalSessionIdentity
 
     public static string? ExtractFromPath(string path)
     {
-        var stem = Path.GetFileNameWithoutExtension(path);
+        var stem = GetRolloutStem(path);
         if (stem.Length < 36
             || !TryNormalize(stem[^36..], out var normalized))
         {
@@ -66,12 +66,20 @@ internal static class CanonicalSessionIdentity
 
     public static string? GetPageId(string path)
     {
-        var stem = Path.GetFileNameWithoutExtension(path);
+        var stem = GetRolloutStem(path);
         return stem.StartsWith("rollout-", StringComparison.OrdinalIgnoreCase)
             && stem.Length >= 74 && stem[^37] == '_'
             && TryNormalize(stem[^73..^37], out _)
             && TryNormalize(stem[^36..], out var pageId)
                 ? pageId : null;
+    }
+
+    private static string GetRolloutStem(string path)
+    {
+        var logicalPath = path.EndsWith(".jsonl.zst", StringComparison.OrdinalIgnoreCase)
+            ? path[..^4]
+            : path;
+        return Path.GetFileNameWithoutExtension(logicalPath);
     }
 
     // The ledger requires a unique (session, ordinal). Local file checkpoints

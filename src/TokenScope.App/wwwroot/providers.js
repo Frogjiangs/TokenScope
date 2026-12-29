@@ -1,12 +1,12 @@
 // Dashboard selection, Codex capacity and the Claude Code view. T3 uses
 // its own client-level projection rather than adding to either native ledger.
 import * as t3Glance from "./t3-dashboard.js";
-import { createT3Dashboard, localZone, idleClaudeSnapshot, known, number, formatTokens, formatUsd, formatPercent, modelSeries, resetLabel, reasonText, liveQuota, sourceCoverage, overlapMarkup, waitSteps, waitNote, firstNote, failNote } from "./t3-dashboard.js";
+import { createT3Dashboard, localZone, idleClaudeSnapshot, claudeAccountName, known, number, formatTokens, formatUsd, formatPercent, modelSeries, resetLabel, reasonText, liveQuota, sourceCoverage, overlapMarkup, waitSteps, waitNote, firstNote, failNote } from "./t3-dashboard.js";
 import { verifiedAccount, sameQuotaSlot, previewCapacity, capacityPayloadProblem, capacityPercent, shownPercent, capacitySections, ratedModel, capacityOverview, capacityWindowLabel, capacityWindows, capacityEvidence, capacityRates } from "./openai-capacity.js?v=point4";
 
 import { createSupplierStore, storeKey } from "./supplier-store.js";
 import { createShelf } from "./last-replies.js";
-import { claudeFigureId, codexLimit, pageFigures, quotaWords, figureFor } from "./quota-figures.js";
+import { claudeFigureId, claudeGaps, codexLimit, googleGaps, listedClaudeScope, pageFigures, partialWhy, quotaWords, figureFor, leftText } from "./quota-figures.js";
 import { watchBuild } from "./page-build.js";
 import { createOpenAiUsage } from "./openai-usage.js";
 import { mountQuickLook } from "./quick-look.js";
@@ -43,6 +43,7 @@ const providerState = {
   ledgerLoading: false,
   ledgerSuccess: false,
   forecast: null,
+  forecastConversions: null,
   forecastError: null,
   forecastTimer: null,
   forecastLoading: false,
@@ -183,10 +184,34 @@ function formatRelative(value) {
   const date = new Date(value);
   const seconds = (Date.now() - date.getTime()) / 1000;
   if (!Number.isFinite(seconds)) return "未知";
+  if (seconds < 0) {
+    const ahead = Math.round(-seconds);
+    if (ahead < 60) return `${Math.max(1, ahead)} 秒后`;
+    const mins = Math.round(-seconds / 60);
+    if (mins < 60) return `${mins} 分钟后`;
+    const hrs = Math.round(-seconds / 3600);
+    if (hrs < 24) return `${hrs} 小时后`;
+    return `${Math.round(-seconds / 86400)} 天后`;
+  }
   if (seconds < 60) return "刚刚";
   if (seconds < 3600) return `${Math.round(seconds / 60)} 分钟前`;
   if (seconds < 86400) return `${Math.round(seconds / 3600)} 小时前`;
   return `${Math.round(seconds / 86400)} 天前`;
+}
+
+function formatQuotaPercent(value) {
+  if (!known(value)) return "未报告";
+  return leftText(value) ?? Math.round(value * 10) / 10 + "%";
+}
+
+function formatQuotaPair(left, { exact = false } = {}) {
+  if (!known(left) || left < 0 || left > 100) return { left: null, used: null };
+  // A figure already uses leftText. Clean subtraction noise only for calculated balances.
+  const n = exact ? left : Math.round(left * 1e9) / 1e9;
+  if (left > 0 && n < 0.1) return { left: "<0.1%", used: ">99.9%" };
+  if (left < 100 && n > 99.9) return { left: ">99.9%", used: "<0.1%" };
+  const leftTenths = Math.round(n * 10);
+  return { left: leftTenths / 10 + "%", used: (1000 - leftTenths) / 10 + "%" };
 }
 
 // ---------------------------------------------------------------- switch --
@@ -194,7 +219,7 @@ function formatRelative(value) {
 // The native collector and a T3 read do not share a health signal. Use the
 // active renderer's state next to its own ledger time; never infer collection
 // health from a successful HTTP request or from the Codex background poll.
-function syncSourceStatus() {
+function syncSourceStatus(options) {
   const link = $("#provider-reading");
   if (link.hidden) return;
   if (["overview", "deepseek"].includes(providerState.provider)) return syncOverviewStatus();
@@ -231,11 +256,11 @@ function syncSourceStatus() {
     const impaired = ["failed", "degraded", "stopped", "not_found", "unavailable"].includes(dataState);
     const busy = quota?.refreshPending || quota?.refreshState === "refreshing";
     const warming = busy && missing && !failed && outcome?.status !== "unavailable";
-    const partial = quota?.coverage === "partial" || quota?.incompleteAccounts;
+    const gaps = missing ? [] : quotaGaps(activeGlanceView, quota);
     const mark = failed ? "额度刷新失败" : warming ? "首次读取" : missing ? "额度暂缺" : expired ? "读数已过期"
-      : impaired ? label : partial ? "部分读数" : "快照已更新";
+      : impaired ? label : gaps[0] || "快照已更新";
     const level = failed ? "error" : missing || expired ? "stale"
-      : impaired ? severity : partial ? "degraded" : "healthy";
+      : impaired ? severity : gaps.length ? "degraded" : "healthy";
     const checking = busy && !failed && !expired && !missing;
     link.title = checking ? "正在后台核对新读数" : mark;
     const reading = warming ? "等待读数" : quota ? (failed || expired || missing ? "上次 " : "") + formatClock(quota.asOf) : "暂无读数";
@@ -248,12 +273,36 @@ function syncSourceStatus() {
     link.setAttribute("aria-label", [mark, "额度快照", reading, checking && "后台核对", claude ? "查看账户和采集范围" : "查看本机来源"].filter(Boolean).join(" · "));
     return;
   }
+  if (options?.switched) {
+    if (claude) {
+      const fallback = providerState.claudeOverview
+        ? formatClock(providerState.claudeOverview.generatedAt)
+        : providerState.claudeError ? "读取失败" : "读取中";
+      if (time.textContent !== fallback) time.textContent = fallback;
+    } else if (!["ready", "partial"].includes(dataState)) {
+      const fallback = ["failed", "unavailable", "not_found"].includes(dataState) ? "读取失败" : "读取中";
+      if (time.textContent !== fallback) time.textContent = fallback;
+    }
+  }
   link.title = label;
-  const display = time.textContent === label ? (claude ? "采集待确认" : "来源不可用") : label;
+  const display = (globalThis.__tsI18n?.sourceText(time) ?? time.textContent) === label ? (claude ? "采集待确认" : "来源不可用") : label;
   if (badge.lastElementChild.textContent !== display) badge.lastElementChild.textContent = display;
   badge.className = "status-pill " + severity;
   link.href = claude ? "#claude-account-scope" : "#t3-sources";
   link.setAttribute("aria-label", claude ? "查看当前账户和采集范围" : "查看本机来源明细");
+}
+
+// What the first cards of the open page lack, in the words of the cards.
+function quotaGaps(view, header) {
+  const figures = pageFigures.current;
+  if (!figures) return header?.coverage === "partial" ? ["部分读数"] : [];
+  const reasons = partialWhy(header?.coverage, header?.reasons), word = code => t3Glance.glanceReason?.(code) ?? code;
+  if (view === "google") return googleGaps(figures, reasons, word);
+  if (view !== "anthropic") return [];
+  // The reasons are those of both accounts. An account that is not signed in here has no figure and lacks nothing.
+  const named = [["school", "机构"], ["personal", "个人"]].filter(([slot]) => figures.all().some(row => row.provider === "anthropic" && row.slot === slot))
+    .flatMap(([slot, name]) => claudeGaps(figures, slot).map(gap => name + gap));
+  return [...named, ...claudeGaps(null, null, reasons, word)];
 }
 
 function controlsFor(renderer, supplier) {
@@ -325,6 +374,7 @@ function applyProvider(selection, { persist = true } = {}) {
   if (current.textContent !== scope) current.textContent = scope;
   for (const group of document.querySelectorAll("[data-nav]")) group.hidden = group.dataset.nav !== renderer;
 
+  if (previous === "claude" && renderer !== "claude") endClaudeLook();
   providerState.supplier = supplier;
   providerState.provider = renderer;
   glanceViews?.get(viewId)?.render("switch");
@@ -344,8 +394,6 @@ function applyProvider(selection, { persist = true } = {}) {
   $("#provider-reading").hidden = renderer === "codex";
   $("#provider-reading-label").textContent = renderer === "deepseek" ? "DeepSeek" : renderer === "overview" ? "总览" : renderer === "t3" ? "T3" : "Claude 账本";
   $(".collector-link").hidden = renderer !== "codex";
-  $("#provider-freshness").textContent = renderer === "claude" && providerState.claudeOverview
-    ? formatClock(providerState.claudeOverview.generatedAt) : "读取中";
   $("#claude-dashboard").hidden = renderer !== "claude";
   t3Dashboard?.setActive(renderer === "t3", supplier);
   for (const button of document.querySelectorAll("#provider-switch [data-provider]")) {
@@ -373,6 +421,8 @@ function applyProvider(selection, { persist = true } = {}) {
       const desired = glanceScroll.get(viewId) ?? position;
       window.scrollTo({ top: Math.min(desired, maxScrollTop), behavior: "instant" });
       if (desired > maxScrollTop) clampedGlanceScroll = { view: viewId, from: previousView, position: window.scrollY };
+    } else if (previousView && position > 0) {
+      window.scrollTo({ top: 0, behavior: "instant" });
     }
     glanceViews?.get(previousView)?.deactivate();
     glanceViews?.get(viewId)?.activate();
@@ -386,7 +436,7 @@ function applyProvider(selection, { persist = true } = {}) {
     });
   }
   syncGlanceAlignment();
-  if (renderer !== "codex") syncSourceStatus();
+  if (renderer !== "codex") syncSourceStatus({ switched: true });
   clearTimeout(providerState.forecastTimer);
   clearTimeout(providerState.claudeTimer);
   clearTimeout(providerState.resetTimer);
@@ -401,6 +451,7 @@ function applyProvider(selection, { persist = true } = {}) {
   }
   if (previousView) queueMicrotask(() => void revalidateGlance(viewId, "switch"));
   else if (readsOverview(viewId)) void glanceStore?.request(overviewRoute);
+  if (viewId === "overview" && typeof scheduleHarnessesMount === "function") scheduleHarnessesMount();
 }
 
 function initializeProviderSwitch() {
@@ -419,6 +470,11 @@ function initializeProviderSwitch() {
   const overview = $("#overview-dashboard");
   if (overview) statusChanges.observe(overview, { attributes: true, attributeFilter: ["data-state"] });
   $("#usage-source").addEventListener("change", event => applyProvider(event.target.value));
+  for (const [summaryId, chartId] of [["#quota-history-summary", "#quota-history-chart"], ["#history-summary", "#history-chart"]]) {
+    $(summaryId)?.addEventListener("focus", () => {
+      $(chartId)?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    });
+  }
   switcher.addEventListener("click", event => {
     const button = event.target.closest("[data-provider]");
     if (button) applyProvider(button.dataset.provider);
@@ -1121,16 +1177,23 @@ function renderForecast() {
   const overview = summary ? capacityOverview(official, summary.label, formatClock, resetLabel) : "";
   const shown = doubted ? { ...models, capacity:{ ...models.capacity, models:models.capacity.models.map(row =>
     kept.has(row.modelId) ? { modelId:row.modelId, basisText:row.basisText } : row) } } : models;
+  const conversions = providerState.forecastConversions;
+  const unified = conversions?.unifiedEnabled("openai") ? {
+    windows: (pageFigures.current?.all() ?? []).filter(f => f.provider === "openai")
+      .sort((a,b) => a.minutes - b.minutes)
+      .map(f => ({ figure: f, selected: conversions.unified(f) })),
+    failed: conversions.unifiedFailed("openai"), clock: formatClock, opened: expanded,
+  } : null;
   const sections = capacitySections(shown, ended && official ? ended.replace("读数","换算") : ended, pending, true, priceView, overview,
-    expanded.get("main"), { standing:true, kept, basis, waiting:firstNote(waited, "容量") + "…" });
+    expanded.get("main"), { standing:true, kept, basis, waiting:firstNote(waited, "容量") + "…", unified });
   if (sections.shown.size) providerState.shownModels = sections.shown;
   // Stay on the selected tariff. A full forecast can still be running when
   // the current window already has a validated model estimate.
-  const gap = forecastGap(models,sections.available);
+  const gap = sections.unified ? "" : forecastGap(models,sections.available);
   const checking = Boolean(pending && !error && !reason && models && !manualForecast);
   const stamp = models && Number.isFinite(Date.parse(models.generatedAt)) ? " " + formatClock(models.generatedAt) : "";
   const wait = pending && standing ? waitNote(waited, formatClock((official?.win ?? models?.window)?.observedAt)) : "";
-  badge.textContent = pending && manualForecast ? "正在重试"
+  badge.textContent = sections.unified ? sections.status : pending && manualForecast ? "正在重试"
     : error ? standing ? failure : "读取失败"
     : scope || (waited >= waitSteps[1] && wait) || (glance || issue === "gap" ? "" : issueText[issue]) || [models
       ? gap || (glance || issue === "changed" ? "上次估算" : "估算") + stamp : pending ? official ? "正在换算 Token" : firstNote(waited) : gap, wait].filter(Boolean).join(" · ");
@@ -1138,9 +1201,11 @@ function renderForecast() {
   badge.title = badge.textContent + (checking ? " · 正在后台核对完整账本" : "");
   badge.setAttribute("aria-label",badge.title);
   // The header's recovery link follows the partial marker, including errors.
-  badge.className = "source-badge " + (error ? "partial warning" : reason || gap || scope ? "partial" : "derived");
-  panel.dataset.emptyFailure = String(emptyFailure);
-  if (draw(panel, `${message}${earlier ? `<p class="oa-cap-last">${escapeHtml(earlier)}</p>` : ""}${emptyFailure ? "" : sections.headline}`)) {
+  badge.className = "source-badge " + (error ? "partial warning" : sections.unified ? sections.available ? "derived" : "partial"
+    : reason || gap || scope ? "partial" : "derived");
+  panel.dataset.emptyFailure = String(emptyFailure && !sections.unified);
+  const feedbackHtml = sections.unified && !error && !scope ? "" : message;
+  if (draw(panel, `${feedbackHtml}${earlier ? `<p class="oa-cap-last">${escapeHtml(earlier)}</p>` : ""}${emptyFailure && !sections.unified ? "" : sections.headline}`)) {
     panel.querySelector("#capacity-tariff")?.addEventListener("change", event => {
       providerState.chosenTariff = event.currentTarget.value;
       renderForecast();
@@ -1149,7 +1214,7 @@ function renderForecast() {
   // Everything below belongs to the full reply and stays with it. A light preview says nothing about it.
   const detail = issue === "account" ? null : full;
   const dated = detail && (error || reason || scope) ? formatClock(detail.generatedAt) + " 的读数" : "";
-  if (comparison) draw(comparison, sections.comparison + capacityWindows(detail,formatClock, snapshot => {
+  if (comparison) draw(comparison, sections.unified ? sections.comparison : sections.comparison + capacityWindows(detail,formatClock, snapshot => {
     const state = forecastIssue(snapshot,error);
     return { old:!["","aged","failed"].includes(state), ended:endedText[state] ?? "" };
   },openSlots,expanded));
@@ -1160,14 +1225,14 @@ function renderForecast() {
     ${detail.credits?.lastChangedAt ? `<span>最后变动 ${formatClock(detail.credits.lastChangedAt)}</span>` : ""}</div>` : "";
     draw(support, `${status ? `<p class="oa-cap-note">${status}</p>` : ""}
     ${dated ? `<p class="oa-cap-note">以下为 ${escapeHtml(dated)}</p>` : ""}
-    ${!ended && models ? `<p class="oa-cap-note">${escapeHtml(models.capacity.basisText)}</p>` : ""}${credit}
-    ${!Object.hasOwn(endedText,issue) && win?.unsettled?.calls > 0 ? `<p class="oa-cap-note oa-cap-pending">余量按官方末报。另有 ${number(win.unsettled.calls)} 笔本机记录待核对，未再次扣减。</p>` : ""}
+    ${!sections.unified && !ended && models ? `<p class="oa-cap-note">${escapeHtml(models.capacity.basisText)}</p>` : ""}${credit}
+    ${!Object.hasOwn(endedText,issue) && win?.unsettled?.calls > 0 ? `<p class="oa-cap-note oa-cap-pending">余量按官方最近读数。另有 ${number(win.unsettled.calls)} 笔本机记录待核对，未再次扣减。</p>` : ""}
     ${capacityEvidence(detail,providerState.usageLedger,formatClock,open)}`);
   }
   const rates = $("#quota-rate-observations");
   if (rates) draw(rates, detail ? capacityRates(detail,formatClock) : pending ? firstNote(waited, "已发生吞吐") : "未读取到已发生吞吐");
   restore?.();
-  announceForecast(models,error,reason,pending,sections.available);
+  announceForecast(models,error,sections.unified ? sections.status : reason,pending,sections.available);
 }
 
 async function copyBalance(button) {
@@ -1227,26 +1292,26 @@ function completeClaude(data, before) {
   const sameDay = new Date(before.generatedAt).toDateString() === today;
   const since = part => before.held?.[part] ?? before.generatedAt;
   const hold = (part, field, value = before[field]) => { next[field] = value; held[part] = since(part); };
+  // An account can have the calls that Claude Code made on its own and no other.
+  const lacks = (row, last) => ["messages", "totalTokens"].some(name => last?.totals?.[name] > 0 && !(row.totals?.[name] > 0));
   for (const hours of [48, 24, 1]) {
     const row = claudeExactWindow(data, hours), last = before.heldWindows?.[hours] ?? claudeExactWindow(before, hours);
-    if (last.totals && (row.error || (replay && row.status === "partial" && !row.totals))) {
+    if (last.totals && (row.error || (replay && row.status === "partial" && lacks(row, last)))) {
       heldWindows[hours] = { ...last, heldAt: last.to };
       held["h" + hours] = last.to;
     }
   }
-  const used = row => row?.totals?.messages > 0;
   if (sameDay && before.periods?.length) {
-    const earlier = row => before.periods.find(item => item.key === row.key && used(item));
+    const earlier = row => before.periods.find(item => item.key === row.key && lacks(row, item));
     if (!data.periods?.length) hold("periods", "periods");
-    else if (replay && data.periods.some(row => !used(row) && earlier(row)))
-      hold("periods", "periods", data.periods.map(row => used(row) ? row : earlier(row) ?? row));
+    else if (replay && data.periods.some(earlier)) hold("periods", "periods", data.periods.map(row => earlier(row) ?? row));
   }
   if (!data.models?.length && before.models?.length && (replay || !data.models)) hold("models", "models");
   if (!data.accountModels?.length && before.accountModels?.length) hold("accounts", "accountModels");
   else if (replay) {
-    const earlier = row => before.accountModels?.find(item => item.accountKey === row.accountKey && used(item));
-    if (data.accountModels?.some(row => !used(row) && earlier(row))) hold("accounts", "accountModels",
-      data.accountModels.map(row => used(row) || !earlier(row) ? row : { ...row, totals: earlier(row).totals }));
+    const earlier = row => before.accountModels?.find(item => item.accountKey === row.accountKey && lacks(row, item));
+    if (data.accountModels?.some(earlier)) hold("accounts", "accountModels",
+      data.accountModels.map(row => earlier(row) ? { ...row, totals: earlier(row).totals } : row));
   }
   if (!data.activeBlock && (replay || data.activeBlock === undefined) && Date.parse(before.activeBlock?.end) > Date.now()) {
     next.activeBlock = before.activeBlock;
@@ -1466,6 +1531,11 @@ async function refreshClaude({ force = false, fromT3 = false } = {}) {
     setClaudeCalibration(false);
   }
   void updateClaudeForecast(data, force);
+  claudeNamed = true;
+  if (claudeCard && lookAtClaude(claudeCard)) {
+    if (providerState.claudeAccount !== account) return;
+    claudeCard = null;
+  }
   if (data.accountScope === "unavailable") {
     for (const panel of Object.keys(claudeDetails)) clearClaudeDetail(panel, "请先选择账户");
     return;
@@ -1519,6 +1589,7 @@ function recallClaude(account) {
   if (shown && shown.accountScope !== data.accountScope) resetClaudeAccountDisplay();
   providerState.claudeOverview = data;
   providerState.displayedAccount = account;
+  claudeNamed = last.current;
   try { renderClaude(data); }
   catch {
     // Another version of this page left it.
@@ -1772,8 +1843,15 @@ function renderClaudeStatus(data) {
 
 function displayedClaudeLabel() {
   const data = providerState.claudeOverview;
-  return data?.accountModels?.find(a => a.accountKey === data.accountScope)?.label
+  return claudeAccountName(data?.accountModels?.find(a => a.accountKey === data.accountScope))
     || ({ all: "全部本机记录", unassigned: "账户未归属", unavailable: "桌面账户未确认" })[data?.accountScope] || "所选账户";
+}
+
+// The table below the cards names whose it is, also while it is being read.
+function nameClaudeModels(account = providerState.claudeOverview?.accountScope) {
+  const models = providerState.claudeOverview ?? claudePoolsDrawn, row = models?.accountModels?.find(a => a.accountKey === account);
+  const name = ACCOUNT_LABELS[row?.slot] ?? claudeAccountName(row) ?? ({ all: "全部本机记录", unassigned: "账户未归属" })[account];
+  $("#claude-recent-title").textContent = [name, "各模型用量"].filter(Boolean).join(" · ");
 }
 
 function claudeNumber(value) {
@@ -1791,11 +1869,17 @@ function claudeExactWindow(data, hours) {
   }
   if (row.status === "unavailable" || row.status === "empty") return { ...row, totals: null, models: [] };
   if ((row.status !== "partial" && row.status !== "observed") || (row.status === "observed" && !row.totals)
-      || (row.totals && (!known(row.totals.totalTokens) || !row.totals.messages || !row.models?.length))) {
+      || (row.totals && (!known(row.totals.totalTokens) || !(row.totals.messages || row.side) || !row.models?.length))) {
     return { error: `近 ${hours} 小时缺少原生响应分项` };
   }
   return row;
 }
+
+const claudeSideNames = { search: "搜索", page: "抓网页", compact: "压缩", keep_warm: "保温", other: "其他" };
+const claudeSideParts = (side, count) => side.parts.map(part => `${claudeSideNames[part.kind] || claudeSideNames.other} ${count(part.tokens)} · ${formatUsd(part.costUsd)}`);
+// The count has them too. Until some time Claude Code did not report what all of them used.
+const claudeSideText = (side, count) => `其中后台调用 <span>${count(side.tokens)} Token</span> · <span>${formatUsd(side.costUsd)}</span>`;
+const claudeSideSince = since => since ? `${claudeStamp(since)} 起记全` : "";
 
 function claudeExactTable(rows) {
   if (!rows.length) return "";
@@ -1807,7 +1891,7 @@ function claudeExactTable(rows) {
         claudeNumber(t.inputTokens), claudeNumber(t.outputTokens), `${claudeNumber(t.cacheWrite5mTokens)} / ${claudeNumber(t.cacheWrite1hTokens)}`,
         claudeNumber(t.cacheReadTokens)];
       return `<tr data-hours="${hours}">
-        <th scope="row"><span class="claude-model-name"><i class="${modelSeries(model || label)}"></i>${escapeHtml(label || model || "模型未记录")}</span>
+        <th scope="row"><span class="claude-model-name"><i class="${modelSeries(model || label)}"></i>${escapeHtml(label || model || "未记录模型名")}</span>
           ${model && label && model !== label ? `<small>${escapeHtml(model)}</small>` : ""}</th>
         <td class="claude-hours">${hours} 小时</td>
         ${cells.map((v, i) => `<td data-label="${fields[i]}">${v}</td>`).join("")}</tr>`;
@@ -1817,6 +1901,7 @@ function claudeExactTable(rows) {
 function renderClaudeExact(data) {
   const [full, day, hour] = [48, 24, 1].map(hours => data.heldWindows?.[hours] ?? claudeExactWindow(data, hours));
   const label = data.accountScope === "unavailable" ? "跟随桌面" : escapeHtml(displayedClaudeLabel());
+  nameClaudeModels(data.accountScope);
   const errors = [48, 24, 1].map(hours => claudeExactWindow(data, hours).error).filter(Boolean);
   const seen = row => row.heldAt ? " · " + formatClock(row.heldAt) + " 读数" : "";
   const replay = claudeReplaying(data);
@@ -1824,10 +1909,12 @@ function renderClaudeExact(data) {
     : row.status === "unavailable" ? "账户未确认" : replay ? "回放中，暂缺分项" : "本次尚无已入账响应");
   const t = full.totals;
   const summary = t ? `<strong>${claudeNumber(t.totalTokens)} <small>Token</small></strong>
-    <div>${number(t.messages)} 次调用 · 其中子代理 ${claudeNumber(t.subagentTokens)} Token / ${number(t.subagentMessages)} 次</div>`
+    <div>${number(t.messages)} 次调用 · 其中子代理 ${claudeNumber(t.subagentTokens)} Token / ${number(t.subagentMessages)} 次</div>${full.side ? `
+    <div title="Claude Code 自己另发的请求，不算在调用次数里">${claudeSideText(full.side, claudeNumber)}${full.side.since ? `（${claudeSideSince(full.side.since)}）` : ""}</div>
+    <div class="claude-breakdown">${claudeSideParts(full.side, claudeNumber).map(part => `<span>${part}</span>`).join("")}</div>` : ""}`
     : `<span class="claude-placeholder">${escapeHtml(missing(full))}</span>`;
   const breakdown = full.accountScope === "all" ? (full.accounts || []).map(group => {
-    const name = data.accountModels.find(a => a.accountKey === group.accountKey)?.label || "未标名账户";
+    const name = claudeAccountName(data.accountModels.find(a => a.accountKey === group.accountKey)) || "未标名账户";
     return `<span>${escapeHtml(name)} ${claudeNumber(group.totals.totalTokens)}</span>`;
   }).join("") : "";
   const notes = [...new Set([full, day, hour].filter(row => row.detail && row.status === "partial").map(row => row.detail))];
@@ -1863,19 +1950,30 @@ function renderClaudeExact(data) {
 }
 
 const claudePoolLabels = {
-  five_hour: "5 小时", weekly_all: "共享周", weekly_opus: "Opus 周", weekly_sonnet: "Sonnet 周",
-  weekly_oauth_apps: "应用周", weekly_cowork: "Cowork 周",
+  five_hour: "5 小时额度", weekly_all: "7 天额度", weekly_opus: "Opus 7 天额度", weekly_sonnet: "Sonnet 7 天额度",
+  weekly_oauth_apps: "应用 7 天额度", weekly_cowork: "Cowork 7 天额度",
 };
 const claudeSources = {
   t3_provider_log: "T3 事件", t3_seed_csv: "T3 存档", claude_config_cache: "本地快照",
   desktop_plan_history: "Desktop", transcript_limit_event: "触顶记录", side_call: "原生记录",
 };
 
+const validQuotaPercent = value => known(value) && value >= 0 && value <= 100;
+// The native reading wins even when it is zero and a cached usedPercent is still positive.
+const claudeUsage = pool => pool.percent ?? pool.usedPercent;
+const claudePoolUsed = pool => {
+  const used = claudeUsage(pool);
+  return validQuotaPercent(used) && used > 0;
+};
 // What was left at a reading of the account and its period, also while its login is still to be confirmed, or null.
-const claudeLeft = pool => known(pool.remainingPercent) ? pool.remainingPercent
-  : known(pool.lastObservedRemainingPercent) ? pool.lastObservedRemainingPercent
-  : ["reset_pending", "unverified"].includes(pool.capacityState) && known(pool.percent) && pool.percent >= 0 && pool.percent <= 100
-    ? 100 - pool.percent : null;
+function claudeLeft(pool) {
+  if (validQuotaPercent(pool.remainingPercent)) return pool.remainingPercent;
+  if (validQuotaPercent(pool.lastObservedRemainingPercent)) return pool.lastObservedRemainingPercent;
+  const used = claudeUsage(pool);
+  const inactive = pool.capacityState === "inactive" || pool.state === "inactive";
+  if (!["reset_pending", "unverified"].includes(pool.capacityState) && !(inactive && validQuotaPercent(used) && used > 0)) return null;
+  return validQuotaPercent(used) ? 100 - used : null;
+}
 const claudeAgedNotes = { disconnected: "连接中断", conflict: "来源不一致", unverified: "待核对" };
 const claudeSharedPools = ["five_hour", "weekly_all"];
 
@@ -1896,7 +1994,7 @@ function settleClaudePools(account, answeredAt) {
     if (listed.has(key)) key += " " + pool.windowKey;
     listed.add(key);
     if (claudeLeft(pool) !== null) kept.pools.set(key, pool);
-    else if (pool.state === "inactive" || pool.isActive === false) kept.pools.delete(key);
+    else if (!claudePoolUsed(pool) && (pool.state === "inactive" || pool.isActive === false)) kept.pools.delete(key);
     const last = kept.pools.get(key);
     if (!last || last === pool) return pool;
     const raw = known(pool.percent) && pool.observedAt !== last.observedAt ? pool : null;
@@ -1923,39 +2021,57 @@ function withFigure(account, pool) {
 }
 
 function claudePoolRow(pool, summary, lost = false) {
-  if (pool.figure) {
-    const { figure } = pool, { shown, ring, text, note } = quotaWords(figure, formatClock);
-    const reading = shown ? `<b>${ring === "live" ? "余 " : ""}${escapeHtml(text)}</b> · 已用 ${number(Math.round((100 - figure.left) * 10) / 10)}%`
-      : escapeHtml([text, note].filter(Boolean).join(" · "));
-    const reset = shown && note ? note : figure.resetsAt ? `${Date.parse(figure.resetsAt) <= Date.now() ? "原定" : "重置"} ${formatClock(figure.resetsAt)}` : "重置未报告";
-    const from = claudeSources[pool.source] || pool.source || "原生";
-    return `<div class="claude-pool-row"><span>${escapeHtml(claudePoolLabels[pool.limitScope])}</span><span>${reading}</span>
-      <span>${escapeHtml(reset)}</span><small>${escapeHtml(from + (ring === "live" ? " · " + formatClock(figure.readAt) : ""))}</small></div>`;
-  }
-  const { limitScope, scopeModel, state, percent, resetsAt } = pool;
+  const { limitScope, scopeModel, state, resetsAt } = pool;
   const suffix = pool.windowKey?.match(/#\d+$/)?.[0];
-  const name = (limitScope === "weekly_scoped" ? (scopeModel || "专属") + " 周" : claudePoolLabels[limitScope] || scopeModel || limitScope)
+  const name = (limitScope === "weekly_scoped" ? (scopeModel || "专属") + " 7 天额度" : claudePoolLabels[limitScope] || scopeModel || limitScope)
     + (suffix ? " " + suffix : "");
+  if (pool.figure) {
+    const { figure } = pool;
+    const effective = figure.state === "off" && known(figure.left) && figure.left >= 0 && figure.left < 100
+      ? { ...figure, state: "last", hold: "unconfirmed" } : figure;
+    const { shown: rawShown, ring: rawRing, text, note } = quotaWords(effective, formatClock);
+    const pair = formatQuotaPair(effective.left, { exact: true });
+    const shown = rawShown && pair.left !== null && pair.used !== null && Boolean(text);
+    const live = shown && rawRing === "live", spent = effective.state === "current" && effective.left === 0;
+    const reading = spent ? '<b class="ts-spent">已用完</b>' : shown ? `<b>${live ? "余 " : ""}${escapeHtml(text)}</b> · 已用 ${escapeHtml(pair.used)}`
+      : rawShown ? "暂无读数 · 已用未报告"
+      : escapeHtml([text || "暂无读数", note].filter(Boolean).join(" · "));
+    const reset = spent && effective.resetsAt ? formatClock(effective.resetsAt) + " 重置" : shown && note ? note : effective.resetsAt ? `${Date.parse(effective.resetsAt) <= Date.now() ? "原定" : "重置"} ${formatClock(effective.resetsAt)}` : "重置未报告";
+    const from = claudeSources[pool.source] || pool.source || "原生";
+    return `<div class="claude-pool-row"><span>${escapeHtml(claudePoolLabels[limitScope] || name)}</span><span>${reading}</span>
+      <span>${escapeHtml(reset)}</span><small>${escapeHtml(from + (live ? " · " + formatClock(effective.readAt) : ""))}</small></div>`;
+  }
+  const percent = claudeUsage(pool);
   const expired = state === "expired" || Date.parse(resetsAt) <= Date.now();
-  const inactive = state === "inactive" || pool.isActive === false;
+  const hasUsage = claudePoolUsed(pool);
+  const inactive = !hasUsage && (state === "inactive" || pool.isActive === false);
   const stale = Date.now() - Date.parse(pool.observedAt) >= 15 * 60000;
-  const valid = known(percent) && percent >= 0 && percent <= 100;
+  const valid = validQuotaPercent(percent);
   const halted = summary?.collectorState !== "watching";
+  const detail = hasUsage && /未生效/.test(pool.capacityDetail || "") ? "" : (pool.capacityDetail || "");
   const status = inactive ? "未生效" : expired ? "已重置" : summary?.replayPending ? "回放快照"
-    : halted || stale ? "上次快照" : pool.capacityDetail || "";
+    : halted || stale ? "上次快照" : detail;
   const current = valid && !status && !pool.aged && !lost && pool.capacityState === "active"
-    && known(pool.remainingPercent) && pool.fullPercent === 100 && Date.parse(pool.observedAt) <= Date.now()
-    && ((state === "observed" && known(Date.parse(resetsAt))) || idleClaudeSnapshot(pool));
+    && validQuotaPercent(pool.remainingPercent) && pool.fullPercent === 100 && Date.parse(pool.observedAt) <= Date.now()
+    && (((state === "observed" || (hasUsage && state === "inactive")) && known(Date.parse(resetsAt))) || idleClaudeSnapshot(pool));
+  const currentPair = current ? formatQuotaPair(pool.remainingPercent) : null;
+  const isCurrent = Boolean(currentPair?.left && currentPair?.used);
   // The last reading of this period, or what was left before the reset. Neither is what is left now.
   const over = inactive ? null : pool.over ?? (expired && claudeLeft(pool) !== null ? pool : null);
-  const last = !current && !over && !inactive && valid ? claudeLeft(pool) : null;
-  const used = known(percent) ? `${current || last !== null ? "已用" : "原报"} ${number(percent)}%` : "已用未报告";
+  const rawLast = !isCurrent && !over && !inactive && valid ? claudeLeft(pool) : null;
+  const lastPair = rawLast !== null ? formatQuotaPair(rawLast) : null;
+  const last = lastPair?.left && lastPair?.used ? rawLast : null;
+  const pair = isCurrent ? currentPair : last !== null ? lastPair : null;
+  const usedValue = pair && (!known(percent) || Math.abs(100 - (isCurrent ? pool.remainingPercent : last) - percent) <= 1e-6)
+    ? pair.used : valid ? formatQuotaPercent(percent) : null;
+  const used = usedValue !== null ? `${isCurrent || last !== null ? "已用" : "原报"} ${usedValue}` : "已用未报告";
   // A newer percentage that the service could not match is named as what the source reported.
-  const raw = pool.raw ? `原报 ${number(pool.raw.percent)}%（${formatClock(pool.raw.observedAt)}）` : "";
-  const reading = current ? `<b>余 ${number(pool.remainingPercent)}%</b> · ${used}`
-    : escapeHtml((over ? ["已重置，等新读数", `重置前余 ${number(claudeLeft(over))}%`, raw]
-      : last !== null ? [`上次余 ${number(last)}%`, raw || used]
-      : [expired && !inactive ? "已重置，等新读数" : status, used]).filter(Boolean).join(" · "));
+  const raw = pool.raw && validQuotaPercent(pool.raw.percent) ? `原报 ${formatQuotaPercent(pool.raw.percent)}（${formatClock(pool.raw.observedAt)}）` : "";
+  const overLeft = over ? claudeLeft(over) : null;
+  const reading = isCurrent ? `<b>余 ${escapeHtml(pair.left)}</b> · ${escapeHtml(used)}`
+    : escapeHtml((over ? ["已重置，等新读数", overLeft !== null ? `重置前余 ${formatQuotaPercent(overLeft)}` : "重置前余量未报告", raw]
+      : last !== null ? [`上次余 ${pair.left}`, raw || used]
+      : [expired && !inactive ? "已重置，等新读数" : status || "暂无余量读数", used]).filter(Boolean).join(" · "));
   const reset = resetsAt ? `${expired || inactive ? "原定" : "重置"} ${formatClock(resetsAt)}` : "重置未报告";
   const { observedAt, source: from } = over ?? pool;
   const note = last === null ? "" : lost ? claudeAgedNotes.disconnected
@@ -1974,7 +2090,8 @@ function renderClaudePools(data) {
   const container = $("#claude-pools");
   const summary = data.quotaSummary;
   const accounts = (data.accountModels || []).filter(a => a.accountKey !== "unassigned");
-  const settled = accounts.map(account => settleClaudePools(account, readAt(data)).map(pool => withFigure(account, pool)));
+  const settled = accounts.map(account => settleClaudePools(account, readAt(data))
+    .filter(pool => listedClaudeScope(account.slot, pool.limitScope)).map(pool => withFigure(account, pool)));
   claudePoolsDrawn = data;
   clearTimeout(claudePoolExpiry);
   const now = Date.now();
@@ -1996,10 +2113,10 @@ function renderClaudePools(data) {
     const detail = quota?.status === "observed" ? "" : quota?.detail || "服务未返回分池读数";
     return `<section class="claude-pool" data-selected="${selected}">
       <button class="claude-pick" type="button" data-claude-account="${index}" aria-pressed="${selected}">
-        ${escapeHtml(account.label)}<span>${selected ? "正在查看" : "查看账本"}</span></button>
+        ${escapeHtml(claudeAccountName(account))}<span>${selected ? "正在查看" : "查看账本"}</span></button>
       ${group("five_hour").map(row => claudePoolRow(row, summary, claudeLost)).join("")}
-      ${group("weekly_all").map(row => claudePoolRow(row, summary, claudeLost)).join("")}
-      ${special.map(row => claudePoolRow(row, summary, claudeLost)).join("") || '<div class="claude-subtitle">专属周池未报告</div>'}
+      ${listedClaudeScope(account.slot, "weekly_all") ? group("weekly_all").map(row => claudePoolRow(row, summary, claudeLost)).join("")
+        + (special.map(row => claudePoolRow(row, summary, claudeLost)).join("") || '<div class="claude-subtitle">单个模型的 7 天额度未报告</div>') : ""}
       ${detail ? `<div class="claude-subtitle">${escapeHtml(detail)}</div>` : ""}</section>`;
   });
   const html = `<div class="claude-pool-head"><h3>各账户额度</h3><span>${escapeHtml(state)}</span></div>
@@ -2021,7 +2138,8 @@ function renderClaudePools(data) {
 function renderClaudePeriods(data) {
   const container = $("#claude-periods"), periods = data.periods || [], partial = claudePartial(data);
   if (!container) return;
-  $("#claude-periods-account").textContent = displayedClaudeLabel() + " · 各周期用量";
+  const since = periods.find(period => period.side?.since)?.side.since;
+  $("#claude-periods-account").textContent = displayedClaudeLabel() + " · 各周期用量" + (since ? " · 后台调用 " + claudeSideSince(since) : "");
   // The overview counts all accounts. What the chosen one leaves of that is named with it.
   const rest = ({ allTokens, unassignedTokens }) => {
     const parts = [data.accountScope !== "all" && ["全部账户", allTokens],
@@ -2040,7 +2158,7 @@ function renderClaudePeriods(data) {
     if (newDay && ["today", "yesterday"].includes(period.key))
       return `<div><span>${escapeHtml(period.label)}</span><span class="claude-placeholder">新的一天，等新读数</span></div>`;
     const totals = period.totals || {};
-    if (!totals.messages) {
+    if (!totals.messages && !totals.totalTokens) {
       const unresolved = providerState.claudeOverview.accountScope === "unavailable";
       const text = unresolved ? "待选账户" : claudeReplaying(providerState.claudeOverview) ? "回放中" : "无响应记录";
       return `<div><span>${escapeHtml(period.label)}</span><span class="claude-placeholder">${text}</span>${rest(period)}</div>`;
@@ -2050,6 +2168,7 @@ function renderClaudePeriods(data) {
       <span>${escapeHtml(period.label)}</span>
       <strong title="${escapeHtml(`共 ${number(totals.totalTokens)} · 输入 ${number(totals.inputTokens)} · 输出 ${number(totals.outputTokens)} · 缓存写入 ${number(totals.cacheWriteTokens)} · 缓存读取 ${number(totals.cacheReadTokens)}`)}">${partial && known(totals.totalTokens) ? "已记 " : ""}${claudeCount(totals.totalTokens)}</strong>
       <small>${escapeHtml(cost)} · <span>${number(totals.messages)} 次调用</span> · <span>${number(totals.sessions)} 个会话</span></small>
+      ${period.side ? `<small title="${escapeHtml(claudeSideParts(period.side, claudeCount).join("\n"))}">${claudeSideText(period.side, claudeCount)}</small>` : ""}
       ${rest(period)}
     </div>`;
   }).join("");
@@ -2076,7 +2195,7 @@ function claudeCount(value, precise = false) {
 }
 
 function percentText(value) {
-  return formatPercent(value, Number.isInteger(value) ? 0 : 1);
+  return known(value) ? formatQuotaPercent(value) : "未知";
 }
 
 function setClaudeCalibration(enabled) {
@@ -2102,22 +2221,28 @@ function renderClaudeWindow(data) {
   const scoped = data.canCalibrateAccount !== false;
   setClaudeCalibration(scoped);
   const account = data.accountModels?.find(a => a.accountKey === data.accountScope);
-  $("#claude-calibration-scope").textContent = scoped ? `${account?.label || "所选账户"} · 5 小时手录供本机核对，原生读数不变。`
+  $("#claude-calibration-scope").textContent = scoped ? `${claudeAccountName(account) || "所选账户"} · 5 小时手录供本机核对，原生读数不变。`
     : "请先选择具体账户，再录入读数或编辑预算。";
   if (!scoped) {
     badge.textContent = "各账户额度独立";
     badge.className = "source-badge partial";
-    container.innerHTML = '<p class="unobserved">5 小时和周池按账户独立计算。请在总览选择账户查看本机窗口和手录读数。</p>';
+    container.innerHTML = '<p class="unobserved">5 小时额度和 7 天额度按账户独立计算。请在总览选择账户查看本机窗口和手录读数。</p>';
     return;
   }
   const desktop = data.desktopQuota;
   const age = (Date.now() - Date.parse(desktop?.observedAt)) / 3600000;
-  const desktopReads = [["5 小时已用", desktop?.fiveHourPercent, 5], ["7 天已用", desktop?.sevenDayPercent, 168]];
+  // After one round of 5 hours it no longer tells what is used now. The number stays, dimmed and with its age.
+  const old = age >= 5;
+  const desktopReads = [["5 小时额度已用", desktop?.fiveHourPercent, 5, "five_hour"], ["7 天额度已用", desktop?.sevenDayPercent, 168, "weekly_all"]];
   const observed = desktopReads.some(([,v])=>known(v));
-  const desktopReadout = `<div class="claude-desktop-quota"><small>Desktop 快照 · ${observed
-    ? formatClock(desktop.observedAt) + " · " + formatRelative(desktop.observedAt) : "未读取到百分比"}</small>
-    ${desktopReads.map(([label,p,hours]) => `<span class="${!known(p) || age >= hours ? "unobserved" : ""}">${label}
-      <strong>${known(p) ? percentText(p) + (age >= hours ? " · 过期" : "") : "未报告"}</strong></span>`).join("")}</div>`;
+  // What it once said was used stands too close to what is left now. It goes as soon as each limit it names was read later.
+  const later = scope => Date.parse(account?.slot && figureFor(account, claudeFigureId(account.slot, scope))?.readAt) > Date.parse(desktop.observedAt);
+  const replaced = observed && desktopReads.every(([,v,,scope]) => !known(v) || later(scope));
+  const desktopReadout = replaced ? "" : `<div class="claude-desktop-quota"><small>Claude 桌面版${observed
+    ? ` ${formatRelative(desktop.observedAt)}的读数（${formatClock(desktop.observedAt)}）` : " · 未读取到百分比"}</small>
+    ${desktopReads.map(([label,p,hours]) => `<span class="${!known(p) || old ? "unobserved" : ""}">${label}
+      <strong>${known(p) ? escapeHtml(percentText(p)) + (age >= hours ? " · 过期" : "") : "未报告"}</strong></span>`).join("")}
+    ${observed && old ? '<small>现在的数看上面的<a class="cf-link" href="#claude-pools">各账户额度</a></small>' : ""}</div>`;
   const five = data.fiveHour || {};
   const weekly = data.weekly || {};
   const block = data.activeBlock;
@@ -2131,7 +2256,7 @@ function renderClaudeWindow(data) {
   const usedPercent = block && !unpriced && budget > 0 && five.capacitySource === "budget" ? five.usedPercent : null;
   const hitAt = block?.limitHitAt;
   const closed = block && Date.parse(block.end) <= Date.now();
-  badge.textContent = [account?.label, progress, budget > 0 ? "手动预算" : "本机记录"].filter(Boolean).join(" · ");
+  badge.textContent = [claudeAccountName(account), progress, budget > 0 ? "手动预算" : "本机记录"].filter(Boolean).join(" · ");
   badge.className = incomplete ? "source-badge partial" : "source-badge exact";
   const head = block ? `<div class="claude-block-time">
       <strong>${escapeHtml(formatWindowRange(block.start, block.end))}</strong>
@@ -2139,21 +2264,21 @@ function renderClaudeWindow(data) {
     </div>
     <small class="claude-bounds">${block.officialBounds
       ? "起止时间取自 Claude 记录的重置时间。"
-      : "按本机首个请求向下取整到 10 分钟划窗。官方重置见各账户额度。"}</small>`
+      : "本机按首个请求自己划的 5 小时，不是官方重置。官方重置见各账户额度。"}</small>`
     : `<div class="empty-state compact">${incomplete ? "5 小时窗口待核对" : "本机未记录进行中的 5 小时窗口。"}</div>`;
 
   const meters = budget > 0 ? `<div class="claude-meter-row">
     <span>${incomplete ? "已读金额占预算" : "本机预算已用"}</span>
     <div class="claude-progress ${known(usedPercent) ? usedPercent >= 80 ? "warn" : "" : "unobserved"}">
       ${known(usedPercent) ? `<i style="width:${Math.min(100, Math.max(0, usedPercent)).toFixed(1)}%"></i>` : ""}
-    </div><strong>${known(usedPercent) ? percentText(usedPercent) : unpriced ? "费率未收录" : "等待本窗记录"}</strong>
+    </div><strong>${known(usedPercent) ? escapeHtml(percentText(usedPercent)) : unpriced ? "费率未收录" : "等待本窗记录"}</strong>
   </div>` : "";
   const stats = `<div class="claude-window-stats">
       <div><span>本窗已记 Token</span><strong>${block ? number(five.usedTokens) : incomplete ? "等待核对" : "暂无记录"}</strong>
         <small>${block ? unpriced ? "费率未收录" : "API 等价 " + formatUsd(five.usedUsd) : "等待本窗用量"}</small></div>
       <div><span>5 小时本机预算</span><strong>${budget > 0 ? formatUsd(budget) : "未设置"}</strong>
         <small>${known(usedPercent) ? "预算剩余 " + formatUsd(five.remainingUsd) : "可在下方设置"}</small></div>
-      <div><span>本窗手录已用</span><strong>${known(five.readingPercent) ? percentText(five.readingPercent) : block ? "未录入" : incomplete ? "等待核对" : "无活跃窗口"}</strong>
+      <div><span>本窗手录已用</span><strong>${known(five.readingPercent) ? escapeHtml(percentText(five.readingPercent)) : block ? "未录入" : incomplete ? "等待核对" : "无活跃窗口"}</strong>
         <small>${five.readingAt ? formatClock(five.readingAt) : "桌面用量圈"}</small></div>
       <div><span>近 15 分钟计价</span><strong>${known(five.costPerHour) && !unpriced ? formatUsd(five.costPerHour)+"/时" : "暂无计价"}</strong>
         <small>${known(five.windowCostPerHour) && !unpriced ? "本窗均值 " + formatUsd(five.windowCostPerHour) + "/时" : "按本机记录"}</small></div>
@@ -2163,7 +2288,7 @@ function renderClaudeWindow(data) {
   const share = item => historyInTokens ? item.totalTokens : item.costUsd;
   const scale = Math.max(...recent.map(share).filter(known), 0.0001) * 1.08;
   const history = recent.length ? `<div class="claude-history">
-      <header><span>最近的 5 小时窗口${incomplete ? " · 已读部分" : ""}</span><small>${historyInTokens ? "按 Token" : "按 API 等价成本"}</small></header>
+      <header><span>最近的本机 5 小时${incomplete ? " · 已读部分" : ""}</span><small>${historyInTokens ? "按 Token" : "按 API 等价成本"}</small></header>
       ${recent.map(item => {
         const tag = item.limitHitAt ? "触顶" : item.isActive && Date.parse(item.end) > Date.now() ? "进行中" : "";
         const cost = item.totalTokens > 0 && !item.costUsd ? "费率未收录" : formatUsd(item.costUsd);
@@ -2184,7 +2309,7 @@ function renderClaudeWindow(data) {
   const expanded = container.querySelector(".claude-readings")?.open;
   const focusReadings = document.activeElement?.matches(".claude-readings summary");
   const manual = readings.length ? `<details class="claude-readings"${expanded ? " open" : ""}><summary>手录记录 · ${readings.length} 次</summary>
-    ${readings.map(point => `<div>${claudeStamp(point.at)} · 已用 ${percentText(point.percent)}</div>`).join("")}</details>` : "";
+    ${readings.map(point => `<div>${claudeStamp(point.at)} · 已用 ${escapeHtml(percentText(point.percent))}</div>`).join("")}</details>` : "";
   const progressNote = incomplete ? `<p class="forecast-note">${progress} · 截至 ${formatClock(data.generatedAt)}，仅计已入账部分。</p>` : "";
   container.innerHTML = `${desktopReadout}${progressNote}<div class="claude-window-layout">
       <div class="claude-window-main">${head}${meters}${stats}
@@ -2205,9 +2330,9 @@ function renderClaudeAccountModels(data) {
   const active = current.length === 1 ? current[0] : null;
   const selected = accounts.find(account => account.accountKey === data.accountScope);
   if (select) {
-    const follows = active ? `${active.label}（跟随桌面）` : "跟随桌面 · 账户未确认";
+    const follows = active ? `${claudeAccountName(active)} · 跟随桌面` : "跟随桌面 · 账户未确认";
     const options = `<option value="current">${escapeHtml(follows)}</option><option value="all">全部本机记录</option>` + accounts.map(account =>
-      `<option value="${escapeHtml(account.accountKey)}">${escapeHtml(account.label)}</option>`
+      `<option value="${escapeHtml(account.accountKey)}">${escapeHtml(claudeAccountName(account))}</option>`
     ).join("") + (accounts.some(a => a.accountKey === "unassigned") ? "" : '<option value="unassigned">账户未归属</option>');
     if (select.dataset.options !== options) {
       select.innerHTML = options;
@@ -2221,7 +2346,7 @@ function renderClaudeAccountModels(data) {
     status.hidden = false;
     status.textContent = data.accountScope === "unavailable" ? "Desktop 账户尚未确认。"
       : data.accountScope === "all" ? "包含全部本机用量与账户未归属的记录。"
-      : hasSubtotal ? `${selected.label} · ${claudeCount(selected.totals.totalTokens)} Token · ${number(selected.totals.messages)} 次调用`
+      : hasSubtotal ? `${claudeAccountName(selected)} · ${claudeCount(selected.totals.totalTokens)} Token · ${number(selected.totals.messages)} 次调用`
         : displayedClaudeLabel() + " · 近 30 天未记录响应";
   }
   renderClaudeModels(data.models ?? [], data.accountScope !== "all");
@@ -2241,7 +2366,7 @@ function renderClaudeModels(models, accountFiltered = false) {
     const priceKnown = model.priced || totals.costUsd > 0;
     const share = known(model.tokenShare) ? Math.max(0, Math.min(1, model.tokenShare)) : null;
     const color = modelSeries(model.model || model.label);
-    const shareText = share == null ? "未报告" : share > 0 && share < 0.001 ? "不足 0.1%" : `${(share * 100).toFixed(1)}%`;
+    const shareText = share == null ? "未报告" : formatQuotaPercent(share * 100);
     return `<div class="claude-model-row">
       <div class="claude-model-name"><i class="${color}"></i><strong>${escapeHtml(model.label)}</strong>${priceKnown ? "" : '<small class="unpriced">未收录价格</small>'}</div>
       <div class="claude-model-share"><div class="rank-track${share == null ? " unobserved" : ""}">${share == null ? "" : '<i class="'+color+'" style="width:'+share * 100+'%"></i>'}</div><small>Token 占比 ${escapeHtml(shareText)}</small></div>
@@ -2262,12 +2387,14 @@ function claudeBins(timeline) {
   const start = Date.parse(timeline.start);
   const end = Date.parse(timeline.end);
   const step = timeline.bucketMinutes * 60000;
-  const count = Math.ceil((end - start) / step);
+  // Buckets stand on the clock. The first one only covers what the range has of it.
+  const first = Math.floor(start / step) * step;
+  const count = Math.ceil((end - first) / step);
   const bins = Array.from({ length: count }, (_, i) => ({
-    start: start + i * step, end: Math.min(end, start + (i + 1) * step),
+    slot: first + i * step, start: Math.max(start, first + i * step), end: Math.min(end, first + (i + 1) * step),
     total: null, partial: false, rows: [], events: [],
   }));
-  const indexAt = at => Math.floor((at - start) / step);
+  const indexAt = at => Math.floor((at - first) / step);
   timeline.series.forEach((model, index) => {
     for (const point of model.points || []) {
       const bin = bins[indexAt(Date.parse(point.bucketStart))];
@@ -2322,7 +2449,7 @@ function selectClaudeBucket(index, { manual = true, announce = false, tooltip = 
   const label = claudeBucketTime(bin);
   const events = bin.events.slice();
   if (bin.start < generated && generated < bin.end) events.push("已读至 " + formatClock(generated));
-  if (manual) claudeChart.selectedAt = bin.start;
+  if (manual) claudeChart.selectedAt = bin.slot;
   const reading = [label, total, ...parts, ...events].join("；");
   const input = $("#claude-bucket-index");
   if (input.valueAsNumber !== index) input.value = index;
@@ -2437,7 +2564,7 @@ function renderClaudeTimeline(timeline) {
   $("#claude-bucket-index").disabled = false;
   $("#claude-bucket-index").max = bins.length-1;
   claudeChart = { bins, generated, start, end };
-  const kept = bins.findIndex(bin => bin.start === previous);
+  const kept = bins.findIndex(bin => bin.slot === previous);
   const recent = bins.findLastIndex(bin => bin.total !== null);
   selectClaudeBucket(kept >= 0 ? kept : recent >= 0 ? recent : last, { manual: kept >= 0 });
 }
@@ -2514,7 +2641,7 @@ function renderClaudeSessions(list) {
       <td data-label="最近活动" title="${escapeHtml(formatClock(session.lastAt))}">${escapeHtml(formatRelative(session.lastAt))}</td>
     </tr>`;
   }).join("");
-  if (body.innerHTML !== html) body.innerHTML = html;
+  if (body.innerHTML !== html && !globalThis.__tsI18n?.sameMarkup(body, html)) body.innerHTML = html;
 }
 
 function syncBudgetForm(budgets) {
@@ -2523,6 +2650,73 @@ function syncBudgetForm(budgets) {
   const week = $("#claude-budget-week");
   if (five && document.activeElement !== five) five.value = budgets.fiveHourUsd ?? "";
   if (week && document.activeElement !== week) week.value = budgets.weeklyUsd ?? "";
+}
+
+function claudeScopeOf(account) {
+  // "current" is a selection alias, never an account cache key.
+  const current = (providerState.claudeOverview ?? claudePoolsDrawn)?.accountModels?.filter(item => item.isCurrent) ?? [];
+  return account === "current" ? (current.length === 1 ? current[0].accountKey : null) : account;
+}
+
+function showClaudeAccount(next) {
+  const previous = providerState.claudeOverview, scope = claudeScopeOf(next);
+  const select = $("#claude-account-scope"), listed = select.value;
+  providerState.claudeAccount = next;
+  select.value = next;
+  // An account that the list does not have yet comes into it with its first answer.
+  if (select.value !== next) select.value = listed;
+  // The same account under its other name: nothing on the page changes.
+  if (previous && previous.accountScope === scope && !claudeScopeLostAt) {
+    providerState.displayedAccount = next;
+    return;
+  }
+  const cached = claudeAccountSnapshots.get(scope);
+  resetClaudeAccountDisplay(cached ? "正在更新所选账户" : "正在读取所选账户");
+  if (cached) {
+    providerState.claudeOverview = cached;
+    renderClaude(cached);
+    claudeForecast?.show(cached);
+    for (const panel of Object.keys(claudeDetails)) void loadClaudeDetail(panel, true, true);
+  } else {
+    if (claudePoolsDrawn) renderClaudePools({ ...claudePoolsDrawn, accountScope: scope });
+    nameClaudeModels(scope);
+  }
+}
+
+// The link of a card opens the tables of that account. It is for this look only: `claudeChosen` is the account that the
+// page follows otherwise, and is back as soon as the page is left or another one is picked. `claudeCard` is the card that
+// was clicked last, until an answer of its account is there. As long as the ledger cannot name that account, the page
+// keeps the tables that it has. `claudeNamed` says that its accounts are those who are signed in now.
+let claudeChosen = null, claudeCard = null, claudeNamed = false;
+function lookAtClaude(card) {
+  if (claudeCard !== card) dropClaudeCard();
+  claudeCard = card;
+  // The card says which account it is with the beginning of the key that the ledger has. The name of the card alone may
+  // stand for someone else in a ledger that was read before another login.
+  const account = claudePoolsDrawn?.accountModels?.find(row => card.account ? row.accountKey.startsWith(card.account)
+    : claudeNamed && row.slot === card.slot)?.accountKey;
+  if (!account) return false;
+  card.account = account;
+  if (account !== providerState.claudeOverview?.accountScope || claudeScopeLostAt) {
+    const own = claudeChosen ?? providerState.claudeAccount, back = claudeScopeOf(own) === account;
+    claudeChosen = back ? null : own;
+    showClaudeAccount(back ? own : account);
+    void refreshClaude({ force: true });
+  }
+  if (card.settled?.(true)) $(card.target ?? "#claude-recent-title").scrollIntoView();
+  return true;
+}
+function dropClaudeCard() {
+  const card = claudeCard;
+  claudeCard = null;
+  card?.settled?.(false);
+}
+function endClaudeLook() {
+  dropClaudeCard();
+  if (claudeChosen === null) return;
+  const own = claudeChosen;
+  claudeChosen = null;
+  showClaudeAccount(own);
 }
 
 function initializeClaudeControls() {
@@ -2541,24 +2735,9 @@ function initializeClaudeControls() {
   });
   const select = $("#claude-account-scope");
   select.addEventListener("change", () => {
-    const next = select.value;
-    const previous = providerState.claudeOverview;
-    // "current" is a selection alias, never an account cache key.
-    const current = previous?.accountModels?.filter(account => account.isCurrent) ?? [];
-    const scope = next === "current" ? (current.length === 1 ? current[0].accountKey : null) : next;
-    providerState.claudeAccount = next;
-    // The same account under its other name: nothing on the page changes.
-    if (previous && previous.accountScope === scope && !claudeScopeLostAt) providerState.displayedAccount = next;
-    else {
-      const cached = claudeAccountSnapshots.get(scope);
-      resetClaudeAccountDisplay(cached ? "正在更新所选账户" : "正在读取所选账户");
-      if (cached) {
-        providerState.claudeOverview = cached;
-        renderClaude(cached);
-        claudeForecast?.show(cached);
-        for (const panel of Object.keys(claudeDetails)) void loadClaudeDetail(panel, true, true);
-      } else if (claudePoolsDrawn) renderClaudePools({ ...claudePoolsDrawn, accountScope: scope });
-    }
+    claudeChosen = null;
+    dropClaudeCard();
+    showClaudeAccount(select.value);
     void refreshClaude({ force: true });
   });
   $("#claude-pools").addEventListener("click", event => {
@@ -2596,7 +2775,7 @@ function initializeClaudeControls() {
     const button = event.currentTarget;
     const status = $("#claude-rescan-status");
     const selection = providerState.claudeSelection;
-    const label = button.textContent;
+    const label = (globalThis.__tsI18n?.sourceText(button) ?? button.textContent);
     const focused = document.activeElement === button;
     button.disabled = true;
     button.textContent = "正在扫描…";
@@ -2811,8 +2990,8 @@ function syncOverviewStatus() {
   const reasons = (path?.reasons ?? []).map(explain);
   if (outcome?.reason && !path?.reasons.includes(outcome.reason)) reasons.push(explain(outcome.reason));
   const ds = activeGlanceView === "deepseek";
-  const count = ds && switchRoot("deepseek")?.dataset.countState;
-  const counts = {ready:"已核用量",partial:"部分用量",previous:"上次快照",loading:"首次读取",
+  const { countState: count, countPeriod = "" } = ds && switchRoot("deepseek")?.dataset || {};
+  const counts = {ready:countPeriod ? countPeriod + "已核" : "已核用量",partial:countPeriod + "部分用量",previous:"上次快照",loading:"首次读取",
     missing:"计数暂缺",failed:"刷新失败"};
   const warming = refreshing && !persisted && (!path || unavailable) && outcome?.status !== "unavailable";
   const label = failed ? (path ? "刷新失败，保留上次数据" : "本机读取失败")
@@ -2821,7 +3000,7 @@ function syncOverviewStatus() {
   const savedAt = persisted ? "上次打开 " + formatClock(persisted.receivedAt) + " 的快照" : "";
   const accessible = [ds ? "DeepSeek 用量" : "四家总览状态", label, savedAt,
     refreshing && !failed && !warming && "后台核对", ...reasons].filter(Boolean).join(" · ");
-  if (link.title !== accessible) link.title = accessible;
+  link.removeAttribute("title");
   if (link.getAttribute("aria-label") !== accessible) link.setAttribute("aria-label", accessible);
   if (badge.lastElementChild.textContent !== label) badge.lastElementChild.textContent = label;
   badge.className = "status-pill " + (failed || count === "failed" || unavailable && !warming ? "error"
@@ -2911,6 +3090,9 @@ async function revalidateGlance(id, reason) {
   if (glanceWarmDone && revision > lastCodexRevision && Date.now() - lastCodexPrewarm >= 60000 && id === activeGlanceView
       && Date.now() - shownAt >= lookMilliseconds) {
     await prewarmLegacyCodex();
+  }
+  if (id === "overview" && typeof notifyHarnessesOverviewUpdated === "function") {
+    notifyHarnessesOverviewUpdated();
   }
 }
 
@@ -3019,6 +3201,7 @@ function initializeGlance() {
   document.getElementById("deepseek-view")?.addEventListener("tokenscope:deepseek-state", () => {
     if (activeGlanceView === "deepseek") syncOverviewStatus();
   });
+  $("#anthropic-view")?.addEventListener("tokenscope:claude-account", ({ detail }) => lookAtClaude(detail));
   const unmountQuickLook = mountQuickLook(document, glanceStore, storage, (id, key) => {
     // A drill-through should not replace the normal startup preference.
     applyProvider(id, { persist: false });
@@ -3054,7 +3237,7 @@ function initializeGlance() {
       windowLabel: t3Glance.windowLabel, accountLabels: ACCOUNT_LABELS } };
   void attachGlanceView("openai", async () => createOpenAiUsage, deps);
   void attachGlanceView("deepseek", async () => (await import("./deepseek.js")).createDeepSeekView, deps);
-  const attachViews = loaders => void Promise.allSettled(Object.entries(loaders)
+  const attachViews = loaders => Promise.allSettled(Object.entries(loaders)
     .map(([id, load]) => attachGlanceView(id, load, deps))).then(pageDrawn);
   const attachDefaultViews = () => attachViews({
     overview: async () => (await import("./overview-dashboard.js")).createOverviewView,
@@ -3069,11 +3252,22 @@ function initializeGlance() {
     preview: "0",
   };
   if (params.has("variant") || params.has("mix") || defaultVariant) {
-    void import("./variant-loader.js").then(({ parseVariantConfig, createVariantOrchestrator }) => {
+    void import("./variant-loader.js").then(({ parseVariantConfig, applyVariantConfig, createVariantOrchestrator }) => {
       const config = parseVariantConfig(search, defaultVariant);
-      if (!config.enabled) return attachDefaultViews();
-      const orchestrator = createVariantOrchestrator({ document, config, api, heroApi: api, ...deps });
-      attachViews(Object.fromEntries(["overview", "anthropic", "google"].map(id => [id, () => orchestrator.loadView(id)])));
+      if (!config.enabled) {
+        applyVariantConfig(document, config);
+        void attachDefaultViews().then(() => scrollClassicCompare(location.hash));
+        return;
+      }
+      const orchestrator = createVariantOrchestrator({ document, config, api, heroApi: api, ...deps,
+        onForecastUpdate(conversions) {
+          const enabled = conversions.unifiedEnabled("openai");
+          const wasEnabled = Boolean(providerState.forecastConversions);
+          providerState.forecastConversions = enabled ? conversions : null;
+          if (enabled || wasEnabled) renderForecast();
+        },
+      });
+      void attachViews(Object.fromEntries(["overview", "anthropic", "google"].map(id => [id, () => orchestrator.loadView(id)])));
     });
   } else attachDefaultViews();
   glanceStore.subscribe("status", () => true, () => {
@@ -3091,12 +3285,18 @@ function initializeGlance() {
       glanceRouteTimes.clear();
       clearTimeout(glanceRefreshTimer);
       void revalidateGlance(activeGlanceView, "generation");
+      notifyHarnessesOverviewUpdated({ force: true });
     }
     lastGlanceFence = fence;
+    if (!harnessesOverviewBootstrapped && glanceStore.header(overviewRoute)) {
+      harnessesOverviewBootstrapped = true;
+      scheduleHarnessesMount();
+    }
     if (["overview", "deepseek", "google", "anthropic"].includes(activeGlanceView)) syncSourceStatus();
   });
   new MutationObserver(syncGlanceAlignment).observe($("#dashboard-grid"), { attributes: true, attributeFilter: ["class"] });
   window.addEventListener("beforeunload", () => {
+    disposeHarnessesMount();
     unmountQuickLook?.();
     clearTimeout(glanceRefreshTimer);
     clearTimeout(glanceHiddenTimer);
@@ -3104,6 +3304,71 @@ function initializeGlance() {
     keepLastLook(true);
     glanceStore.dispose();
   });
+}
+
+let harnessesController = null;
+let harnessesMountRequested = false;
+let harnessesMountTimer = null;
+let harnessesDisposed = false;
+let harnessesOverviewBootstrapped = false;
+
+function scheduleHarnessesMount() {
+  if (harnessesDisposed || harnessesMountRequested || harnessesController) return;
+  if (!harnessesOverviewBootstrapped && glanceStore?.header?.(overviewRoute)) {
+    harnessesOverviewBootstrapped = true;
+  }
+  if (viewMode !== "full" || activeGlanceView !== "overview" || !harnessesOverviewBootstrapped) return;
+  if (!readToken()) return;
+  const harnessesMount = document.getElementById("ov-harnesses-root");
+  if (!harnessesMount) return;
+  harnessesMountRequested = true;
+  harnessesMountTimer = setTimeout(() => {
+    harnessesMountTimer = null;
+    if (harnessesDisposed || activeGlanceView !== "overview" || !readToken()) {
+      harnessesMountRequested = false;
+      return;
+    }
+    void import("./harnesses-controller.js").then(({ mountHarnessesController }) => {
+      if (harnessesDisposed || harnessesController) return;
+      if (viewMode !== "full" || activeGlanceView !== "overview" || !readToken()) {
+        harnessesMountRequested = false;
+        return;
+      }
+      harnessesController = mountHarnessesController(harnessesMount, {
+        overviewRoot: document.getElementById("overview-dashboard"),
+        getToken: readToken,
+        tz: localZone,
+        locale: () => document.documentElement?.lang || "zh-CN",
+        onResponse: noteBuild,
+        onUnauthorized: () => onLegacyUnauthorized?.(),
+        autoLoad: true,
+      });
+    }).catch(() => {
+      harnessesMountRequested = false;
+    });
+  }, 0);
+}
+
+function notifyHarnessesOverviewUpdated(options = {}) {
+  if (harnessesDisposed) return;
+  if (!harnessesOverviewBootstrapped && glanceStore?.header?.(overviewRoute)) {
+    harnessesOverviewBootstrapped = true;
+  }
+  if (!harnessesController) {
+    scheduleHarnessesMount();
+    return;
+  }
+  harnessesController.notifyOverviewUpdated?.(options);
+}
+globalThis.addEventListener?.("tokenscope:langchange", () => harnessesController?.render());
+
+function disposeHarnessesMount() {
+  harnessesDisposed = true;
+  harnessesMountRequested = false;
+  clearTimeout(harnessesMountTimer);
+  harnessesMountTimer = null;
+  harnessesController?.dispose();
+  harnessesController = null;
 }
 
 // The compact page has one card of the overview packet and nothing else of it.
@@ -3133,6 +3398,8 @@ const glancePrewarmPlan = {
   overviewReady() {
     scheduleGlanceRefresh();
     readClaudeAhead();
+    harnessesOverviewBootstrapped = true;
+    scheduleHarnessesMount();
   },
   legacy: prewarmLegacyCodex,
   done() {
@@ -3152,10 +3419,61 @@ const glancePrewarmPlan = {
   },
 };
 
+function decodeOverviewHashId(hash) {
+  if (typeof hash !== "string" || !hash.startsWith("#")) return "";
+  try { return decodeURIComponent(hash.slice(1)); } catch { return hash.slice(1); }
+}
+
+function isOverviewCompareHash(hash) {
+  const id = decodeOverviewHashId(hash);
+  return id === "ov-compare" || id.startsWith("ov-compare-");
+}
+
+function scrollClassicCompare(hash) {
+  if (viewMode !== "full" || document.documentElement.dataset.uiVariant || !isOverviewCompareHash(hash)) return;
+  const id = decodeOverviewHashId(hash);
+  const align = () => {
+    const compare = document.getElementById("ov-compare");
+    if (!compare || compare.closest("[hidden]") || !compare.getClientRects().length) return false;
+    const raw = document.getElementById(id);
+    const target = raw && (raw === compare || compare.contains(raw)) ? raw : compare;
+    const scrollTarget = target.closest(".uf-window, .ov-basis, section") || compare;
+    const focusTarget = target === compare
+      ? document.getElementById("ov-compare-h") || compare
+      : target.closest(".uf-window")?.querySelector("h4")
+        || (target.matches("section") ? target.querySelector("h3") : null)
+        || target;
+    scrollTarget.scrollIntoView({ block: "start", behavior: "instant" });
+    const active = document.activeElement;
+    if (!active || active === document.body || active === document.documentElement || !compare.contains(active)) {
+      if (!focusTarget.hasAttribute("tabindex")) focusTarget.tabIndex = -1;
+      focusTarget.focus({ preventScroll: true });
+    }
+    return true;
+  };
+  const shell = document.getElementById("app-shell");
+  if (shell?.hidden) {
+    const observer = new MutationObserver(() => {
+      if (!shell.hidden) {
+        observer.disconnect();
+        requestAnimationFrame(align);
+      }
+    });
+    observer.observe(shell, { attributes: true, attributeFilter: ["hidden"] });
+    return;
+  }
+  requestAnimationFrame(align);
+}
+
 if (viewMode === "full") {
   t3Dashboard = createT3Dashboard($("#t3-dashboard"), api, () => lastReplies);
   initializeClaudeControls();
   initializeGlance();
+  window.addEventListener("hashchange", () => {
+    if (!isOverviewCompareHash(location.hash)) return;
+    if (activeGlanceView !== "overview") applyProvider("overview", { persist: false });
+    scrollClassicCompare(location.hash);
+  });
 }
 if (viewMode === "compact") followOpenAiUsage();
 initializeProviderSwitch();

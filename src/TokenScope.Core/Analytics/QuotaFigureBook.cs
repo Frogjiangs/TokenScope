@@ -12,7 +12,8 @@ internal sealed record QuotaReading(string[] Providers, QuotaFigure[] Figures, Q
 
 /// <summary>
 /// The one list of quota figures. The pages, the small windows and the tray read it, and every read of the sources goes
-/// into it. A number stays with its time until the same pool has been read again, or until its account has gone.
+/// into it. A number stays with its time until the same pool has been read again, or until its account has gone. While
+/// the login file of an account cannot be read nobody knows whether it has: its numbers are the last ones then.
 /// </summary>
 internal sealed class QuotaFigureBook
 {
@@ -28,11 +29,13 @@ internal sealed class QuotaFigureBook
     private readonly OverviewAccountHeld? _held;
     private readonly QuotaHistoryMembers _history = new();
     private readonly string? _file;
-    private QuotaFigure[]? _figures;
+    private volatile QuotaFigure[]? _figures;
     private QuotaFigure[]? _written;
     private long? _writtenAt;
     private long _scope;
-    private readonly List<(string Key, long ReadIn)> _carriedClaude = [];
+    // Logins of Claude that a change of accounts carried over, and what was said of them: there, or null while a login file
+    // cannot be read. Nothing tells us when that ends with a sign-out, so they are asked for again until it is settled.
+    private readonly List<(string Key, long ReadIn, bool? There)> _carriedClaude = [];
 
     internal QuotaFigureBook(ISnapshotRevisionTracker tracker, OverviewAccountHeld? held, string? file = null)
     {
@@ -46,6 +49,21 @@ internal sealed class QuotaFigureBook
     };
 
     internal string ClaudeHistoryReference(string owner) => _history.Reference("anthropic", owner);
+
+    /// <summary>
+    /// Lock-free read of the current Google account owner order matching <see cref="Named"/>
+    /// (oldest/retained slot order first), without invoking <c>Follow</c> or touching any provider lock.
+    /// </summary>
+    internal string[] GoogleOwnerOrder()
+    {
+        if (_figures is not { } figures) return [];
+        return [.. figures
+            .Where(f => f.Provider == "google" && !string.IsNullOrEmpty(f.Owner))
+            .OrderBy(f => Account(f.Id).Length)
+            .ThenBy(f => Account(f.Id), StringComparer.Ordinal)
+            .Select(f => f.Owner!)
+            .Distinct(StringComparer.Ordinal)];
+    }
 
     internal object HistoryMembers(QuotaReading? forPacket = null)
     {
@@ -81,25 +99,30 @@ internal sealed class QuotaFigureBook
                 Follow(current);
             // Providers includes failed reads. Only a returned scope proves this projection
             // read the labels. A successful empty projection withdraws the old slots in Follow.
-            if (_carriedClaude.Count != 0 && read.Owners.Any(o => o.Provider == "anthropic")) _carriedClaude.Clear();
+            // It says nothing of a login whose file cannot be read.
+            if (_carriedClaude.Count != 0 && read.Owners.Any(o => o.Provider == "anthropic")) _carriedClaude.RemoveAll(login => login.There == true);
             _history.Take(read.Owners, fence.ScopeEpoch);
             var before = (_figures ?? []).ToLookup(f => read.Providers.Contains(f.Provider));
             var known = before[true].Where(f => !Replaced(f)).ToList();
             List<QuotaFigure> next = [];
             foreach (var found in read.Figures)
             {
+                // An offline label can still name the previous account in this slot. It cannot
+                // update the pending login's figures or add another pool to that login.
+                if (found.Provider == "anthropic" && found.Owner == found.ScopeKey
+                    && known.Any(f => AwaitingLogin(f) && f.Slot == found.Slot)) continue;
                 var figure = found with { ReadIn = fence.ScopeEpoch };
                 var last = known.FirstOrDefault(f => SamePool(f, figure));
                 if (last is not null) known.Remove(last);
-                next.Add(last is null ? figure : Follows(last, figure, now));
+                next.Add(last is null ? figure : Follows(Readable(last), figure, now));
             }
             foreach (var last in known)
             {
                 // The source answers and no longer names this window: once its round is over there is nothing left to wait for.
                 if (last.ResetsAt <= now && read.Figures.Any(f => f.Hold is null && f.Provider == last.Provider && f.Owner == last.Owner)) continue;
                 var owner = Owners(last).FirstOrDefault(o => o.Owner == last.Owner);
-                // Of an account that was there before the start nothing is known yet.
-                var figure = last.LastRun && owner is null || last.SeenAt > at || last.Hold == "inactive" ? last : last with { Hold = "lost" };
+                // Of an account that was there before the start nothing is known yet, nor of one whose login file cannot be read.
+                var figure = last.LastRun && owner is null || last.Unread is not null || last.SeenAt > at || last.Hold == "inactive" ? last : last with { Hold = "lost" };
                 if (owner is not null) figure = figure with { ScopeKey = owner.ScopeKey, ReadIn = fence.ScopeEpoch, LastRun = false };
                 if (figure.Provider == "google" || next.All(f => f.Id != figure.Id)) next.Add(figure);
             }
@@ -109,8 +132,10 @@ internal sealed class QuotaFigureBook
             return true;
         }
 
+        // A label cannot confirm a login after a restart or while its file cannot be read.
+        static bool AwaitingLogin(QuotaFigure f) => f.Provider == "anthropic" && (f.LastRun || f.Unread is not null);
         IEnumerable<QuotaOwner> Owners(QuotaFigure figure) => read.Owners.Where(o => o.Provider == figure.Provider
-            && (o.Provider != "anthropic" || o.Slot == figure.Slot));
+            && (o.Provider != "anthropic" || o.Slot == figure.Slot) && (!AwaitingLogin(figure) || o.Owner != o.ScopeKey));
         bool Replaced(QuotaFigure figure) => (figure.LastRun || figure.Provider == "anthropic")
             && Owners(figure).Any() && Owners(figure).All(o => o.Owner != figure.Owner);
     }
@@ -118,6 +143,12 @@ internal sealed class QuotaFigureBook
     // OpenAI has one account at a time, and not every reading of it says which.
     private static bool SamePool(QuotaFigure a, QuotaFigure b) => a.Provider == b.Provider && Pool(a.Id) == Pool(b.Id)
         && (a.Owner == b.Owner || a.Provider == "openai" && (a.Owner is null || b.Owner is null));
+
+    // The file can be read again, or it cannot. A limit that does not count is none in either case, and a contradiction is one.
+    private static QuotaFigure Readable(QuotaFigure figure) => figure.Unread is not { } before ? figure
+        : figure with { Hold = before.Hold, Reason = before.Reason, Unread = null };
+    private static QuotaFigure Unreadable(QuotaFigure figure) => figure.Unread is not null ? figure
+        : figure with { Hold = figure.Hold is "inactive" or "conflict" ? figure.Hold : "unconfirmed", Reason = null, Unread = (figure.Hold, figure.Reason) };
 
     private static QuotaFigure Follows(QuotaFigure last, QuotaFigure found, DateTimeOffset now)
     {
@@ -129,10 +160,12 @@ internal sealed class QuotaFigureBook
         if (found.Hold == "unconfirmed" && GoesOn(last.Named, found)) found = found with { Hold = null };
         found = found with { Named = found.Named ?? last.Named };
         // A read that took longer, or a source that is behind, knows nothing newer.
-        if (last.SeenAt > found.SeenAt && last.SeenAt <= now)
+        if (last.SeenAt > found.SeenAt && last.SeenAt <= now + QuotaFigure.ClockTolerance)
             return last with { Id = id, Owner = owner, ScopeKey = found.ScopeKey, ReadIn = found.ReadIn,
                 Hold = last.LastRun ? found.Hold : last.Hold, LastRun = false };
         if (found.Hold is null or "inactive" && found.Left.HasValue) return found with { Owner = owner };
+        // The source says that a limit does not count, and not how much of it was used. What was used in this round it was.
+        if (found.Hold == "inactive" && last.Left < 100 && last.ResetsAt > now) found = found with { Hold = "lost" };
         var number = last.Left.HasValue && !(found.Left.HasValue && found.ReadAt > last.ReadAt) ? last : found;
         return found with { Owner = owner, Source = number.Source, Left = number.Left, ReadAt = number.ReadAt, StaleAt = number.StaleAt,
             ResetsAt = number.ResetsAt, Hold = found.Hold ?? "lost", SeenAt = found.SeenAt ?? last.SeenAt };
@@ -154,9 +187,9 @@ internal sealed class QuotaFigureBook
             return;
         }
         // While a projection is outstanding, the tray and the page usually ask about
-        // the same logins. Rebuild the list only when one is no longer confirmed.
-        foreach (var (key, readIn) in _carriedClaude)
-            if (_held?.Invoke("anthropic", key, current.BootId, readIn) != true)
+        // the same logins. Rebuild the list only when something else is said of one.
+        foreach (var (key, readIn, there) in _carriedClaude)
+            if (_held?.Invoke("anthropic", key, current.BootId, readIn) != there)
             {
                 Follow(current);
                 return;
@@ -175,18 +208,21 @@ internal sealed class QuotaFigureBook
         {
             if (!known.TryGetValue((provider, key, readIn), out var answer))
             {
-                known[(provider, key, readIn)] = answer = _held?.Invoke(provider, key, current.BootId, readIn);
+                known[(provider, key, readIn)] = answer = _held is null ? false : _held(provider, key, current.BootId, readIn);
                 // A previously valid slot can still be using the labels from the last scope.
-                if (provider == "anthropic" && answer == true) _carriedClaude.Add((key, readIn));
+                if (provider == "anthropic" && answer != false) _carriedClaude.Add((key, readIn, answer));
             }
             return answer;
         }
 
         if (_held is not null) _history.Follow(changed, Held);
         if (_figures is null || changed == SnapshotSource.None) return;
-        var left = _figures.Where(f => f.LastRun || (changed & SourceOf(f.Provider)) == 0
-            || f.ScopeKey is { } key && Held(f.Provider, key, f.ReadIn) == true).ToArray();
-        if (left.Length < _figures.Length) _figures = QuotaFigures.Ordered(Named(left, _figures));
+        var left = _figures.Select(f => f.LastRun || (changed & SourceOf(f.Provider)) == 0 ? f
+            : (f.ScopeKey is { } key ? Held(f.Provider, key, f.ReadIn) : false) switch
+            {
+                true => Readable(f), null when f.Provider == "anthropic" => Unreadable(f), _ => null
+            }).OfType<QuotaFigure>().ToArray();
+        if (!left.SequenceEqual(_figures, ReferenceEqualityComparer.Instance)) _figures = QuotaFigures.Ordered(Named(left, _figures));
     }
 
     // The first Google account is "google", the next one "google-2". Each keeps its name when another one comes; when one
@@ -236,7 +272,7 @@ internal sealed class QuotaFigureBook
         {
             if (file is null || JsonSerializer.Deserialize<KeptFile>(File.ReadAllText(file)) is not { Format: Format, Figures: { } kept }
                 || kept.Any(k => k is not { Figure: { Id: { } id, Provider: not null, Slot: not null, Source: not null } } || !id.Contains('.'))) return null;
-            return QuotaFigures.Ordered(kept.Select(k => k.Figure with { Hold = "unconfirmed", Owner = k.Owner, SeenAt = k.SeenAt, WindowName = k.WindowName, LastRun = true }));
+            return QuotaFigures.Ordered(kept.Select(k => k.Figure with { Hold = "unconfirmed", Reason = null, Owner = k.Owner, SeenAt = k.SeenAt, WindowName = k.WindowName, LastRun = true }));
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or NotSupportedException)
         {

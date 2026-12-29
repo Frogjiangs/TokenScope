@@ -96,23 +96,72 @@ public sealed partial class TelemetryRepository
                  AND (a.effective_from_ordinal IS NULL OR o.event_ordinal >= a.effective_from_ordinal)))
         """;
 
+    // A closed singleton range is equality. It still seeks when ANALYZE has seen
+    // only null revocation targets and estimates an equality would match every link.
     private const string CodexRateLimitActiveLinkPredicate =
         $"""
         a.relation = 'asserts'
         AND NOT EXISTS (
             SELECT 1 FROM codex_rate_limit_account_links AS r
-            WHERE r.relation = 'revokes' AND r.revokes_link_key = a.link_key)
+            WHERE r.relation = 'revokes' AND r.revokes_link_key BETWEEN a.link_key AND a.link_key)
         AND {CodexRateLimitScopePredicate}
         """;
 
-    private int _codexRateLimitObservationLayoutVersion;
+    private sealed record CodexObservationLayoutCache(
+        int LayoutVersion,
+        WeakReference<SQLitePCL.sqlite3>? ConnectionHandle,
+        DatabaseFileStamp? FileStamp,
+        long PoolClearGeneration);
 
-    public async Task EnsureCodexRateLimitObservationSchemaAsync(
+    private CodexObservationLayoutCache? _codexRateLimitObservationLayout;
+
+    // Deterministic test hook invoked inside the write transaction after Ensure has
+    // confirmed a layout version, before the INSERT columns are chosen.
+    internal Func<CancellationToken, Task>? BeforeCodexRateLimitObservationInsertAsync { get; set; }
+
+    private static bool IsSameDatabaseFileForLayout(DatabaseFileStamp previous, DatabaseFileStamp current)
+    {
+        if (current.Length < previous.Length)
+        {
+            return false;
+        }
+
+        if (OperatingSystem.IsWindows())
+        {
+            return previous.WindowsIdentity is not null
+                && current.WindowsIdentity is not null
+                && string.Equals(previous.WindowsIdentity, current.WindowsIdentity, StringComparison.Ordinal)
+                && previous.CreationUtcTicks == current.CreationUtcTicks
+                && previous.SqliteChangeCounter is { } previousCounter
+                && current.SqliteChangeCounter is { } currentCounter
+                && currentCounter >= previousCounter
+                && previous.SqliteSchemaCookie is { } previousCookie
+                && current.SqliteSchemaCookie is { } currentCookie
+                && currentCookie == previousCookie;
+        }
+
+        return current.LastWriteUtcTicks >= previous.LastWriteUtcTicks;
+    }
+
+    public Task EnsureCodexRateLimitObservationSchemaAsync(
+        CancellationToken cancellationToken = default) =>
+        EnsureCodexRateLimitObservationSchemaVersionAsync(cancellationToken);
+
+    internal async Task<int> EnsureCodexRateLimitObservationSchemaVersionAsync(
         CancellationToken cancellationToken = default)
     {
-        if (Volatile.Read(ref _codexRateLimitObservationLayoutVersion) != 0)
+        var poolClearGeneration = Volatile.Read(ref _databasePoolClearGeneration);
+        var currentStamp = TryReadDatabaseFileStamp();
+        var cachedLayout = Volatile.Read(ref _codexRateLimitObservationLayout);
+        if (cachedLayout is not null
+            && cachedLayout.LayoutVersion != 0
+            && cachedLayout.PoolClearGeneration == poolClearGeneration
+            && IsHandleAlive(cachedLayout.ConnectionHandle)
+            && currentStamp is { } stamp
+            && cachedLayout.FileStamp is { } cachedStamp
+            && IsSameDatabaseFileForLayout(cachedStamp, stamp))
         {
-            return;
+            return cachedLayout.LayoutVersion;
         }
 
         await using var connection = await OpenAsync(cancellationToken);
@@ -153,6 +202,9 @@ public sealed partial class TelemetryRepository
                 ON codex_rate_limit_account_links(scope_kind, scope_ref);
             CREATE INDEX IF NOT EXISTS ix_crlal_revokes
                 ON codex_rate_limit_account_links(revokes_link_key);
+            CREATE INDEX IF NOT EXISTS ix_crlal_revokes_nonnull
+                ON codex_rate_limit_account_links(revokes_link_key)
+                WHERE revokes_link_key IS NOT NULL;
             CREATE TABLE IF NOT EXISTS codex_rate_limit_scan_files (
                 file_id                       INTEGER PRIMARY KEY,
                 source_path                   TEXT NOT NULL COLLATE NOCASE UNIQUE,
@@ -207,7 +259,15 @@ public sealed partial class TelemetryRepository
             """;
         await command.ExecuteNonQueryAsync(cancellationToken);
         await transaction.CommitAsync(cancellationToken);
-        Volatile.Write(ref _codexRateLimitObservationLayoutVersion, packed ? 3 : 2);
+        var layoutVersion = packed ? 3 : 2;
+        Volatile.Write(
+            ref _codexRateLimitObservationLayout,
+            new CodexObservationLayoutCache(
+                layoutVersion,
+                CaptureHandle(connection),
+                TryReadDatabaseFileStamp(),
+                poolClearGeneration));
+        return layoutVersion;
     }
 
     /// <summary>INSERT OR IGNORE in one transaction; returns the number of new rows.</summary>
@@ -220,10 +280,11 @@ public sealed partial class TelemetryRepository
             return 0;
         }
 
-        await EnsureCodexRateLimitObservationSchemaAsync(cancellationToken);
+        var layoutVersion = await EnsureCodexRateLimitObservationSchemaVersionAsync(cancellationToken);
         await using var connection = await OpenAsync(cancellationToken);
         await using var transaction = connection.BeginTransaction(deferred: false);
-        var inserted = await InsertCodexRateLimitObservationsCoreAsync(connection, transaction, observations, cancellationToken);
+        var inserted = await InsertCodexRateLimitObservationsCoreAsync(
+            connection, transaction, observations, layoutVersion, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         if (inserted > 0) MarkCodexCommitted();
         return inserted;
@@ -302,57 +363,79 @@ public sealed partial class TelemetryRepository
         return results;
     }
 
-    internal async Task<Dictionary<string, CodexRateLimitScanCheckpoint>> GetCodexRateLimitScanCheckpointsAsync(
+    private const string CodexRateLimitScanFileSql = """
+        SELECT file_id, source_path, root_kind, format, file_length, last_write_utc, decoded_offset,
+               lines_consumed, continuity_fingerprint, thread_id, page_id, forked_from_thread_id,
+               forked_from_ordinal_exclusive, identity_warning, token_count_events, rate_limit_observations,
+               null_rate_limits, inserted_observations, parse_errors, oversized_lines, restarts,
+               state, last_error, updated_at
+        FROM codex_rate_limit_scan_files
+        """;
+
+    internal Task<Dictionary<string, CodexRateLimitScanCheckpoint>> GetCodexRateLimitScanCheckpointsAsync(
+        CancellationToken cancellationToken) =>
+        ReadPositionsAsync(() => QueryCodexRateLimitScanCheckpointsAsync(cancellationToken));
+
+    private async Task<Dictionary<string, CodexRateLimitScanCheckpoint>> QueryCodexRateLimitScanCheckpointsAsync(
         CancellationToken cancellationToken)
     {
         await EnsureCodexRateLimitObservationSchemaAsync(cancellationToken);
         await using var connection = await OpenAsync(cancellationToken);
         await using var command = connection.CreateCommand();
-        command.CommandText =
-            """
-            SELECT file_id, source_path, root_kind, format, file_length, last_write_utc, decoded_offset,
-                   lines_consumed, continuity_fingerprint, thread_id, page_id, forked_from_thread_id,
-                   forked_from_ordinal_exclusive, identity_warning, token_count_events, rate_limit_observations,
-                   null_rate_limits, inserted_observations, parse_errors, oversized_lines, restarts,
-                   state, last_error, updated_at
-            FROM codex_rate_limit_scan_files;
-            """;
+        command.CommandText = CodexRateLimitScanFileSql;
         var results = new Dictionary<string, CodexRateLimitScanCheckpoint>(StringComparer.OrdinalIgnoreCase);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            string? Text(int ordinal) => reader.IsDBNull(ordinal) ? null : reader.GetString(ordinal);
-            var checkpoint = new CodexRateLimitScanCheckpoint
-            {
-                FileId = reader.GetInt64(0),
-                SourcePath = reader.GetString(1),
-                RootKind = reader.GetString(2),
-                Format = reader.GetString(3),
-                FileLength = reader.GetInt64(4),
-                LastWriteUtc = ParseRoundTrip(reader.GetString(5)),
-                DecodedOffset = reader.GetInt64(6),
-                LinesConsumed = reader.GetInt64(7),
-                ContinuityFingerprint = Text(8),
-                ThreadId = Text(9),
-                PageId = Text(10),
-                ForkedFromThreadId = Text(11),
-                ForkedFromOrdinalExclusive = reader.IsDBNull(12) ? null : reader.GetInt64(12),
-                IdentityWarning = Text(13),
-                TokenCountEvents = reader.GetInt64(14),
-                RateLimitObservations = reader.GetInt64(15),
-                NullRateLimits = reader.GetInt64(16),
-                InsertedObservations = reader.GetInt64(17),
-                ParseErrors = reader.GetInt64(18),
-                OversizedLines = reader.GetInt64(19),
-                Restarts = reader.GetInt64(20),
-                State = reader.GetString(21),
-                LastError = Text(22),
-                UpdatedAt = ParseRoundTrip(reader.GetString(23))
-            };
-            results[checkpoint.SourcePath] = checkpoint;
+            var checkpoint = ReadCodexRateLimitScanCheckpoint(reader);
+            results[checkpoint.SourcePath] = _progress.Read(SourceProgressBuffer.Observations, checkpoint.SourcePath,
+                SourceProgressBuffer.Position, checkpoint, locked: false)!;
         }
 
         return results;
+    }
+
+    private static async Task<CodexRateLimitScanCheckpoint?> ReadStoredRateLimitScanFileAsync(
+        SqliteConnection connection, SqliteTransaction transaction, string path, CancellationToken cancellationToken)
+    {
+        await using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = CodexRateLimitScanFileSql + " WHERE source_path = $path;";
+        AddParameter(command, "$path", path);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        return await reader.ReadAsync(cancellationToken) ? ReadCodexRateLimitScanCheckpoint(reader) : null;
+    }
+
+    private static CodexRateLimitScanCheckpoint ReadCodexRateLimitScanCheckpoint(SqliteDataReader reader)
+    {
+        string? Text(int ordinal) => reader.IsDBNull(ordinal) ? null : reader.GetString(ordinal);
+        return new CodexRateLimitScanCheckpoint
+        {
+            FileId = reader.GetInt64(0),
+            SourcePath = reader.GetString(1),
+            RootKind = reader.GetString(2),
+            Format = reader.GetString(3),
+            FileLength = reader.GetInt64(4),
+            LastWriteUtc = ParseRoundTrip(reader.GetString(5)),
+            DecodedOffset = reader.GetInt64(6),
+            LinesConsumed = reader.GetInt64(7),
+            ContinuityFingerprint = Text(8),
+            ThreadId = Text(9),
+            PageId = Text(10),
+            ForkedFromThreadId = Text(11),
+            ForkedFromOrdinalExclusive = reader.IsDBNull(12) ? null : reader.GetInt64(12),
+            IdentityWarning = Text(13),
+            TokenCountEvents = reader.GetInt64(14),
+            RateLimitObservations = reader.GetInt64(15),
+            NullRateLimits = reader.GetInt64(16),
+            InsertedObservations = reader.GetInt64(17),
+            ParseErrors = reader.GetInt64(18),
+            OversizedLines = reader.GetInt64(19),
+            Restarts = reader.GetInt64(20),
+            State = reader.GetString(21),
+            LastError = Text(22),
+            UpdatedAt = ParseRoundTrip(reader.GetString(23))
+        };
     }
 
     /// <summary>
@@ -368,16 +451,25 @@ public sealed partial class TelemetryRepository
             CodexRateLimitScanCheckpoint checkpoint,
             CancellationToken cancellationToken)
     {
-        await EnsureCodexRateLimitObservationSchemaAsync(cancellationToken);
+        var layoutVersion = await EnsureCodexRateLimitObservationSchemaVersionAsync(cancellationToken);
         await using var connection = await OpenAsync(cancellationToken);
         await using var transaction = connection.BeginTransaction(deferred: false);
-        var insertedObservations = await InsertCodexRateLimitObservationsCoreAsync(connection, transaction, observations, cancellationToken);
+        await WaitForProgressAnnouncementAsync(cancellationToken);
+        var insertedObservations = await InsertCodexRateLimitObservationsCoreAsync(
+            connection, transaction, observations, layoutVersion, cancellationToken);
         var insertedLinks = await InsertCodexRateLimitAccountLinksCoreAsync(connection, transaction, links, cancellationToken);
-        var stored = checkpoint with { InsertedObservations = checkpoint.InsertedObservations + insertedObservations };
-        var fileId = await UpsertCodexRateLimitScanFileCoreAsync(connection, transaction, stored, cancellationToken);
-        await transaction.CommitAsync(cancellationToken);
+        var next = checkpoint with { InsertedObservations = checkpoint.InsertedObservations + insertedObservations };
+        var known = !HoldsSourceProgress || checkpoint.FileId == 0 ? null
+            : _progress.Read(SourceProgressBuffer.Observations, checkpoint.SourcePath, SourceProgressBuffer.Position,
+                await ReadStoredRateLimitScanFileAsync(connection, transaction, checkpoint.SourcePath, cancellationToken), locked: true);
+        var positionWaits = known?.SourcePath == checkpoint.SourcePath && MayWait(known, next);
+        if (!positionWaits)
+            next = next with { FileId = await UpsertCodexRateLimitScanFileCoreAsync(connection, transaction, next, cancellationToken) };
+        await CommitWithPositionAsync(() => transaction.CommitAsync(cancellationToken),
+            SourceProgressBuffer.Observations, checkpoint.SourcePath,
+            positionWaits ? [(SourceProgressBuffer.Position, known!, next)] : []);
         if (insertedObservations > 0 || insertedLinks > 0) MarkCodexCommitted();
-        return (stored with { FileId = fileId }, insertedObservations, insertedLinks);
+        return (next, insertedObservations, insertedLinks);
     }
 
     /// <summary>Creates or refreshes the bookkeeping row of a file and returns its id.</summary>
@@ -388,8 +480,10 @@ public sealed partial class TelemetryRepository
         await EnsureCodexRateLimitObservationSchemaAsync(cancellationToken);
         await using var connection = await OpenAsync(cancellationToken);
         await using var transaction = connection.BeginTransaction(deferred: false);
+        await WaitForProgressAnnouncementAsync(cancellationToken);
         var fileId = await UpsertCodexRateLimitScanFileCoreAsync(connection, transaction, checkpoint, cancellationToken);
-        await transaction.CommitAsync(cancellationToken);
+        await CommitWithPositionAsync(() => transaction.CommitAsync(cancellationToken),
+            SourceProgressBuffer.Observations, checkpoint.SourcePath);
         return checkpoint with { FileId = fileId };
     }
 
@@ -459,6 +553,7 @@ public sealed partial class TelemetryRepository
         SqliteConnection connection,
         SqliteTransaction transaction,
         IReadOnlyList<CodexRateLimitObservation> observations,
+        int confirmedLayoutVersion,
         CancellationToken cancellationToken)
     {
         if (observations.Count == 0)
@@ -479,7 +574,14 @@ public sealed partial class TelemetryRepository
         ];
         await using var command = connection.CreateCommand();
         command.Transaction = transaction;
-        var packed = Volatile.Read(ref _codexRateLimitObservationLayoutVersion) == 3;
+        if (BeforeCodexRateLimitObservationInsertAsync is { } beforeInsert)
+        {
+            await beforeInsert(cancellationToken);
+        }
+
+        var layoutVersion = await ResolveCodexRateLimitObservationLayoutVersionAsync(
+            command, confirmedLayoutVersion, cancellationToken);
+        var packed = layoutVersion == 3;
         command.CommandText = packed
             ? $"INSERT OR IGNORE INTO codex_rate_limit_observations ({CodexRateLimitPackedColumns}) VALUES ({CodexRateLimitPackedValues});"
             : $"INSERT OR IGNORE INTO codex_rate_limit_observations ({CodexRateLimitObservationColumns}) VALUES ({string.Join(", ", names)});";
@@ -517,6 +619,32 @@ public sealed partial class TelemetryRepository
         }
 
         return inserted;
+    }
+
+    private async Task<int> ResolveCodexRateLimitObservationLayoutVersionAsync(
+        SqliteCommand command,
+        int confirmedLayoutVersion,
+        CancellationToken cancellationToken)
+    {
+        var shared = Volatile.Read(ref _codexRateLimitObservationLayout);
+        var poolClearGeneration = Volatile.Read(ref _databasePoolClearGeneration);
+        if (shared is not null
+            && shared.LayoutVersion == confirmedLayoutVersion
+            && shared.PoolClearGeneration == poolClearGeneration
+            && IsHandleAlive(shared.ConnectionHandle))
+        {
+            return confirmedLayoutVersion;
+        }
+
+        // A concurrent history rebuild or pool clear can empty the shared cache
+        // between Ensure and this INSERT. Re-probe the committed table layout on
+        // this write transaction's own connection instead of guessing v2 columns.
+        command.Parameters.Clear();
+        command.CommandText = """
+            SELECT COUNT(*) FROM pragma_table_xinfo('codex_rate_limit_observations') WHERE name = '_observed_ms';
+            """;
+        var packed = Convert.ToInt64(await command.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture) == 1;
+        return packed ? 3 : 2;
     }
 
     private static async Task<int> InsertCodexRateLimitAccountLinksCoreAsync(

@@ -694,7 +694,7 @@ internal static class QuotaHistoryOwnerSpecs
         }
     }
 
-    private static async Task<QuotaHistorySnapshot> ReadAsync(TelemetryRepository db, int days, DateTimeOffset end)
+    internal static async Task<QuotaHistorySnapshot> ReadAsync(TelemetryRepository db, int days, DateTimeOffset end)
     {
         // The ordinary call can fill the book first. It must not expose or freeze the owner projection.
         var plain = await db.GetQuotaHistoryAsync(days, end, default);

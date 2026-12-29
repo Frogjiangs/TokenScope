@@ -104,12 +104,12 @@ test("a successful response without a provider bucket shows no records and manua
 test("lane buttons name the id, provider, verified count and gap and point to detail filtering", () => {
   const exact = n => String(n);
   const clean = deep.laneLabel("G2", "Go 2", totals(usage([one, two]), "G2"), exact);
-  assert.match(clean, /^G2 Go 2 · 已核 60 Token · 点击筛选下方构成和模型明细/);
+  assert.match(clean, /^G2 Go 2 · 用了 60 Token · 点击筛选下方构成和模型明细/);
   assert.match(clean, /Token 流图始终为全部线路/);
   assert.doesNotMatch(clean, /缺 \d+ 条|缺计数/);
   const gap = deep.laneLabel("O1", "Ollama 1",
     totals(usage([{ ...one, missing: 1 }, two], 100, "partial"), "O1"), exact);
-  assert.match(gap, /^O1 Ollama 1 · 已核 40 Token · 部分 · 缺 1 条计数/);
+  assert.match(gap, /^O1 Ollama 1 · 用了 40 Token · 部分 · 缺 1 条计数/);
   const absent = deep.laneLabel("G3", "Go 3", totals(usage([one], 40, "partial"), "G3"), exact);
   assert.match(absent, /^G3 Go 3 · 未报告用量 · 点击筛选/);
   assert.doesNotMatch(absent, /0 Token/);
@@ -170,6 +170,11 @@ test("state changes update the root dataset and dispatch a bubbling data-free ev
   assert.equal(root.dataset.countState, "ready");
   assert.equal(events.length, 2);
   assert.deepEqual(events[1].detail, { state: "ready" });
+  // The header names the days, so another period is told even if it is as complete.
+  assert.equal(deep.publishCountState(root, "ready", "ready", "今日"), true);
+  assert.equal(deep.publishCountState(root, "ready", "ready", "今日"), false);
+  assert.equal(deep.publishCountState(root, "ready", "ready", "昨日"), true);
+  assert.equal(root.dataset.countPeriod, "昨日");
   const silent = { dataset: {} };
   assert.equal(deep.publishCountState(silent, "missing", undefined), true);
   assert.equal(silent.dataset.countState, "missing");

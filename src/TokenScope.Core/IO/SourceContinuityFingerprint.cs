@@ -2,6 +2,8 @@ using System.Buffers;
 using System.Buffers.Binary;
 using System.Globalization;
 using System.Security.Cryptography;
+using Microsoft.Win32.SafeHandles;
+using TokenScope.Core.History;
 
 namespace TokenScope.Core.IO;
 
@@ -31,6 +33,7 @@ public sealed record SourceContinuityUpdate(
 public static class SourceContinuityFingerprint
 {
     public const int Version2BlockBytes = 1024 * 1024;
+    internal const int TailWitnessBytes = 64 * 1024;
     private const int LegacySentinelBytes = 4096;
     private const int HashBytes = 32;
     private const int ReadBufferBytes = 64 * 1024;
@@ -76,7 +79,9 @@ public static class SourceContinuityFingerprint
         Stream stream,
         long offset,
         string? previousFingerprint,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool trackTailWitness = false,
+        long trackAppendedFromOffset = -1)
     {
         ArgumentNullException.ThrowIfNull(stream);
         if (!stream.CanRead || !stream.CanSeek)
@@ -108,10 +113,44 @@ public static class SourceContinuityFingerprint
             ? state.Hashes.Take(checked((int)(first / Version2BlockBytes))).ToList()
             : new List<byte[]>();
         var legacy = !resumed && previousFingerprint is not null;
-        var capture = new Capture(first, complete, legacy, remaining);
-        var buffer = PrefixBuffers.Rent(resumed ? (int)remaining : ReadBufferBytes);
+        var capture = new Capture(
+            first,
+            complete,
+            legacy,
+            remaining,
+            trackTailWitness,
+            trackAppendedFromOffset);
+        var bufferSize = resumed ? Math.Max(1, (int)remaining) : ReadBufferBytes;
+        if (trackTailWitness && offset > 0 && remaining < TailWitnessBytes)
+        {
+            bufferSize = Math.Max(bufferSize, checked((int)Math.Min(first, TailWitnessBytes - remaining)));
+        }
+
+        var buffer = PrefixBuffers.Rent(bufferSize);
         try
         {
+            if (trackTailWitness && offset > 0 && remaining < TailWitnessBytes && first > 0)
+            {
+                var seedLength = checked((int)Math.Min(first, TailWitnessBytes - remaining));
+                stream.Position = first - seedLength;
+                var seeded = 0;
+                while (seeded < seedLength)
+                {
+                    var read = await stream.ReadAsync(
+                        buffer.AsMemory(seeded, seedLength - seeded),
+                        cancellationToken);
+                    if (read == 0)
+                    {
+                        throw new EndOfStreamException(
+                            "The source changed while its continuity tail witness was seeded.");
+                    }
+
+                    seeded += read;
+                }
+
+                capture.SeedTailWitness(buffer.AsSpan(0, seedLength));
+            }
+
             stream.Position = first;
             while (remaining > 0)
             {
@@ -146,6 +185,353 @@ public static class SourceContinuityFingerprint
         {
             PrefixBuffers.Return(buffer, clearArray: true);
         }
+    }
+
+    internal sealed record LiveAppendCapture(
+        Capture Capture,
+        byte[] PreReadTailWitness,
+        TimeSpan? FullProofAt);
+
+    internal static byte[] ComputeRangeWitness(SafeFileHandle handle, long start, int length)
+    {
+        if (length == 0)
+        {
+            return SHA256.HashData(ReadOnlySpan<byte>.Empty);
+        }
+
+        var buffer = ArrayPool<byte>.Shared.Rent(length);
+        try
+        {
+            var span = buffer.AsSpan(0, length);
+            var total = 0;
+            while (total < length)
+            {
+                var read = RandomAccess.Read(handle, span[total..], start + total);
+                if (read == 0)
+                {
+                    throw new EndOfStreamException(
+                        "The source shrank while reading its continuity witness.");
+                }
+
+                total += read;
+            }
+
+            return SHA256.HashData(span);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
+        }
+    }
+
+    internal static byte[] ComputeStreamRangeWitness(SafeFileHandle handle, long start, long length)
+    {
+        if (length == 0)
+        {
+            return SHA256.HashData(ReadOnlySpan<byte>.Empty);
+        }
+
+        if (length <= ReadBufferBytes)
+        {
+            return ComputeRangeWitness(handle, start, checked((int)length));
+        }
+
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        var buffer = ArrayPool<byte>.Shared.Rent(ReadBufferBytes);
+        try
+        {
+            var position = start;
+            var remaining = length;
+            while (remaining > 0)
+            {
+                var requested = checked((int)Math.Min(remaining, ReadBufferBytes));
+                var read = RandomAccess.Read(handle, buffer.AsSpan(0, requested), position);
+                if (read == 0)
+                {
+                    throw new EndOfStreamException(
+                        "The source shrank while reading its continuity witness.");
+                }
+
+                hash.AppendData(buffer, 0, read);
+                position += read;
+                remaining -= read;
+            }
+
+            return hash.GetHashAndReset();
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
+        }
+    }
+
+    internal static bool FirstBlockMatches(SafeFileHandle handle, long offset, string fingerprint) =>
+        TryDecodeVersion2(fingerprint, out var state) && state.Offset == offset
+        && FirstBlockMatches(handle, state);
+
+    internal static bool TrailingBlockMatches(SafeFileHandle handle, long offset, string fingerprint) =>
+        TryDecodeVersion2(fingerprint, out var state) && state.Offset == offset
+        && TrailingBlockMatches(handle, state);
+
+    private static bool FirstBlockMatches(SafeFileHandle handle, Version2State state) =>
+        state.Offset > 0 && CryptographicOperations.FixedTimeEquals(
+            ComputeStreamRangeWitness(handle, 0, Math.Min(state.Offset, Version2BlockBytes)),
+            state.Hashes[0]);
+
+    private static bool TrailingBlockMatches(SafeFileHandle handle, Version2State state)
+    {
+        if (state.Offset <= 0 || state.Hashes.Count == 0)
+        {
+            return false;
+        }
+
+        var lastStart = (long)(state.Hashes.Count - 1) * Version2BlockBytes;
+        return CryptographicOperations.FixedTimeEquals(
+            ComputeStreamRangeWitness(handle, lastStart, state.Offset - lastStart),
+            state.Hashes[^1]);
+    }
+
+    internal static async Task RecordVerifiedPrefixAsync(
+        string path,
+        long offset,
+        string fingerprint,
+        VerifiedPrefixCache cache,
+        string cacheKey,
+        TimeSpan? fullProofAt,
+        CancellationToken cancellationToken)
+    {
+        if (offset <= 0 || !IsVersion2(fingerprint))
+        {
+            return;
+        }
+
+        try
+        {
+            await using var stream = SharedJsonlReader.OpenShared(path);
+            if (offset > stream.Length)
+            {
+                return;
+            }
+
+            var handle = stream.SafeFileHandle;
+            var identity = ActivePrefixRead.ReadIdentity(handle);
+            var gen = SourceGeneration.TryRead(handle);
+            var tailStart = Math.Max(0, offset - TailWitnessBytes);
+            var tailLength = checked((int)(offset - tailStart));
+            var tailWitness = ComputeRangeWitness(handle, tailStart, tailLength);
+            cache.Record(
+                cacheKey,
+                identity,
+                offset,
+                fingerprint,
+                tailWitness,
+                fullProofAt,
+                stream.Length,
+                File.GetLastWriteTimeUtc(handle).Ticks,
+                gen?.ChangeTime);
+        }
+        catch (Exception ex) when (SourcePathStatusRegistry.IsRecoverableSourceException(ex))
+        {
+            // Caching is advisory; failure leaves verification conservative.
+        }
+    }
+
+    /// <summary>
+    /// Verifies a live v2 append boundary on an open stream and returns a pre-verified
+    /// <see cref="Capture"/> ready for <see cref="SharedJsonlReader"/>, avoiding duplicate
+    /// block-0 and trailing-partial-block reads across pre-read check and line capture.
+    /// Returns null when the source continuity is broken.
+    /// </summary>
+    internal static async Task<LiveAppendCapture?> VerifyAndCreateCaptureAsync(
+        FileStream stream,
+        long offset,
+        string previousFingerprint,
+        bool verifyAllBlocks,
+        VerifiedPrefixCache? cache,
+        string? cacheKey,
+        string identity,
+        long currentLength,
+        long lastWriteTicks,
+        long? changeTimeTicks,
+        CancellationToken cancellationToken)
+    {
+        if (!TryDecodeVersion2(previousFingerprint, out var state)
+            || state.Offset != offset
+            || offset < 0
+            || offset > stream.Length)
+        {
+            return null;
+        }
+
+        VerifiedPrefix? cached = null;
+        if (!verifyAllBlocks && cache is not null && cacheKey is not null
+            && cache.TryGet(cacheKey, identity, currentLength, lastWriteTicks, changeTimeTicks, out var prior)
+            && prior.Offset == offset
+            && string.Equals(prior.Fingerprint, previousFingerprint, StringComparison.Ordinal)
+            && prior.Witness is not null)
+        {
+            cached = prior;
+        }
+
+        // Both paths verify complete boundary blocks against the durable marker.
+        // CreateCaptureAsync checks the partial block, including all of a short prefix.
+        var completeCount = checked((int)(offset / Version2BlockBytes));
+        var hasTrailingPartial = offset % Version2BlockBytes != 0;
+        if (completeCount > 0)
+        {
+            var buffer = ArrayPool<byte>.Shared.Rent(ReadBufferBytes);
+            try
+            {
+                int[] indices = verifyAllBlocks
+                    ? Enumerable.Range(0, completeCount).ToArray()
+                    : !hasTrailingPartial && completeCount > 1
+                        ? [0, completeCount - 1]
+                        : [0];
+                foreach (var index in indices)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    stream.Position = (long)index * Version2BlockBytes;
+                    var current = await HashBlockAsync(
+                        stream,
+                        Version2BlockBytes,
+                        buffer,
+                        cancellationToken);
+
+                    if (!CryptographicOperations.FixedTimeEquals(current, state.Hashes[index]))
+                    {
+                        if (cacheKey is not null) cache?.Forget(cacheKey);
+                        return null;
+                    }
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
+            }
+        }
+
+        Capture capture;
+        try
+        {
+            capture = await CreateCaptureAsync(
+                stream,
+                offset,
+                previousFingerprint,
+                cancellationToken,
+                trackTailWitness: true,
+                trackAppendedFromOffset: offset);
+        }
+        catch (IOException)
+        {
+            if (cacheKey is not null) cache?.Forget(cacheKey);
+            return null;
+        }
+
+        var tailWitness = capture.CreateTailWitness()!;
+        if (cached is { } hit && !CryptographicOperations.FixedTimeEquals(tailWitness, hit.Witness!))
+        {
+            capture.Dispose();
+            cache!.Forget(cacheKey!);
+            return null;
+        }
+
+        return new LiveAppendCapture(capture, tailWitness, cached?.FullProofAt);
+    }
+
+    internal static async Task<SourceContinuityVerification> VerifyIncrementalAppendAsync(
+        string path,
+        long offset,
+        string fingerprint,
+        VerifiedPrefixCache cache,
+        string cacheKey,
+        VerifiedAppend append,
+        CancellationToken cancellationToken)
+    {
+        if (!TryDecodeVersion2(fingerprint, out var state))
+        {
+            return new SourceContinuityVerification(SourceContinuityVerificationStatus.Invalid, 0, 0);
+        }
+
+        if (state.Offset != offset)
+        {
+            return new SourceContinuityVerification(SourceContinuityVerificationStatus.Invalid, 0, 0);
+        }
+
+        await using var stream = SharedJsonlReader.OpenShared(path);
+        if (offset < 0 || offset > stream.Length)
+        {
+            cache.Forget(cacheKey);
+            return new SourceContinuityVerification(SourceContinuityVerificationStatus.Mismatch, 0, 0);
+        }
+
+        var handle = stream.SafeFileHandle;
+        var identity = ActivePrefixRead.ReadIdentity(handle);
+        var generation = SourceGeneration.TryRead(handle);
+        var fileLength = stream.Length;
+        var lastWriteTicks = File.GetLastWriteTimeUtc(handle).Ticks;
+        var trailingBytes = checked((int)(offset % Version2BlockBytes));
+
+        var cacheHit = cache.TryGet(cacheKey, identity, fileLength, lastWriteTicks, generation?.ChangeTime, out var prior)
+            && prior.Offset == offset
+            && string.Equals(prior.Fingerprint, fingerprint, StringComparison.Ordinal)
+            && prior.Witness is not null;
+
+        long bytesRead = 0;
+        var blocksVerified = 0;
+        // A cached witness can save a tail read, never the first or last block check.
+        var indices = SelectBlockIndices(state.Hashes.Count, verifyAllBlocks: false);
+        var buf = ArrayPool<byte>.Shared.Rent(ReadBufferBytes);
+        try
+        {
+            foreach (var index in indices)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var blockStart = (long)index * Version2BlockBytes;
+                var blockLength = checked((int)Math.Min(Version2BlockBytes, offset - blockStart));
+                var retain = trailingBytes > 0 && index == state.Hashes.Count - 1 ? append.Hash : null;
+                stream.Position = blockStart;
+                var current = await HashBlockAsync(
+                    stream, blockLength, buf, cancellationToken, retain);
+
+                bytesRead += blockLength;
+                blocksVerified++;
+                if (!CryptographicOperations.FixedTimeEquals(current, state.Hashes[index]))
+                {
+                    cache.Forget(cacheKey);
+                    return new SourceContinuityVerification(SourceContinuityVerificationStatus.Mismatch, bytesRead, blocksVerified);
+                }
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buf, clearArray: true);
+        }
+
+        if (cacheHit)
+        {
+            var tailStart = Math.Max(0, offset - TailWitnessBytes);
+            var tailLength = checked((int)(offset - tailStart));
+            if (trailingBytes < tailLength)
+            {
+                var tailWitness = ComputeRangeWitness(handle, tailStart, tailLength);
+                bytesRead += tailLength;
+                if (!CryptographicOperations.FixedTimeEquals(tailWitness, prior.Witness!))
+                {
+                    cache.Forget(cacheKey);
+                    return new SourceContinuityVerification(SourceContinuityVerificationStatus.Mismatch, bytesRead, blocksVerified);
+                }
+            }
+        }
+
+        if (generation is not null && generation == SourceGeneration.TryRead(handle))
+        {
+            append.Generation = generation;
+        }
+
+        append.Identity = identity;
+        append.Fingerprint = fingerprint;
+        append.FullProofAt = cacheHit ? prior.FullProofAt : null;
+        return new SourceContinuityVerification(SourceContinuityVerificationStatus.Match, bytesRead, blocksVerified);
     }
 
     public static async Task<string> ComputeAsync(
@@ -203,6 +589,8 @@ public static class SourceContinuityFingerprint
         internal IncrementalHash Hash { get; } = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         internal SourceGeneration? Generation { get; set; }
         internal string? Fingerprint { get; set; }
+        internal string? Identity { get; set; }
+        internal TimeSpan? FullProofAt { get; set; }
         public void Dispose() => Hash.Dispose();
     }
 
@@ -274,18 +662,131 @@ public static class SourceContinuityFingerprint
             // A second commit, replacement or concurrent append takes the
             // original reread path, including its length and offset checks.
             var added = newOffset - previousOffset;
-            if (trailingBytes > 0 && added <= Version2BlockBytes - trailingBytes &&
-                verified?.Generation is { } generation && generation == readerGeneration &&
-                verified.Fingerprint == previousFingerprint &&
-                generation == SourceGeneration.TryRead(stream.SafeFileHandle))
+            var generationUnchanged = false;
+            if (verified is not null
+                && verified.Fingerprint == previousFingerprint
+                && verified.Generation is { } generation
+                && generation == readerGeneration
+                && generation == SourceGeneration.TryRead(stream.SafeFileHandle))
             {
-                verified.Generation = null;
-                stream.Position = previousOffset;
-                var extended = await HashBlockAsync(stream, (int)added, buffer, cancellationToken, verified.Hash);
-                if (generation == SourceGeneration.TryRead(stream.SafeFileHandle))
+                if (trailingBytes > 0 && added <= Version2BlockBytes - trailingBytes)
                 {
-                    hashes.Add(extended);
-                    return new SourceContinuityUpdate(EncodeVersion2(newOffset, hashes), added, ReusedPrefix: true);
+                    verified.Generation = null;
+                    stream.Position = previousOffset;
+                    var extended = await HashBlockAsync(
+                        stream, (int)added, buffer, cancellationToken, verified.Hash);
+                    if (generation == SourceGeneration.TryRead(stream.SafeFileHandle))
+                    {
+                        hashes.Add(extended);
+                        return new SourceContinuityUpdate(EncodeVersion2(newOffset, hashes), added, ReusedPrefix: true);
+                    }
+                }
+                else
+                {
+                    // A stable Windows generation keeps the pre-read proof of
+                    // block 0 and the last block valid across an aligned or
+                    // block-crossing append.
+                    generationUnchanged = true;
+                }
+            }
+
+            if (!generationUnchanged)
+            {
+                // An incremental observation read without a stable generation
+                // cannot carry block 0 or its trailing block into the next
+                // marker on the strength of a 64 KiB tail witness alone.
+                if (verified?.Identity is not null && previousOffset > 0)
+                {
+                    if (!FirstBlockMatches(stream.SafeFileHandle, state))
+                    {
+                        throw new IOException("The first source block changed during the observation read.");
+                    }
+
+                    bytesRead += Math.Min(previousOffset, Version2BlockBytes);
+
+                    if (trailingBytes == 0)
+                    {
+                        if (state.Hashes.Count > 1)
+                        {
+                            var currentLastBlock = ComputeStreamRangeWitness(
+                                stream.SafeFileHandle,
+                                previousOffset - Version2BlockBytes,
+                                Version2BlockBytes);
+                            bytesRead += Version2BlockBytes;
+                            if (!CryptographicOperations.FixedTimeEquals(currentLastBlock, state.Hashes[^1]))
+                            {
+                                throw new IOException(
+                                    "The trailing source block changed during the observation read.");
+                            }
+                        }
+                    }
+                    else
+                    {
+                        stream.Position = updateStart;
+                        using var tailHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                        var remainingBlock = trailingBytes;
+                        var remainingTail = trailingBytes;
+                        while (remainingTail > 0)
+                        {
+                            var requested = Math.Min(remainingTail, buffer.Length);
+                            var read = await stream.ReadAsync(
+                                buffer.AsMemory(0, requested),
+                                cancellationToken);
+                            if (read == 0)
+                            {
+                                throw new EndOfStreamException(
+                                    "The source shrank while its trailing block was verified.");
+                            }
+
+                            tailHash.AppendData(buffer, 0, read);
+                            remainingTail -= read;
+                            bytesRead += read;
+                        }
+
+                        if (!CryptographicOperations.FixedTimeEquals(
+                                tailHash.GetCurrentHash(),
+                                state.Hashes[^1]))
+                        {
+                            throw new IOException(
+                                "The trailing source block changed during the observation read.");
+                        }
+
+                        var remainingAdded = added;
+                        while (remainingAdded > 0)
+                        {
+                            var requested = (int)Math.Min(
+                                remainingAdded,
+                                Math.Min(Version2BlockBytes - remainingBlock, buffer.Length));
+                            var read = await stream.ReadAsync(
+                                buffer.AsMemory(0, requested),
+                                cancellationToken);
+                            if (read == 0)
+                            {
+                                throw new EndOfStreamException(
+                                    "The source shrank while its appended bytes were hashed.");
+                            }
+
+                            tailHash.AppendData(buffer, 0, read);
+                            remainingBlock += read;
+                            remainingAdded -= read;
+                            bytesRead += read;
+                            if (remainingBlock == Version2BlockBytes)
+                            {
+                                hashes.Add(tailHash.GetHashAndReset());
+                                remainingBlock = 0;
+                            }
+                        }
+
+                        if (remainingBlock > 0)
+                        {
+                            hashes.Add(tailHash.GetCurrentHash());
+                        }
+
+                        return new SourceContinuityUpdate(
+                            EncodeVersion2(newOffset, hashes),
+                            bytesRead,
+                            ReusedPrefix: true);
+                    }
                 }
             }
 
@@ -634,6 +1135,12 @@ public static class SourceContinuityFingerprint
         private readonly IncrementalHash _partial = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         private readonly byte[]? _legacyHead;
         private readonly byte[]? _legacyTail;
+        private byte[]? _tailBuffer;
+        private int _tailLength;
+        private int _tailWriteIndex;
+        private readonly long _appendedStart;
+        private IncrementalHash? _appendedHash;
+        private long _appendedBytes;
         private int _partialLength;
         private int _legacyHeadLength;
         private int _legacyTailLength;
@@ -643,7 +1150,9 @@ public static class SourceContinuityFingerprint
             long offset,
             List<byte[]> completeHashes,
             bool trackLegacy,
-            long prefixBytesRead)
+            long prefixBytesRead,
+            bool trackTailWitness = false,
+            long trackAppendedFromOffset = -1)
         {
             Offset = offset;
             _completeHashes = completeHashes;
@@ -653,6 +1162,17 @@ public static class SourceContinuityFingerprint
                 _legacyTail = new byte[LegacySentinelBytes];
             }
 
+            if (trackTailWitness)
+            {
+                _tailBuffer = ArrayPool<byte>.Shared.Rent(TailWitnessBytes);
+            }
+
+            _appendedStart = trackAppendedFromOffset;
+            if (trackAppendedFromOffset >= 0)
+            {
+                _appendedHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            }
+
             PrefixBytesRead = prefixBytesRead;
         }
 
@@ -660,7 +1180,52 @@ public static class SourceContinuityFingerprint
 
         internal long PrefixBytesRead { get; }
 
-        public void Dispose() => _partial.Dispose();
+        public void Dispose()
+        {
+            _partial.Dispose();
+            _appendedHash?.Dispose();
+            _appendedHash = null;
+            if (_tailBuffer is { } tail)
+            {
+                _tailBuffer = null;
+                ArrayPool<byte>.Shared.Return(tail, clearArray: true);
+            }
+        }
+
+        internal void SeedTailWitness(ReadOnlySpan<byte> data)
+        {
+            TrackTailWitness(data);
+        }
+
+        internal byte[]? CreateTailWitness()
+        {
+            if (_tailBuffer is null)
+            {
+                return null;
+            }
+
+            if (_tailLength == 0)
+            {
+                return SHA256.HashData(ReadOnlySpan<byte>.Empty);
+            }
+
+            if (_tailLength < TailWitnessBytes || _tailWriteIndex == 0)
+            {
+                return SHA256.HashData(_tailBuffer.AsSpan(0, _tailLength));
+            }
+
+            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            hash.AppendData(_tailBuffer.AsSpan(_tailWriteIndex, TailWitnessBytes - _tailWriteIndex));
+            hash.AppendData(_tailBuffer.AsSpan(0, _tailWriteIndex));
+            return hash.GetHashAndReset();
+        }
+
+        internal byte[]? CreateAppendedWitness()
+        {
+            return _appendedHash is not null && _appendedBytes > 0
+                ? _appendedHash.GetCurrentHash()
+                : null;
+        }
 
         internal bool MatchesPartial(byte[] expected) =>
             CryptographicOperations.FixedTimeEquals(_partial.GetCurrentHash(), expected);
@@ -673,6 +1238,20 @@ public static class SourceContinuityFingerprint
             }
 
             TrackLegacy(data);
+            TrackTailWitness(data);
+            if (_appendedHash is not null && _appendedStart >= 0)
+            {
+                var startOffset = Offset;
+                var endOffset = startOffset + data.Length;
+                if (endOffset > _appendedStart)
+                {
+                    var skip = startOffset < _appendedStart ? checked((int)(_appendedStart - startOffset)) : 0;
+                    var appendedSlice = data[skip..];
+                    _appendedHash.AppendData(appendedSlice);
+                    _appendedBytes += appendedSlice.Length;
+                }
+            }
+
             while (!data.IsEmpty)
             {
                 if (_partialLength == 0
@@ -698,6 +1277,33 @@ public static class SourceContinuityFingerprint
                     _partialLength = 0;
                 }
             }
+        }
+
+        private void TrackTailWitness(ReadOnlySpan<byte> data)
+        {
+            if (_tailBuffer is null || data.IsEmpty)
+            {
+                return;
+            }
+
+            if (data.Length >= TailWitnessBytes)
+            {
+                data[^TailWitnessBytes..].CopyTo(_tailBuffer);
+                _tailLength = TailWitnessBytes;
+                _tailWriteIndex = 0;
+                return;
+            }
+
+            var firstLength = Math.Min(data.Length, TailWitnessBytes - _tailWriteIndex);
+            data[..firstLength].CopyTo(_tailBuffer.AsSpan(_tailWriteIndex, firstLength));
+            var remaining = data.Length - firstLength;
+            if (remaining > 0)
+            {
+                data[firstLength..].CopyTo(_tailBuffer.AsSpan(0, remaining));
+            }
+
+            _tailWriteIndex = (_tailWriteIndex + data.Length) % TailWitnessBytes;
+            _tailLength = Math.Min(TailWitnessBytes, _tailLength + data.Length);
         }
 
         internal string CreateFingerprint()

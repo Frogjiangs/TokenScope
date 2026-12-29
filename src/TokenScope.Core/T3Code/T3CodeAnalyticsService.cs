@@ -4,6 +4,7 @@ using Microsoft.Data.Sqlite;
 using TokenScope.Core.Configuration;
 using TokenScope.Core.Analytics;
 using TokenScope.Core.Domain;
+using TokenScope.Core.Harnesses;
 using TokenScope.Core.Storage;
 
 namespace TokenScope.Core.T3Code;
@@ -471,7 +472,10 @@ public sealed partial class T3CodeAnalyticsService
             : [Path.Combine(home, "projects")];
     }
 
-    private static IReadOnlyList<string> NativeRoots(string driver, JsonElement config)
+    internal static IReadOnlyList<string> NativeRoots(
+        string driver,
+        JsonElement config,
+        WslLocalHomeResolver? wslResolver = null)
     {
         if (driver is not ("claudeAgent" or "codex")) return [];
         var home = String(config, "homePath");
@@ -486,7 +490,16 @@ public sealed partial class T3CodeAnalyticsService
                 home.Length == 1 ? "" : home[2..]);
         try
         {
-            if (!Path.IsPathFullyQualified(home) || home.StartsWith("\\\\", StringComparison.Ordinal)) return [];
+            if ((wslResolver ?? WslLocalHomeResolver.Shared).TryNormalizeVerifiedLocalPath(home, out var wslHome))
+            {
+                return driver == "codex"
+                    ? [WslLocalHomeResolver.CombinePath(wslHome, "sessions"), WslLocalHomeResolver.CombinePath(wslHome, "archived_sessions")]
+                    : [WslLocalHomeResolver.CombinePath(wslHome, "projects")];
+            }
+
+            if (!Path.IsPathFullyQualified(home)
+                || home.StartsWith("\\\\", StringComparison.Ordinal)
+                || home.StartsWith("//", StringComparison.Ordinal)) return [];
             home = Path.GetFullPath(home);
             return driver == "codex"
                 ? [Path.Combine(home, "sessions"), Path.Combine(home, "archived_sessions")]

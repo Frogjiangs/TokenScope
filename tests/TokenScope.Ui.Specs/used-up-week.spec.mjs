@@ -25,7 +25,7 @@ for (const [name, apart, away] of [
   await wait(apart);
   service.observe("personal/weekly_all", "zero");
   const page = await opened(service);
-  assert.match(at(page, "Claude 个人").text, /0% 7 天周窗/);
+  assert.match(at(page, "Claude 个人").text, /已用完 7 天额度/);
   await page.show(true);
   await wait(away * minute);
   await page.show(false);
@@ -131,7 +131,7 @@ for (const old of [true, false]) test(`a used-up week that is full again no long
 // The page keeps the last bottleneck of a model while a packet has none, because its limit could not be matched to the account.
 test("the card of a model goes on with the reading of the new run, not with the percentage from before the reset", async () => {
   rewind();
-  const service = new Service(), cards = () => readClaude(page.detail("anthropic", "an-r1a"), "school").filter(claim => claim.place.startsWith("学校页卡"));
+  const service = new Service(), cards = () => readClaude(page.detail("anthropic", "an-r1a"), "school").filter(claim => claim.place.startsWith("机构页卡"));
   service.observe("school/five_hour", "use", 60);
   const page = await opened(service);
   await page.scheme();
@@ -142,7 +142,7 @@ test("the card of a model goes on with the reading of the new run, not with the 
   service.observe("school/five_hour", "use", 300);
   service.rebuild();
   await page.boot();
-  const row = readClaude(page.detail("anthropic", "an-r1a"), "school").find(claim => claim.place.startsWith("学校页 ") && claim.meter === "school/five_hour");
+  const row = readClaude(page.detail("anthropic", "an-r1a"), "school").find(claim => claim.place.startsWith("机构页 ") && claim.meter === "school/five_hour");
   assert.equal(row.percent, "70%", row.text);
   for (const card of cards()) assert.equal(card.percent, row.percent, card.text);
   page.close();
@@ -160,7 +160,7 @@ test("a session that still runs keeps its place and its Tokens when the week was
   await page.scheme();
   const texts = [], shown = async () => {
     await page.look("overview");
-    const claims = ["Claude 个人", "Opus", "Opus 学校行", "Fable"].map(place => at(page, place));
+    const claims = ["Claude 个人", "Opus", "Opus 机构行", "Fable"].map(place => at(page, place));
     await page.look("anthropic");
     claims.push(...readClaude(page.detail("anthropic", "an-r1b"), "personal").filter(claim => claim.place.startsWith("个人页卡")));
     texts.splice(0, Infinity, ...claims.map(claim => claim?.text));

@@ -272,22 +272,24 @@ public sealed class PhysicalSourceTreeAccess : ISourceTreeAccess
         return Directory.GetDirectories(directory, "*", SearchOption.TopDirectoryOnly);
     }
 
-    internal static (List<string> Files, List<string> Directories) GetRolloutEntries(
+    internal static (List<FileInfo> Files, List<string> Directories) GetRolloutEntries(
         string directory, string searchPattern)
     {
         // Match Directory.GetFiles(..., SearchOption.TopDirectoryOnly), including
-        // hidden entries. Only names are shared; access checks below stay live.
+        // hidden entries. The listed lengths and times can lag an open writer: the
+        // scan below confirms each file against its live values.
         var options = new EnumerationOptions { IgnoreInaccessible = false, AttributesToSkip = 0 };
         var expression = FileSystemName.TranslateWin32Expression(searchPattern);
-        var files = new List<string>();
+        var files = new List<FileInfo>();
         var directories = new List<string>();
-        var entries = new FileSystemEnumerable<(string Path, bool Directory)>(
-            directory, static (ref FileSystemEntry e) => (e.ToSpecifiedFullPath(), e.IsDirectory), options);
-        foreach (var (path, isDirectory) in entries)
+        var entries = new FileSystemEnumerable<(string? Directory, FileInfo? File)>(
+            directory, static (ref FileSystemEntry e) => e.IsDirectory
+                ? (e.ToSpecifiedFullPath(), null) : (null, (FileInfo)e.ToFileSystemInfo()), options);
+        foreach (var (child, file) in entries)
         {
-            if (isDirectory) directories.Add(path);
-            else if (FileSystemName.MatchesWin32Expression(expression, Path.GetFileName(path), OperatingSystem.IsWindows()))
-                files.Add(path);
+            if (child is not null) directories.Add(child);
+            else if (FileSystemName.MatchesWin32Expression(expression, file!.Name, OperatingSystem.IsWindows()))
+                files.Add(file);
         }
         return (files, directories);
     }
@@ -301,6 +303,18 @@ public sealed class PhysicalSourceTreeAccess : ISourceTreeAccess
     {
         var info = new FileInfo(path);
         info.Refresh();
+        return Readable(info);
+    }
+
+    /// <summary>The listed file with its live metadata; fails exactly where <see cref="GetFileInfo"/> would.</summary>
+    internal static FileInfo Confirm(FileInfo listed)
+    {
+        listed.RefreshLive();
+        return Readable(listed);
+    }
+
+    private static FileInfo Readable(FileInfo info)
+    {
         _ = info.Length;
         _ = info.LastWriteTimeUtc;
         return info;
@@ -346,14 +360,18 @@ public sealed class SafeSourceTreeScanner
             var directory = pending.Pop();
             visited++;
 
-            IReadOnlyList<string> discoveredFiles;
+            IEnumerable<(string Path, FileInfo? Listed)> discoveredFiles;
             IReadOnlyList<string>? children = null;
             try
             {
                 if (_access is PhysicalSourceTreeAccess && searchPattern is "*.jsonl" or "*.jsonl*")
-                    (discoveredFiles, children) = PhysicalSourceTreeAccess.GetRolloutEntries(directory, searchPattern);
+                {
+                    (var listed, children) = PhysicalSourceTreeAccess.GetRolloutEntries(directory, searchPattern);
+                    discoveredFiles = listed.Select(static file => (file.FullName, (FileInfo?)file));
+                }
                 else
-                    discoveredFiles = _access.GetFiles(directory, searchPattern);
+                    discoveredFiles = _access.GetFiles(directory, searchPattern)
+                        .Select(static path => (path, (FileInfo?)null));
                 _statuses.RecordSuccess(scope, directory, "enumerate_files");
             }
             catch (Exception exception) when (
@@ -361,10 +379,10 @@ public sealed class SafeSourceTreeScanner
             {
                 failures++;
                 _statuses.RecordFailure(scope, directory, "enumerate_files", exception);
-                discoveredFiles = Array.Empty<string>();
+                discoveredFiles = [];
             }
 
-            foreach (var path in discoveredFiles)
+            foreach (var (path, listed) in discoveredFiles)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 if (includeFile is not null && !includeFile(path))
@@ -373,7 +391,7 @@ public sealed class SafeSourceTreeScanner
                 }
                 try
                 {
-                    files.Add(_access.GetFileInfo(path));
+                    files.Add(listed is null ? _access.GetFileInfo(path) : PhysicalSourceTreeAccess.Confirm(listed));
                     _statuses.RecordSuccess(scope, path, "read_metadata");
                 }
                 catch (Exception exception) when (

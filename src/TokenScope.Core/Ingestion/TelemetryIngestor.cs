@@ -1,4 +1,8 @@
+using System.Buffers;
+using System.Buffers.Binary;
 using System.Collections.Concurrent;
+using System.Security.Cryptography;
+using System.Text;
 using TokenScope.Core.Configuration;
 using TokenScope.Core.Domain;
 using TokenScope.Core.IO;
@@ -37,20 +41,83 @@ public sealed record IngestResult(
 public sealed partial class TelemetryIngestor
 {
     private const int ForkAnchorTailBytes = 8 * 1024 * 1024;
+    private const int ReconstructionChunkBytes = 64 * 1024;
+    private const int MaximumReconstructionLineBytes = 16 * 1024 * 1024;
+    private const int OversizedHeadProbeBytes = 8 * 1024;
+    private const int DefaultMaxResidentStates = 128;
+    private static readonly TimeSpan DefaultIdleEvictionThreshold = TimeSpan.FromMinutes(30);
+    private static readonly TimeSpan DefaultArchivedIdleThreshold = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan DefaultEvictionSweepInterval = TimeSpan.FromSeconds(30);
 
     private readonly CodexEventParser _parser;
     private readonly TelemetryRepository _repository;
     private readonly FixtureSources? _fixture;
-    private readonly ConcurrentDictionary<string, CodexSessionState> _states =
+    private readonly TimeProvider _timeProvider;
+    private readonly TimeSpan _idleEvictionThreshold;
+    private readonly TimeSpan _archivedIdleThreshold;
+    private readonly TimeSpan _evictionSweepInterval;
+    private readonly int _maxResidentStates;
+    private readonly ConcurrentDictionary<string, StateEntry> _states =
         new(StringComparer.OrdinalIgnoreCase);
+    private readonly object _pinGate = new();
+    private readonly Dictionary<string, int> _pinnedSources =
+        new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<PathDigest, ResurrectableSource> _resurrectableSources = [];
+    private long _touchSequence;
+    private long _lastSweepUtcTicks;
+    private int _lastSweepFloor;
+    private int _sweepRunning;
+    private long _evictedStateCount;
+    private long _disposedGateCount;
+    private long _resurrectedStateCount;
 
     public TelemetryIngestor(CodexEventParser parser, TelemetryRepository repository,
         FixtureSources? fixture = null)
+        : this(
+            parser,
+            repository,
+            fixture,
+            TimeProvider.System,
+            DefaultIdleEvictionThreshold,
+            DefaultArchivedIdleThreshold,
+            DefaultEvictionSweepInterval,
+            DefaultMaxResidentStates)
+    {
+    }
+
+    internal TelemetryIngestor(
+        CodexEventParser parser,
+        TelemetryRepository repository,
+        FixtureSources? fixture,
+        TimeProvider? timeProvider,
+        TimeSpan? idleEvictionThreshold = null,
+        TimeSpan? archivedIdleThreshold = null,
+        TimeSpan? evictionSweepInterval = null,
+        int? maxResidentStates = null)
     {
         _parser = parser;
         _repository = repository;
         _fixture = fixture;
+        _timeProvider = timeProvider ?? TimeProvider.System;
+        _idleEvictionThreshold = idleEvictionThreshold ?? DefaultIdleEvictionThreshold;
+        _archivedIdleThreshold = archivedIdleThreshold ?? DefaultArchivedIdleThreshold;
+        _evictionSweepInterval = evictionSweepInterval ?? DefaultEvictionSweepInterval;
+        _maxResidentStates = Math.Max(1, maxResidentStates ?? DefaultMaxResidentStates);
+        _lastSweepUtcTicks = _timeProvider.GetUtcNow().UtcTicks;
+        _lastSweepFloor = _maxResidentStates;
     }
+
+    internal int ResidentStateCount => _states.Count;
+
+    internal long EvictedStateCount => Volatile.Read(ref _evictedStateCount);
+
+    internal long DisposedGateCount => Volatile.Read(ref _disposedGateCount);
+
+    internal long ResurrectedStateCount => Volatile.Read(ref _resurrectedStateCount);
+
+    internal Func<string, CancellationToken, Task>? BeforeReconstructAsync { get; set; }
+
+    internal Func<string, long, CancellationToken, Task>? AfterReconstructChunkReadAsync { get; set; }
 
     public async Task<IngestResult> IngestCodexLineAsync(
         string sourcePath,
@@ -92,24 +159,34 @@ public sealed partial class TelemetryIngestor
             return new IngestResult(false, false, null, null, null);
         }
 
-        var state = _states.GetOrAdd(
-            sourcePath,
-            static path =>
-            {
-                var identity = ResolveCanonicalSessionIdentity(path, null);
-                return new CodexSessionState
-                {
-                    SourcePath = path,
-                    SessionId = identity.CanonicalSessionId,
-                    FileNameSessionId = identity.FileNameSessionId,
-                    SessionIdentityLocked = identity.FileNameSessionId is not null,
-                    LastEventAt = DateTimeOffset.MinValue
-                };
-            });
-
-        await state.Gate.WaitAsync(cancellationToken);
+        var entry = AcquireOrCreateEntry(sourcePath);
+        var state = entry.State;
+        var entered = false;
         try
         {
+            await state.Gate.WaitAsync(cancellationToken);
+            entered = true;
+
+            if (!entry.ReconstructionChecked)
+            {
+                var pendingResurrection = IsPendingResurrection(sourcePath);
+                if (pendingResurrection && !fullSequentialReplayFromStart)
+                {
+                    await TryReconstructEvictedStateAsync(
+                        state,
+                        sourcePath,
+                        line,
+                        tokenOrdinal,
+                        cancellationToken);
+                }
+
+                entry.ReconstructionChecked = true;
+                if (pendingResurrection)
+                {
+                    ClearPendingResurrection(sourcePath);
+                }
+            }
+
             var compatibilityWarnings = parsed.CompatibilityWarnings.ToList();
             state.Coverage = MergeCoverage(state.Coverage, coverage);
             var advancesEventSequence = parsed.Timestamp >= state.LastEventAt;
@@ -258,7 +335,13 @@ public sealed partial class TelemetryIngestor
 
                 // A benign duplicate still represents the accepted logical token,
                 // but a quarantined same-ordinal semantic conflict must not replace
-                // its cumulative anchor or mutable session projection.
+                // its cumulative anchor or mutable session projection. Keep such a
+                // source resident so replay cannot trust the quarantined line.
+                if (semanticTokenConflict)
+                {
+                    state.HasQuarantinedConflict = true;
+                }
+
                 if (!semanticTokenConflict)
                 {
                     state.TotalUsage = SelectHigherTotal(
@@ -466,7 +549,14 @@ public sealed partial class TelemetryIngestor
         }
         finally
         {
-            state.Gate.Release();
+            if (entered)
+            {
+                TouchEntry(entry);
+                state.Gate.Release();
+            }
+
+            entry.ReleaseRef();
+            TrySweepColdStates(sourcePath);
         }
     }
 
@@ -474,10 +564,16 @@ public sealed partial class TelemetryIngestor
     // ordering. Do not resolve the project or block on a background reader.
     internal string? EstablishedRootId(string sourcePath)
     {
-        if (!_states.TryGetValue(sourcePath, out var state) || !state.Gate.Wait(0))
+        var entry = TryAcquireExistingEntry(sourcePath);
+        if (entry is null)
             return null;
+        var entered = false;
         try
         {
+            entered = entry.State.Gate.Wait(0);
+            if (!entered)
+                return null;
+            var state = entry.State;
             return state is { SessionIdentityLocked: true, HasSeenCanonicalSessionMeta: true,
                 AwaitingCanonicalSessionMeta: false, ForkAncestryConfigured: true,
                 ForkDeclared: false, ParentSessionId: null, SessionKind: "root",
@@ -486,25 +582,35 @@ public sealed partial class TelemetryIngestor
         }
         finally
         {
-            state.Gate.Release();
+            if (entered)
+                entry.State.Gate.Release();
+            entry.ReleaseRef();
         }
     }
 
     public SessionSnapshot? GetSessionSnapshot(string sourcePath)
     {
-        if (!_states.TryGetValue(sourcePath, out var state))
+        var entry = TryAcquireExistingEntry(sourcePath);
+        if (entry is null)
         {
             return null;
         }
 
-        state.Gate.Wait();
+        var entered = false;
         try
         {
-            return state.ToSnapshot();
+            entry.State.Gate.Wait();
+            entered = true;
+            return entry.State.ToSnapshot();
         }
         finally
         {
-            state.Gate.Release();
+            if (entered)
+            {
+                entry.State.Gate.Release();
+            }
+
+            entry.ReleaseRef();
         }
     }
 
@@ -512,82 +618,276 @@ public sealed partial class TelemetryIngestor
         string sourcePath,
         CancellationToken cancellationToken = default)
     {
-        if (!_states.TryGetValue(sourcePath, out var state))
+        var entry = TryAcquireExistingEntry(sourcePath);
+        if (entry is null)
         {
             return false;
         }
 
-        await state.Gate.WaitAsync(cancellationToken);
+        var entered = false;
         try
         {
+            await entry.State.Gate.WaitAsync(cancellationToken);
+            entered = true;
             await _repository.UpsertSessionAsync(
-                state.ToSnapshot(),
+                entry.State.ToSnapshot(),
                 cancellationToken);
             return true;
         }
         finally
         {
-            state.Gate.Release();
+            if (entered)
+            {
+                TouchEntry(entry);
+                entry.State.Gate.Release();
+            }
+
+            entry.ReleaseRef();
         }
     }
 
     public bool HasTokenAnchor(string sourcePath)
     {
-        if (!_states.TryGetValue(sourcePath, out var state))
+        var entry = TryAcquireExistingEntry(sourcePath);
+        if (entry is null)
         {
             return false;
         }
 
-        state.Gate.Wait();
+        var entered = false;
         try
         {
-            return state.PreviousTotalForDelta is not null;
+            entry.State.Gate.Wait();
+            entered = true;
+            return entry.State.PreviousTotalForDelta is not null;
         }
         finally
         {
-            state.Gate.Release();
+            if (entered)
+            {
+                entry.State.Gate.Release();
+            }
+
+            entry.ReleaseRef();
+        }
+    }
+
+    internal IDisposable PinSource(string sourcePath)
+    {
+        lock (_pinGate)
+        {
+            _pinnedSources[sourcePath] = _pinnedSources.TryGetValue(sourcePath, out var count)
+                ? count + 1
+                : 1;
+        }
+
+        return new SourcePin(this, sourcePath);
+    }
+
+    internal bool IsPendingResurrection(string sourcePath)
+    {
+        var digest = ComputePathDigest(sourcePath);
+        lock (_pinGate)
+        {
+            return _resurrectableSources.ContainsKey(digest);
+        }
+    }
+
+    internal bool PendingResurrectionWasForkPrefixComplete(string sourcePath)
+    {
+        var digest = ComputePathDigest(sourcePath);
+        lock (_pinGate)
+        {
+            return _resurrectableSources.TryGetValue(digest, out var source)
+                && source.WasForkPrefixComplete;
         }
     }
 
     public void ResetSourceState(string sourcePath)
     {
-        _states.TryRemove(sourcePath, out _);
+        if (_states.TryRemove(sourcePath, out var removed))
+        {
+            removed.RetireFromMap();
+        }
+
+        var digest = ComputePathDigest(sourcePath);
+        lock (_pinGate)
+        {
+            _resurrectableSources.Remove(digest);
+        }
+    }
+
+    internal void DiscardUncommittedSourceState(string sourcePath)
+    {
+        if (_states.TryRemove(sourcePath, out var removed))
+        {
+            var wasComplete = removed.State.CommittedForkPrefixComplete;
+            removed.RetireFromMap();
+            var digest = ComputePathDigest(sourcePath);
+            lock (_pinGate)
+            {
+                var previousComplete = _resurrectableSources.TryGetValue(
+                        digest,
+                        out var previous)
+                    && previous.WasForkPrefixComplete;
+                _resurrectableSources[digest] = new ResurrectableSource(
+                    wasComplete || previousComplete);
+            }
+
+            return;
+        }
+
+        var missingDigest = ComputePathDigest(sourcePath);
+        lock (_pinGate)
+        {
+            if (!_resurrectableSources.ContainsKey(missingDigest))
+            {
+                _resurrectableSources[missingDigest] = new ResurrectableSource(false);
+            }
+        }
+    }
+
+    internal async Task<bool> TryReconstructFromConfirmedPrefixAsync(
+        string sourcePath,
+        long confirmedOffset,
+        bool markTrustedAppendBoundary = false,
+        CancellationToken cancellationToken = default)
+    {
+        if (confirmedOffset < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(confirmedOffset));
+        }
+
+        var entry = AcquireOrCreateEntry(sourcePath);
+        var state = entry.State;
+        var entered = false;
+        try
+        {
+            await state.Gate.WaitAsync(cancellationToken);
+            entered = true;
+
+            if (BeforeReconstructAsync is { } beforeReconstruct)
+            {
+                await beforeReconstruct(sourcePath, cancellationToken);
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (confirmedOffset == 0)
+            {
+                entry.ReconstructionChecked = true;
+                ClearPendingResurrection(sourcePath);
+                return true;
+            }
+
+            var readablePath = _fixture is null || _fixture.AllowsSourcePath(sourcePath)
+                ? sourcePath
+                : null;
+            if (readablePath is null || !File.Exists(readablePath))
+            {
+                throw new IOException(
+                    $"Confirmed source '{Path.GetFileName(sourcePath)}' is unavailable for prefix reconstruction.");
+            }
+
+            var staged = CreateInitialState(sourcePath);
+            try
+            {
+                var replay = await ReplayConfirmedPrefixFromDiskAsync(
+                    staged,
+                    sourcePath,
+                    readablePath,
+                    confirmedOffset,
+                    strictBoundary: true,
+                    incomingLine: null,
+                    incomingTokenOrdinal: null,
+                    allowImplicitForkCompletion: markTrustedAppendBoundary,
+                    cancellationToken);
+
+                if (markTrustedAppendBoundary && staged.ForkDeclared)
+                {
+                    // Match MarkTrustedAppendBoundary: allow child-local appends
+                    // beyond a verified completed checkpoint while preserving any
+                    // historical fork_partial coverage gap.
+                    staged.ForkPrefixComplete = true;
+                    staged.CommittedForkPrefixComplete = true;
+                }
+                else if (staged.ForkDeclared && staged.ForkPrefixComplete)
+                {
+                    // Replay only reads the confirmed prefix up to confirmedOffset,
+                    // so fork completion reached within that prefix is already committed.
+                    staged.CommittedForkPrefixComplete = true;
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+
+                if (replay.ReconstructedAny)
+                {
+                    CopyReconstructedState(staged, state);
+                    Interlocked.Increment(ref _resurrectedStateCount);
+                }
+
+                entry.ReconstructionChecked = true;
+                ClearPendingResurrection(sourcePath);
+                return replay.ReconstructedAny;
+            }
+            finally
+            {
+                staged.Gate.Dispose();
+            }
+        }
+        finally
+        {
+            if (entered)
+            {
+                TouchEntry(entry);
+                state.Gate.Release();
+            }
+
+            entry.ReleaseRef();
+        }
     }
 
     public void ResetTokenAnchor(string sourcePath)
     {
-        if (!_states.TryGetValue(sourcePath, out var state))
+        var entry = TryAcquireExistingEntry(sourcePath);
+        if (entry is null)
         {
             return;
         }
 
-        state.Gate.Wait();
+        var entered = false;
         try
         {
-            state.TotalUsage = TokenUsage.Empty;
-            state.LastUsage = null;
-            state.PreviousTotalForDelta = null;
-            state.LastTokenEventAt = DateTimeOffset.MinValue;
-            state.ContextWindow = null;
-            state.PrimaryQuota = null;
-            state.SecondaryQuota = null;
+            entry.State.Gate.Wait();
+            entered = true;
+            ClearTokenAnchor(entry.State);
         }
         finally
         {
-            state.Gate.Release();
+            if (entered)
+            {
+                TouchEntry(entry);
+                entry.State.Gate.Release();
+            }
+
+            entry.ReleaseRef();
         }
     }
 
     public void MarkTrustedAppendBoundary(string sourcePath)
     {
-        if (!_states.TryGetValue(sourcePath, out var state))
+        var entry = TryAcquireExistingEntry(sourcePath);
+        if (entry is null)
         {
             return;
         }
 
-        state.Gate.Wait();
+        var entered = false;
         try
         {
+            entry.State.Gate.Wait();
+            entered = true;
+            var state = entry.State;
             if (state.ForkDeclared)
             {
                 // The old durable checkpoint and its continuity fingerprint prove
@@ -595,11 +895,80 @@ public sealed partial class TelemetryIngestor
                 // remains partial, but new appends can safely resume from the seeded
                 // cumulative token anchor (or establish a new baseline if none exists).
                 state.ForkPrefixComplete = true;
+                state.CommittedForkPrefixComplete = true;
             }
         }
         finally
         {
-            state.Gate.Release();
+            if (entered)
+            {
+                TouchEntry(entry);
+                entry.State.Gate.Release();
+            }
+
+            entry.ReleaseRef();
+        }
+    }
+
+    internal void MarkSourceCommitted(string sourcePath)
+    {
+        var entry = TryAcquireExistingEntry(sourcePath);
+        if (entry is null)
+        {
+            return;
+        }
+
+        var entered = false;
+        try
+        {
+            entry.State.Gate.Wait();
+            entered = true;
+            entry.State.CommittedForkPrefixComplete = entry.State.ForkPrefixComplete;
+        }
+        finally
+        {
+            if (entered)
+            {
+                TouchEntry(entry);
+                entry.State.Gate.Release();
+            }
+
+            entry.ReleaseRef();
+        }
+    }
+
+    internal bool HasProvenCanonicalSessionIdentity(string sourcePath)
+    {
+        var entry = TryAcquireExistingEntry(sourcePath);
+        if (entry is null)
+        {
+            return false;
+        }
+
+        var entered = false;
+        try
+        {
+            entry.State.Gate.Wait();
+            entered = true;
+            var state = entry.State;
+            return state.SessionIdentityLocked
+                && state.HasSeenCanonicalSessionMeta
+                && !state.AwaitingCanonicalSessionMeta
+                && !CanonicalSessionIdentity.IsFallback(state.SessionId)
+                && (state.FileNameSessionId is null
+                    || string.Equals(
+                        state.SessionId,
+                        state.FileNameSessionId,
+                        StringComparison.OrdinalIgnoreCase));
+        }
+        finally
+        {
+            if (entered)
+            {
+                entry.State.Gate.Release();
+            }
+
+            entry.ReleaseRef();
         }
     }
 
@@ -610,14 +979,18 @@ public sealed partial class TelemetryIngestor
         TokenUsage? lastUsage,
         long? contextWindow)
     {
-        if (!_states.TryGetValue(sourcePath, out var state))
+        var entry = TryAcquireExistingEntry(sourcePath);
+        if (entry is null)
         {
             return false;
         }
 
-        state.Gate.Wait();
+        var entered = false;
         try
         {
+            entry.State.Gate.Wait();
+            entered = true;
+            var state = entry.State;
             if (!state.SessionIdentityLocked
                 || !state.HasSeenCanonicalSessionMeta
                 || state.AwaitingCanonicalSessionMeta
@@ -639,7 +1012,13 @@ public sealed partial class TelemetryIngestor
         }
         finally
         {
-            state.Gate.Release();
+            if (entered)
+            {
+                TouchEntry(entry);
+                entry.State.Gate.Release();
+            }
+
+            entry.ReleaseRef();
         }
     }
 
@@ -648,14 +1027,18 @@ public sealed partial class TelemetryIngestor
         CancellationToken cancellationToken = default,
         bool persistSessionObservation = true)
     {
-        if (!_states.TryGetValue(sourcePath, out var state))
+        var entry = TryAcquireExistingEntry(sourcePath);
+        if (entry is null)
         {
             return false;
         }
 
-        await state.Gate.WaitAsync(cancellationToken);
+        var entered = false;
         try
         {
+            await entry.State.Gate.WaitAsync(cancellationToken);
+            entered = true;
+            var state = entry.State;
             if (!state.ForkDeclared
                 || state.ForkPrefixComplete
                 || state.PreviousTotalForDelta is null
@@ -677,7 +1060,1377 @@ public sealed partial class TelemetryIngestor
         }
         finally
         {
-            state.Gate.Release();
+            if (entered)
+            {
+                TouchEntry(entry);
+                entry.State.Gate.Release();
+            }
+
+            entry.ReleaseRef();
+        }
+    }
+
+    internal int EvictColdStates(string? excludeSourcePath = null)
+    {
+        if (Interlocked.CompareExchange(ref _sweepRunning, 1, 0) != 0)
+        {
+            return 0;
+        }
+
+        try
+        {
+            return EvictColdStatesCore(excludeSourcePath, _timeProvider.GetUtcNow().UtcTicks);
+        }
+        finally
+        {
+            Volatile.Write(ref _sweepRunning, 0);
+        }
+    }
+
+    private CodexSessionState CreateInitialState(string sourcePath)
+    {
+        var identity = ResolveCanonicalSessionIdentity(sourcePath, null);
+        return new CodexSessionState
+        {
+            SourcePath = sourcePath,
+            SessionId = identity.CanonicalSessionId,
+            FileNameSessionId = identity.FileNameSessionId,
+            SessionIdentityLocked = identity.FileNameSessionId is not null,
+            LastEventAt = DateTimeOffset.MinValue
+        };
+    }
+
+    private static void ClearTokenAnchor(CodexSessionState state)
+    {
+        state.TotalUsage = TokenUsage.Empty;
+        state.LastUsage = null;
+        state.PreviousTotalForDelta = null;
+        state.LastTokenEventAt = DateTimeOffset.MinValue;
+        state.ContextWindow = null;
+        state.PrimaryQuota = null;
+        state.SecondaryQuota = null;
+    }
+
+    private void TouchEntry(StateEntry entry)
+    {
+        entry.Touch(
+            _timeProvider.GetUtcNow().UtcTicks,
+            Interlocked.Increment(ref _touchSequence));
+    }
+
+    private void ClearPendingResurrection(string sourcePath)
+    {
+        var digest = ComputePathDigest(sourcePath);
+        lock (_pinGate)
+        {
+            _resurrectableSources.Remove(digest);
+        }
+    }
+
+    private bool IsSourcePinned(string sourcePath)
+    {
+        lock (_pinGate)
+        {
+            return _pinnedSources.ContainsKey(sourcePath);
+        }
+    }
+
+    private void UnpinSource(string sourcePath)
+    {
+        var entry = TryAcquireExistingEntry(sourcePath);
+        var entered = false;
+        try
+        {
+            if (entry is not null)
+            {
+                entry.State.Gate.Wait();
+                entered = true;
+                TouchEntry(entry);
+            }
+
+            lock (_pinGate)
+            {
+                if (_pinnedSources.TryGetValue(sourcePath, out var count))
+                {
+                    if (count <= 1)
+                    {
+                        _pinnedSources.Remove(sourcePath);
+                    }
+                    else
+                    {
+                        _pinnedSources[sourcePath] = count - 1;
+                    }
+                }
+            }
+        }
+        finally
+        {
+            if (entered)
+            {
+                entry!.State.Gate.Release();
+            }
+
+            entry?.ReleaseRef();
+        }
+
+        if (_states.Count > _maxResidentStates)
+        {
+            Volatile.Write(ref _lastSweepFloor, _maxResidentStates);
+        }
+
+        TrySweepColdStates(sourcePath);
+    }
+
+    private StateEntry AcquireOrCreateEntry(string sourcePath)
+    {
+        while (true)
+        {
+            if (_states.TryGetValue(sourcePath, out var existing))
+            {
+                if (existing.TryAddRef())
+                {
+                    return existing;
+                }
+
+                _states.TryRemove(new KeyValuePair<string, StateEntry>(sourcePath, existing));
+                continue;
+            }
+
+            var nowTicks = _timeProvider.GetUtcNow().UtcTicks;
+            var sequence = Interlocked.Increment(ref _touchSequence);
+            var created = new StateEntry(
+                this,
+                CreateInitialState(sourcePath),
+                nowTicks,
+                sequence,
+                IsArchivedSourcePath(sourcePath));
+            created.TryAddRef(); // refCount = 2 (1 for map ownership, 1 for caller lease)
+            if (_states.TryAdd(sourcePath, created))
+            {
+                return created;
+            }
+
+            created.RetireFromMap();
+            created.ReleaseRef();
+        }
+    }
+
+    private StateEntry? TryAcquireExistingEntry(string sourcePath)
+    {
+        if (!_states.TryGetValue(sourcePath, out var existing) || !existing.TryAddRef())
+        {
+            return null;
+        }
+
+        return existing;
+    }
+
+    private void TrySweepColdStates(string excludeSourcePath)
+    {
+        var nowTicks = _timeProvider.GetUtcNow().UtcTicks;
+        var count = _states.Count;
+        var overCapacity = count > Volatile.Read(ref _lastSweepFloor);
+        var sweepDue = count > 0
+            && nowTicks - Volatile.Read(ref _lastSweepUtcTicks) >= _evictionSweepInterval.Ticks;
+        if (!overCapacity && !sweepDue)
+        {
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref _sweepRunning, 1, 0) != 0)
+        {
+            return;
+        }
+
+        try
+        {
+            EvictColdStatesCore(excludeSourcePath, nowTicks);
+        }
+        finally
+        {
+            Volatile.Write(ref _sweepRunning, 0);
+        }
+    }
+
+    private int EvictColdStatesCore(string? excludeSourcePath, long nowTicks)
+    {
+        Volatile.Write(ref _lastSweepUtcTicks, nowTicks);
+
+        var evicted = 0;
+        var collectCapacityCandidates = _states.Count > _maxResidentStates;
+        List<(string Key, StateEntry Entry, int Priority, long Sequence)>? candidates = null;
+
+        foreach (var (key, entry) in _states)
+        {
+            if (excludeSourcePath is not null
+                && StringComparer.OrdinalIgnoreCase.Equals(key, excludeSourcePath))
+            {
+                continue;
+            }
+
+            if (!entry.IsUnreferenced || IsSourcePinned(key))
+            {
+                continue;
+            }
+
+            if (TryInspectOrEvictIdle(
+                    key,
+                    entry,
+                    nowTicks,
+                    collectCapacityCandidates || _states.Count > _maxResidentStates,
+                    out var evictedIdle,
+                    out var candidate))
+            {
+                if (evictedIdle)
+                {
+                    evicted++;
+                }
+                else if (candidate.HasValue)
+                {
+                    candidates ??= new List<(string, StateEntry, int, long)>();
+                    candidates.Add(candidate.Value);
+                }
+            }
+        }
+
+        if (candidates is not null && _states.Count > _maxResidentStates)
+        {
+            candidates.Sort(static (left, right) =>
+            {
+                var priorityCompare = left.Priority.CompareTo(right.Priority);
+                return priorityCompare != 0
+                    ? priorityCompare
+                    : left.Sequence.CompareTo(right.Sequence);
+            });
+
+            foreach (var (key, entry, _, expectedSequence) in candidates)
+            {
+                if (_states.Count <= _maxResidentStates)
+                {
+                    break;
+                }
+
+                if (TryEvictCapacityCandidate(key, entry, expectedSequence))
+                {
+                    evicted++;
+                }
+            }
+        }
+
+        Volatile.Write(ref _lastSweepFloor, Math.Max(_maxResidentStates, _states.Count));
+        return evicted;
+    }
+
+    private static bool IsEvictable(CodexSessionState state)
+    {
+        return state.SessionIdentityLocked
+            && !state.AwaitingCanonicalSessionMeta
+            && !state.HasQuarantinedConflict
+            && (!state.ForkDeclared || state.ForkPrefixComplete);
+    }
+
+    private bool TryInspectOrEvictIdle(
+        string key,
+        StateEntry entry,
+        long nowTicks,
+        bool collectCandidate,
+        out bool evictedIdle,
+        out (string Key, StateEntry Entry, int Priority, long Sequence)? candidate)
+    {
+        evictedIdle = false;
+        candidate = null;
+        if (!entry.TryAddRef())
+        {
+            return false;
+        }
+
+        var entered = false;
+        try
+        {
+            entered = entry.State.Gate.Wait(0);
+            if (!entered)
+            {
+                return false;
+            }
+
+            if (!IsEvictable(entry.State))
+            {
+                return false;
+            }
+
+            var lastTouchedTicks = entry.LastTouchedUtcTicks;
+            var lastSequence = entry.LastSequence;
+            var idleTicks = nowTicks - lastTouchedTicks;
+            var idleThresholdTicks = entry.IsArchived
+                ? _archivedIdleThreshold.Ticks
+                : _idleEvictionThreshold.Ticks;
+            if (idleTicks >= idleThresholdTicks)
+            {
+                evictedIdle = TryRetireEvictableUnderGate(key, entry);
+                return evictedIdle;
+            }
+
+            if (collectCandidate)
+            {
+                var lastEventAtTicks = entry.State.LastEventAt.UtcTicks;
+                var isColdEvent = lastEventAtTicks > 0
+                    && nowTicks - lastEventAtTicks >= _idleEvictionThreshold.Ticks;
+                var priority = entry.IsArchived ? 0 : isColdEvent ? 1 : 2;
+                candidate = (key, entry, priority, lastSequence);
+            }
+
+            return true;
+        }
+        finally
+        {
+            if (entered)
+            {
+                entry.State.Gate.Release();
+            }
+
+            entry.ReleaseRef();
+        }
+    }
+
+    private bool TryEvictCapacityCandidate(
+        string key,
+        StateEntry entry,
+        long expectedSequence)
+    {
+        if (!entry.TryAddRef())
+        {
+            return false;
+        }
+
+        var entered = false;
+        try
+        {
+            entered = entry.State.Gate.Wait(0);
+            if (!entered)
+            {
+                return false;
+            }
+
+            if (entry.LastSequence != expectedSequence || !IsEvictable(entry.State))
+            {
+                return false;
+            }
+
+            return TryRetireEvictableUnderGate(key, entry);
+        }
+        finally
+        {
+            if (entered)
+            {
+                entry.State.Gate.Release();
+            }
+
+            entry.ReleaseRef();
+        }
+    }
+
+    private bool TryRetireEvictableUnderGate(string key, StateEntry entry)
+    {
+        var digest = ComputePathDigest(key);
+        lock (_pinGate)
+        {
+            if (_pinnedSources.ContainsKey(key))
+            {
+                return false;
+            }
+
+            if (!entry.TryRetireWhileHoldingSingleCallerRef())
+            {
+                return false;
+            }
+
+            _resurrectableSources[digest] = new ResurrectableSource(
+                entry.State.ForkDeclared && entry.State.ForkPrefixComplete);
+        }
+
+        _states.TryRemove(new KeyValuePair<string, StateEntry>(key, entry));
+        entry.ReleaseRef(); // Release map ownership ref; caller releases its ref after Gate.Release().
+        Interlocked.Increment(ref _evictedStateCount);
+        return true;
+    }
+
+    private static bool IsArchivedSourcePath(string sourcePath)
+    {
+        return sourcePath.EndsWith(".zst", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static PathDigest ComputePathDigest(string sourcePath)
+    {
+        var normalized = sourcePath.ToUpperInvariant();
+        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(normalized));
+        return new PathDigest(
+            BinaryPrimitives.ReadUInt64LittleEndian(hash.AsSpan(0, 8)),
+            BinaryPrimitives.ReadUInt64LittleEndian(hash.AsSpan(8, 8)));
+    }
+
+    private async Task TryReconstructEvictedStateAsync(
+        CodexSessionState state,
+        string sourcePath,
+        string incomingLine,
+        long? incomingTokenOrdinal,
+        CancellationToken cancellationToken)
+    {
+        if (BeforeReconstructAsync is { } beforeReconstruct)
+        {
+            await beforeReconstruct(sourcePath, cancellationToken);
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var allowImplicitForkCompletion =
+            PendingResurrectionWasForkPrefixComplete(sourcePath);
+        var checkpoint = await _repository.GetCheckpointAsync(sourcePath, cancellationToken);
+        var hasDurableHistory = checkpoint is not null
+            || await _repository.HasCurrentSessionForSourceAsync("codex", sourcePath, cancellationToken);
+        if (!hasDurableHistory)
+        {
+            return;
+        }
+
+        if (checkpoint is { ByteOffset: 0 })
+        {
+            // Respect a zero confirmed boundary: no confirmed bytes exist to replay.
+            return;
+        }
+
+        if (checkpoint is { ByteOffset: < 0 })
+        {
+            throw new IOException(
+                $"Invalid negative checkpoint offset {checkpoint.ByteOffset} for '{Path.GetFileName(sourcePath)}'.");
+        }
+
+        var staged = CreateInitialState(sourcePath);
+        try
+        {
+            var reconstructedAny = false;
+            var readablePath = _fixture is null || _fixture.AllowsSourcePath(sourcePath)
+                ? sourcePath
+                : null;
+            var isArchived = IsArchivedSourcePath(sourcePath);
+
+            if (!isArchived)
+            {
+                if (checkpoint is not null)
+                {
+                    if (readablePath is null || !File.Exists(readablePath))
+                    {
+                        throw new IOException(
+                            $"Confirmed source '{Path.GetFileName(sourcePath)}' is unavailable for reconstruction.");
+                    }
+
+                    var replay = await ReplayConfirmedPrefixFromDiskAsync(
+                        staged,
+                        sourcePath,
+                        readablePath,
+                        checkpoint.ByteOffset,
+                        strictBoundary: true,
+                        incomingLine: null,
+                        incomingTokenOrdinal: null,
+                        allowImplicitForkCompletion:
+                            allowImplicitForkCompletion,
+                        cancellationToken);
+                    reconstructedAny = replay.ReconstructedAny;
+                }
+                else if (readablePath is not null && File.Exists(readablePath))
+                {
+                    var replay = await ReplayConfirmedPrefixFromDiskAsync(
+                        staged,
+                        sourcePath,
+                        readablePath,
+                        confirmedOffset: long.MaxValue,
+                        strictBoundary: false,
+                        incomingLine: incomingLine,
+                        incomingTokenOrdinal: incomingTokenOrdinal,
+                        allowImplicitForkCompletion:
+                            allowImplicitForkCompletion,
+                        cancellationToken);
+                    reconstructedAny = replay.ReconstructedAny;
+                }
+            }
+            else if (readablePath is not null
+                     && RolloutLineReader.IsCompressedRollout(readablePath)
+                     && File.Exists(readablePath))
+            {
+                var replay = await ReplayConfirmedPrefixFromDiskAsync(
+                    staged,
+                    sourcePath,
+                    readablePath,
+                    confirmedOffset: checkpoint?.ByteOffset ?? long.MaxValue,
+                    strictBoundary: checkpoint is not null,
+                    incomingLine: checkpoint is null ? incomingLine : null,
+                    incomingTokenOrdinal: checkpoint is null ? incomingTokenOrdinal : null,
+                    allowImplicitForkCompletion:
+                        allowImplicitForkCompletion,
+                    cancellationToken);
+                reconstructedAny = replay.ReconstructedAny;
+            }
+            else if (!CanonicalSessionIdentity.IsFallback(staged.SessionId)
+                     && CanonicalSessionIdentity.GetPageId(sourcePath) is null)
+            {
+                var dbTotal = await _repository.GetLatestTokenTotalAsync(
+                    "codex",
+                    staged.SessionId,
+                    DateTimeOffset.MaxValue,
+                    cancellationToken);
+                if (dbTotal is not null)
+                {
+                    staged.PreviousTotalForDelta = dbTotal;
+                    staged.TotalUsage = SelectHigherTotal(staged.TotalUsage, dbTotal);
+                    reconstructedAny = true;
+                }
+
+                var dbProject = await _repository.GetSessionProjectPathAsync(
+                    "codex",
+                    staged.SessionId,
+                    cancellationToken);
+                if (!string.IsNullOrWhiteSpace(dbProject))
+                {
+                    staged.ProjectPath = dbProject;
+                    staged.ProjectPathEvidenceRank = Math.Max(staged.ProjectPathEvidenceRank, 2);
+                    reconstructedAny = true;
+                }
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (reconstructedAny)
+            {
+                if (staged.ForkDeclared)
+                {
+                    if (allowImplicitForkCompletion)
+                    {
+                        // Carry forward the committed fork-prefix completion fact
+                        // from the evicted or rolled-back checkpoint so a later
+                        // rollback before commit cannot lose it.
+                        staged.ForkPrefixComplete = true;
+                        staged.CommittedForkPrefixComplete = true;
+                    }
+                    else if (staged.ForkPrefixComplete)
+                    {
+                        // Replay only reads the confirmed prefix before the
+                        // durable checkpoint; completion reached within that
+                        // prefix is already committed.
+                        staged.CommittedForkPrefixComplete = true;
+                    }
+                }
+
+                CopyReconstructedState(staged, state);
+                Interlocked.Increment(ref _resurrectedStateCount);
+            }
+        }
+        finally
+        {
+            staged.Gate.Dispose();
+        }
+    }
+
+    private readonly record struct PrefixReplayOutcome(bool ReconstructedAny);
+
+    private async Task<PrefixReplayOutcome> ReplayConfirmedPrefixFromDiskAsync(
+        CodexSessionState staged,
+        string sourcePath,
+        string readablePath,
+        long confirmedOffset,
+        bool strictBoundary,
+        string? incomingLine,
+        long? incomingTokenOrdinal,
+        bool allowImplicitForkCompletion,
+        CancellationToken cancellationToken)
+    {
+        var warnings = new List<SchemaCompatibilityWarning>();
+        var reconstructedAny = false;
+        // Only a completed fork keeps the historical replay shortcut. Resuming
+        // a known unfinished fork from its durable checkpoint must still resolve
+        // and match the parent anchor instead of treating the confirmed prefix
+        // as a completed copy.
+        var fullSequentialReplayFromStart = allowImplicitForkCompletion;
+        var seenTokenOrdinal = 0L;
+        var nextLocalTokenOrdinal = 0L;
+        var localTokenOrdinalProvable = true;
+        var quarantinedConflicts =
+            await _repository.GetQuarantinedSemanticConflictKeysAsync(
+                "codex",
+                cancellationToken);
+
+        async ValueTask<bool> OnCompleteLineAsync(string candidateLine, CancellationToken ct)
+        {
+            var classification = CodexTokenEnvelopeClassifier.Classify(candidateLine);
+            if (!strictBoundary)
+            {
+                if (incomingTokenOrdinal.HasValue)
+                {
+                    if (classification == CodexTokenEnvelopeClassification.Token)
+                    {
+                        if (seenTokenOrdinal >= incomingTokenOrdinal.Value)
+                        {
+                            return false;
+                        }
+
+                        seenTokenOrdinal++;
+                    }
+                }
+                else if (incomingLine is not null
+                         && string.Equals(candidateLine, incomingLine, StringComparison.Ordinal))
+                {
+                    return false;
+                }
+            }
+
+            long? currentLocalTokenOrdinal = null;
+            if (classification == CodexTokenEnvelopeClassification.Unclassifiable)
+            {
+                // Match collector ordinal accounting: an unclassifiable line
+                // breaks the local ordinal chain for every following token.
+                localTokenOrdinalProvable = false;
+            }
+            else if (classification == CodexTokenEnvelopeClassification.Token
+                     && localTokenOrdinalProvable)
+            {
+                currentLocalTokenOrdinal = nextLocalTokenOrdinal;
+                nextLocalTokenOrdinal++;
+            }
+
+            var applied = await ReplayReconstructionLineAsync(
+                staged,
+                sourcePath,
+                candidateLine,
+                classification,
+                warnings,
+                fullSequentialReplayFromStart,
+                currentLocalTokenOrdinal,
+                quarantinedConflicts,
+                ct);
+            if (applied.BrokeSequenceProof)
+            {
+                fullSequentialReplayFromStart = false;
+            }
+
+            if (applied.Applied)
+            {
+                reconstructedAny = true;
+            }
+
+            return true;
+        }
+
+        void OnAmbiguousOversizedLine()
+        {
+            localTokenOrdinalProvable = false;
+            ClearTokenAnchor(staged);
+            fullSequentialReplayFromStart = false;
+        }
+
+        if (RolloutLineReader.IsCompressedRollout(readablePath))
+        {
+            await StreamCompressedRolloutBeforeOffsetAsync(
+                readablePath,
+                confirmedOffset,
+                strictBoundary,
+                OnCompleteLineAsync,
+                OnAmbiguousOversizedLine,
+                cancellationToken);
+        }
+        else
+        {
+            await StreamPlainJsonlBeforeOffsetAsync(
+                readablePath,
+                confirmedOffset,
+                strictBoundary,
+                OnCompleteLineAsync,
+                OnAmbiguousOversizedLine,
+                AfterReconstructChunkReadAsync,
+                cancellationToken);
+        }
+
+        return new PrefixReplayOutcome(reconstructedAny);
+    }
+
+    private static void CopyReconstructedState(
+        CodexSessionState source,
+        CodexSessionState target)
+    {
+        target.SessionId = source.SessionId;
+        target.SessionIdentityLocked = source.SessionIdentityLocked;
+        target.HasSeenValidSessionMeta = source.HasSeenValidSessionMeta;
+        target.HasReportedSessionIdentityConflict = source.HasReportedSessionIdentityConflict;
+        target.HasReportedFileNameIdentityMismatch = source.HasReportedFileNameIdentityMismatch;
+        target.HasReportedInvalidSessionIdentity = source.HasReportedInvalidSessionIdentity;
+        target.HasSeenCanonicalSessionMeta = source.HasSeenCanonicalSessionMeta;
+        target.SawNonCanonicalSessionMetaBeforeCanonical = source.SawNonCanonicalSessionMetaBeforeCanonical;
+        target.AwaitingCanonicalSessionMeta = source.AwaitingCanonicalSessionMeta;
+        target.ForkAncestryConfigured = source.ForkAncestryConfigured;
+        target.ForkDeclared = source.ForkDeclared;
+        target.ForkPrefixComplete = source.ForkPrefixComplete;
+        target.CommittedForkPrefixComplete = source.CommittedForkPrefixComplete;
+        target.HasForkBootstrapGap = source.HasForkBootstrapGap;
+        target.HasReportedForkBootstrapGap = source.HasReportedForkBootstrapGap;
+        target.HasQuarantinedConflict = source.HasQuarantinedConflict;
+        target.ForkedFromSessionId = source.ForkedFromSessionId;
+        target.ParentSessionId = source.ParentSessionId;
+        target.SessionKind = source.SessionKind;
+        target.ThreadSource = source.ThreadSource;
+        target.AgentNickname = source.AgentNickname;
+        target.AgentRole = source.AgentRole;
+        target.AgentPath = source.AgentPath;
+        target.AgentDepth = source.AgentDepth;
+        target.ForkAnchor = source.ForkAnchor;
+        target.ForkAnchorTrusted = source.ForkAnchorTrusted;
+        target.ProjectPath = source.ProjectPath;
+        target.ProjectPathObservedAt = source.ProjectPathObservedAt;
+        target.ProjectPathEvidenceRank = source.ProjectPathEvidenceRank;
+        target.Model = source.Model;
+        target.CliVersion = source.CliVersion;
+        target.StartedAt = source.StartedAt;
+        target.LastEventAt = source.LastEventAt;
+        target.TotalUsage = source.TotalUsage;
+        target.LastUsage = source.LastUsage;
+        target.PreviousTotalForDelta = source.PreviousTotalForDelta;
+        target.LastTokenEventAt = source.LastTokenEventAt;
+        target.ContextWindow = source.ContextWindow;
+        target.PrimaryQuota = source.PrimaryQuota;
+        target.SecondaryQuota = source.SecondaryQuota;
+        target.Coverage = source.Coverage;
+    }
+
+    private readonly record struct ReplayLineResult(bool Applied, bool BrokeSequenceProof);
+
+    internal bool IsRecordedSemanticConflictLine(
+        string sourcePath,
+        string line,
+        long? localTokenOrdinal,
+        IReadOnlySet<(string LogicalEventKey, string Fingerprint)> quarantinedConflicts)
+    {
+        if (quarantinedConflicts.Count == 0)
+        {
+            return false;
+        }
+
+        ParsedTelemetryEvent? parsed;
+        try
+        {
+            parsed = _parser.Parse(sourcePath, line, includeContent: false);
+        }
+        catch (Exception exception) when (
+            exception is System.Text.Json.JsonException
+                or FormatException
+                or CodexSchemaDriftException)
+        {
+            return false;
+        }
+
+        if (parsed is null)
+        {
+            return false;
+        }
+
+        var entry = TryAcquireExistingEntry(sourcePath);
+        if (entry is null)
+        {
+            var resolved = ResolveCanonicalSessionIdentity(sourcePath, null);
+            return IsRecordedSemanticConflictCandidate(
+                parsed,
+                resolved.CanonicalSessionId,
+                sourcePath,
+                localTokenOrdinal,
+                quarantinedConflicts);
+        }
+
+        var entered = false;
+        try
+        {
+            entry.State.Gate.Wait();
+            entered = true;
+            if (!IsRecordedSemanticConflictCandidate(
+                    parsed,
+                    entry.State.SessionId,
+                    sourcePath,
+                    localTokenOrdinal,
+                    quarantinedConflicts))
+            {
+                return false;
+            }
+
+            entry.State.HasQuarantinedConflict = true;
+            return true;
+        }
+        finally
+        {
+            if (entered)
+            {
+                TouchEntry(entry);
+                entry.State.Gate.Release();
+            }
+
+            entry.ReleaseRef();
+        }
+    }
+
+    private static bool IsRecordedSemanticConflictCandidate(
+        ParsedTelemetryEvent candidate,
+        string sessionId,
+        string sourcePath,
+        long? localTokenOrdinal,
+        IReadOnlySet<(string LogicalEventKey, string Fingerprint)> quarantinedConflicts)
+    {
+        var totalUsage = candidate.TotalTokenUsage;
+        if (quarantinedConflicts.Count == 0
+            || !string.Equals(candidate.Kind, "token_count", StringComparison.Ordinal)
+            || totalUsage is null
+            || !localTokenOrdinal.HasValue
+            || localTokenOrdinal.Value < 0
+            || string.IsNullOrWhiteSpace(sessionId)
+            || sessionId.StartsWith("file-", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        var logicalEventKey = EventKeyFactory.CreateLogicalToken(
+            "codex",
+            sessionId,
+            CanonicalSessionIdentity.LedgerOrdinal(
+                sourcePath,
+                localTokenOrdinal.Value));
+        var semanticFingerprint = EventKeyFactory.CreateTokenSemanticFingerprint(
+            candidate.Timestamp,
+            totalUsage,
+            candidate.LastTokenUsage,
+            candidate.ContextWindow);
+        return quarantinedConflicts.Contains((logicalEventKey, semanticFingerprint));
+    }
+
+    private async Task<ReplayLineResult> ReplayReconstructionLineAsync(
+        CodexSessionState state,
+        string sourcePath,
+        string candidateLine,
+        CodexTokenEnvelopeClassification classification,
+        ICollection<SchemaCompatibilityWarning> warnings,
+        bool fullSequentialReplayFromStart,
+        long? localTokenOrdinal,
+        IReadOnlySet<(string LogicalEventKey, string Fingerprint)> quarantinedConflicts,
+        CancellationToken cancellationToken)
+    {
+        if (classification == CodexTokenEnvelopeClassification.Unclassifiable)
+        {
+            ClearTokenAnchor(state);
+            return new ReplayLineResult(Applied: false, BrokeSequenceProof: true);
+        }
+
+        ParsedTelemetryEvent? candidate;
+        try
+        {
+            candidate = _parser.Parse(sourcePath, candidateLine, includeContent: false);
+        }
+        catch (Exception exception) when (
+            exception is System.Text.Json.JsonException
+                or FormatException
+                or CodexSchemaDriftException)
+        {
+            if (classification == CodexTokenEnvelopeClassification.Token)
+            {
+                // Match live collector handling: a corrupt or schema-drifted token
+                // envelope creates a durable gap and clears the cumulative anchor.
+                ClearTokenAnchor(state);
+                return new ReplayLineResult(Applied: false, BrokeSequenceProof: true);
+            }
+
+            return new ReplayLineResult(Applied: false, BrokeSequenceProof: false);
+        }
+
+        if (candidate is null)
+        {
+            if (classification == CodexTokenEnvelopeClassification.Token)
+            {
+                ClearTokenAnchor(state);
+                return new ReplayLineResult(Applied: false, BrokeSequenceProof: true);
+            }
+
+            return new ReplayLineResult(Applied: false, BrokeSequenceProof: false);
+        }
+
+        if (classification == CodexTokenEnvelopeClassification.Token
+            && !string.Equals(candidate.Kind, "token_count", StringComparison.Ordinal))
+        {
+            ClearTokenAnchor(state);
+            return new ReplayLineResult(Applied: false, BrokeSequenceProof: true);
+        }
+
+        var advancesEventSequence = candidate.Timestamp >= state.LastEventAt;
+        state.LastEventAt = candidate.Timestamp > state.LastEventAt
+            ? candidate.Timestamp
+            : state.LastEventAt;
+        ApplyMetadata(state, candidate, advancesEventSequence, warnings);
+        await ConfigureForkAncestryAsync(
+            state,
+            candidate,
+            warnings,
+            cancellationToken,
+            fullSequentialReplayFromStart);
+        if (!state.SessionIdentityLocked && candidate.Kind == "token_count")
+        {
+            state.SessionIdentityLocked = true;
+        }
+
+        if (candidate.Kind == "token_count" && candidate.TotalTokenUsage is not null)
+        {
+            if (IsRecordedSemanticConflictCandidate(
+                    candidate,
+                    state.SessionId,
+                    sourcePath,
+                    localTokenOrdinal,
+                    quarantinedConflicts))
+            {
+                state.HasQuarantinedConflict = true;
+                return new ReplayLineResult(Applied: true, BrokeSequenceProof: false);
+            }
+
+            if (!state.AwaitingCanonicalSessionMeta)
+            {
+                _ = PrepareForkToken(
+                    state,
+                    candidate.TotalTokenUsage,
+                    candidate.LastTokenUsage);
+            }
+
+            var advancesSequence = candidate.Timestamp > state.LastTokenEventAt
+                || (candidate.Timestamp == state.LastTokenEventAt
+                    && (state.PreviousTotalForDelta is null
+                        || candidate.TotalTokenUsage.ReportedTotalTokens
+                        >= state.PreviousTotalForDelta.ReportedTotalTokens));
+            state.TotalUsage = SelectHigherTotal(state.TotalUsage, candidate.TotalTokenUsage);
+            if (advancesSequence)
+            {
+                state.LastUsage = candidate.LastTokenUsage ?? state.LastUsage;
+                state.PreviousTotalForDelta = candidate.TotalTokenUsage;
+                state.LastTokenEventAt = candidate.Timestamp;
+                state.ContextWindow = candidate.ContextWindow ?? state.ContextWindow;
+                state.PrimaryQuota = candidate.PrimaryQuota ?? state.PrimaryQuota;
+                state.SecondaryQuota = candidate.SecondaryQuota ?? state.SecondaryQuota;
+            }
+        }
+        else if (candidate.Kind == "token_count" && advancesEventSequence)
+        {
+            state.PrimaryQuota = candidate.PrimaryQuota ?? state.PrimaryQuota;
+            state.SecondaryQuota = candidate.SecondaryQuota ?? state.SecondaryQuota;
+        }
+
+        return new ReplayLineResult(Applied: true, BrokeSequenceProof: false);
+    }
+
+    internal static async Task<IReadOnlyList<string>> ReadCompleteLinesBeforeOffsetAsync(
+        string path,
+        long endOffset,
+        bool strictBoundary = true,
+        CancellationToken cancellationToken = default)
+    {
+        var lines = new List<string>();
+        if (RolloutLineReader.IsCompressedRollout(path))
+        {
+            await StreamCompressedRolloutBeforeOffsetAsync(
+                path,
+                endOffset,
+                strictBoundary,
+                onCompleteLine: (line, _) =>
+                {
+                    lines.Add(line);
+                    return ValueTask.FromResult(true);
+                },
+                onAmbiguousOversizedLine: static () => { },
+                cancellationToken);
+        }
+        else
+        {
+            await StreamPlainJsonlBeforeOffsetAsync(
+                path,
+                endOffset,
+                strictBoundary,
+                onCompleteLine: (line, _) =>
+                {
+                    lines.Add(line);
+                    return ValueTask.FromResult(true);
+                },
+                onAmbiguousOversizedLine: static () => { },
+                afterChunkReadAsync: null,
+                cancellationToken);
+        }
+
+        return lines;
+    }
+
+    private static async Task StreamPlainJsonlBeforeOffsetAsync(
+        string path,
+        long endOffset,
+        bool strictBoundary,
+        Func<string, CancellationToken, ValueTask<bool>> onCompleteLine,
+        Action onAmbiguousOversizedLine,
+        Func<string, long, CancellationToken, Task>? afterChunkReadAsync,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (endOffset < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(endOffset));
+        }
+
+        if (endOffset == 0)
+        {
+            return;
+        }
+
+        await using var stream = SharedJsonlReader.OpenShared(path);
+        var streamLength = stream.Length;
+        if (strictBoundary && streamLength < endOffset)
+        {
+            throw new IOException(
+                $"Source '{Path.GetFileName(path)}' shortened to {streamLength} bytes before confirmed offset {endOffset}.");
+        }
+
+        var targetEnd = strictBoundary ? endOffset : Math.Min(endOffset, streamLength);
+        if (targetEnd <= 0)
+        {
+            return;
+        }
+
+        var chunk = ArrayPool<byte>.Shared.Rent(ReconstructionChunkBytes);
+        var lineBuffer = ArrayPool<byte>.Shared.Rent(ReconstructionChunkBytes);
+        var lineLength = 0;
+        var discardingOversized = false;
+        var discardingNonToken = false;
+        var stoppedEarly = false;
+        var bytesReadTotal = 0L;
+
+        try
+        {
+            while (bytesReadTotal < targetEnd && !stoppedEarly)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var toRead = checked((int)Math.Min(ReconstructionChunkBytes, targetEnd - bytesReadTotal));
+                var read = await stream.ReadAsync(
+                    chunk.AsMemory(0, toRead),
+                    cancellationToken);
+                if (read == 0)
+                {
+                    if (strictBoundary && bytesReadTotal < targetEnd)
+                    {
+                        throw new IOException(
+                            $"Short read on '{Path.GetFileName(path)}': read {bytesReadTotal} of {targetEnd} confirmed bytes.");
+                    }
+
+                    break;
+                }
+
+                var offsetInChunk = 0;
+                while (offsetInChunk < read && !stoppedEarly)
+                {
+                    var newlineIndex = Array.IndexOf(
+                        chunk,
+                        (byte)'\n',
+                        offsetInChunk,
+                        read - offsetInChunk);
+                    var segmentLength = newlineIndex >= 0
+                        ? newlineIndex - offsetInChunk
+                        : read - offsetInChunk;
+
+                    if (segmentLength > 0 && !discardingOversized)
+                    {
+                        if ((long)lineLength + segmentLength > MaximumReconstructionLineBytes)
+                        {
+                            var probeLen = Math.Min(OversizedHeadProbeBytes, lineLength + segmentLength);
+                            var probe = ArrayPool<byte>.Shared.Rent(probeLen);
+                            try
+                            {
+                                var fromLine = Math.Min(lineLength, probeLen);
+                                if (fromLine > 0)
+                                {
+                                    lineBuffer.AsSpan(0, fromLine).CopyTo(probe);
+                                }
+
+                                var fromChunk = probeLen - fromLine;
+                                if (fromChunk > 0)
+                                {
+                                    chunk.AsSpan(offsetInChunk, fromChunk).CopyTo(probe.AsSpan(fromLine));
+                                }
+
+                                discardingNonToken = SharedJsonlReader.IsNonTokenRecordHead(
+                                    probe.AsSpan(0, probeLen));
+                            }
+                            finally
+                            {
+                                ArrayPool<byte>.Shared.Return(probe);
+                            }
+
+                            lineLength = 0;
+                            discardingOversized = true;
+                        }
+                        else
+                        {
+                            var required = lineLength + segmentLength;
+                            if (required > lineBuffer.Length)
+                            {
+                                var nextSize = lineBuffer.Length;
+                                while (nextSize < required)
+                                {
+                                    nextSize = checked((int)Math.Min(
+                                        MaximumReconstructionLineBytes,
+                                        (long)nextSize * 2));
+                                }
+
+                                var expanded = ArrayPool<byte>.Shared.Rent(nextSize);
+                                lineBuffer.AsSpan(0, lineLength).CopyTo(expanded);
+                                ArrayPool<byte>.Shared.Return(lineBuffer);
+                                lineBuffer = expanded;
+                            }
+
+                            chunk.AsSpan(offsetInChunk, segmentLength).CopyTo(lineBuffer.AsSpan(lineLength));
+                            lineLength += segmentLength;
+                        }
+                    }
+
+                    if (newlineIndex < 0)
+                    {
+                        break;
+                    }
+
+                    if (discardingOversized)
+                    {
+                        if (!discardingNonToken)
+                        {
+                            onAmbiguousOversizedLine();
+                        }
+
+                        discardingOversized = false;
+                        discardingNonToken = false;
+                    }
+                    else
+                    {
+                        var effectiveLength = lineLength > 0 && lineBuffer[lineLength - 1] == (byte)'\r'
+                            ? lineLength - 1
+                            : lineLength;
+                        lineLength = 0;
+                        if (effectiveLength > 0)
+                        {
+                            var text = Encoding.UTF8.GetString(lineBuffer, 0, effectiveLength);
+                            if (!string.IsNullOrWhiteSpace(text))
+                            {
+                                if (!await onCompleteLine(text, cancellationToken))
+                                {
+                                    stoppedEarly = true;
+                                }
+                            }
+                        }
+                    }
+
+                    offsetInChunk = newlineIndex + 1;
+                }
+
+                bytesReadTotal += read;
+                if (afterChunkReadAsync is not null && !stoppedEarly)
+                {
+                    await afterChunkReadAsync(path, bytesReadTotal, cancellationToken);
+                }
+            }
+
+            // Never submit unterminated trailing bytes (without LF). If the confirmed
+            // prefix ended inside an ambiguous oversized line, clear the token anchor.
+            if (!stoppedEarly && discardingOversized && !discardingNonToken)
+            {
+                onAmbiguousOversizedLine();
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(chunk);
+            ArrayPool<byte>.Shared.Return(lineBuffer);
+        }
+    }
+
+    private static async Task StreamCompressedRolloutBeforeOffsetAsync(
+        string path,
+        long endOffset,
+        bool strictBoundary,
+        Func<string, CancellationToken, ValueTask<bool>> onCompleteLine,
+        Action onAmbiguousOversizedLine,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (endOffset < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(endOffset));
+        }
+
+        if (endOffset == 0)
+        {
+            return;
+        }
+
+        var stoppedEarly = false;
+        await using var reader = RolloutLineReader.Open(
+            path,
+            new RolloutReadOptions
+            {
+                EndOffset = strictBoundary ? endOffset : long.MaxValue,
+                MaxLineBytes = MaximumReconstructionLineBytes,
+                BufferBytes = ReconstructionChunkBytes,
+                CompressedFinalLineIsComplete = true,
+                OnOversizedLine = oversized =>
+                {
+                    if (oversized.RecordType is not ("compacted" or "response_item" or "turn_context"))
+                    {
+                        onAmbiguousOversizedLine();
+                    }
+                }
+            });
+
+        while (await reader.ReadLineAsync(cancellationToken) is { } rolloutLine)
+        {
+            if (string.IsNullOrWhiteSpace(rolloutLine.Text))
+            {
+                continue;
+            }
+
+            if (!await onCompleteLine(rolloutLine.Text, cancellationToken))
+            {
+                stoppedEarly = true;
+                break;
+            }
+        }
+
+        if (!stoppedEarly
+            && reader.HasIncompleteOversizedTail
+            && reader.IncompleteOversizedRecordType is not ("compacted" or "response_item" or "turn_context"))
+        {
+            onAmbiguousOversizedLine();
+        }
+
+        if (strictBoundary && !stoppedEarly && reader.Offset + reader.IncompleteTailBytes < endOffset)
+        {
+            throw new IOException(
+                $"Compressed rollout '{Path.GetFileName(path)}' ended at decoded offset "
+                + $"{reader.Offset + reader.IncompleteTailBytes} before confirmed offset {endOffset}.");
+        }
+    }
+
+    private readonly record struct PathDigest(ulong High, ulong Low);
+
+    private readonly record struct ResurrectableSource(bool WasForkPrefixComplete);
+
+    private sealed class SourcePin(TelemetryIngestor owner, string sourcePath) : IDisposable
+    {
+        private int _disposed;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            {
+                owner.UnpinSource(sourcePath);
+            }
+        }
+    }
+
+    private sealed class StateEntry
+    {
+        private const int RetiredBit = int.MinValue;
+        private readonly TelemetryIngestor _owner;
+        private int _refs = 1; // Map ownership starts at 1 ref.
+        private long _lastTouchedUtcTicks;
+        private long _lastSequence;
+
+        public StateEntry(
+            TelemetryIngestor owner,
+            CodexSessionState state,
+            long nowTicks,
+            long sequence,
+            bool isArchived)
+        {
+            _owner = owner;
+            State = state;
+            _lastTouchedUtcTicks = nowTicks;
+            _lastSequence = sequence;
+            IsArchived = isArchived;
+        }
+
+        public CodexSessionState State { get; }
+
+        public bool IsArchived { get; }
+
+        public bool ReconstructionChecked { get; set; }
+
+        public long LastTouchedUtcTicks => Volatile.Read(ref _lastTouchedUtcTicks);
+
+        public long LastSequence => Volatile.Read(ref _lastSequence);
+
+        public bool IsUnreferenced => Volatile.Read(ref _refs) == 1;
+
+        public void Touch(long nowTicks, long sequence)
+        {
+            Volatile.Write(ref _lastTouchedUtcTicks, nowTicks);
+            Volatile.Write(ref _lastSequence, sequence);
+        }
+
+        public bool TryAddRef()
+        {
+            while (true)
+            {
+                var current = Volatile.Read(ref _refs);
+                if (current <= 0)
+                {
+                    return false;
+                }
+
+                if (Interlocked.CompareExchange(ref _refs, current + 1, current) == current)
+                {
+                    return true;
+                }
+            }
+        }
+
+        public bool TryRetireWhileHoldingSingleCallerRef()
+        {
+            // Map holds 1 ref and the sweeper holds 1 ref (total 2). Setting RetiredBit
+            // succeeds only when zero other callers hold or await this entry.
+            return Interlocked.CompareExchange(ref _refs, RetiredBit | 2, 2) == 2;
+        }
+
+        public void RetireFromMap()
+        {
+            while (true)
+            {
+                var current = Volatile.Read(ref _refs);
+                if ((current & RetiredBit) != 0)
+                {
+                    return;
+                }
+
+                var next = (current - 1) | RetiredBit;
+                if (Interlocked.CompareExchange(ref _refs, next, current) == current)
+                {
+                    if ((next & ~RetiredBit) == 0)
+                    {
+                        DisposeGate();
+                    }
+
+                    return;
+                }
+            }
+        }
+
+        public void ReleaseRef()
+        {
+            var next = Interlocked.Decrement(ref _refs);
+            if ((next & ~RetiredBit) == 0)
+            {
+                DisposeGate();
+            }
+        }
+
+        private void DisposeGate()
+        {
+            State.Gate.Dispose();
+            Interlocked.Increment(ref _owner._disposedGateCount);
         }
     }
 

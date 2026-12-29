@@ -90,7 +90,7 @@ if (args is ["app-server", "--stdio"]
 const string BodySecret = "SECRET-PROMPT-AND-TOOL-OUTPUT-DO-NOT-PERSIST-8675309";
 const string HeaderSecret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
-var specs = new List<(string Name, Func<Task> Run)>
+var allSpecs = new List<(string Name, Func<Task> Run)>
 {
     ("official Codex OTLP fields normalize without private content", OfficialPayloadIsPrivateAsync),
     ("OTLP retries deduplicate and independent summary counts transports", DeduplicatesAndSummarizesAsync),
@@ -119,8 +119,15 @@ var specs = new List<(string Name, Func<Task> Run)>
     ("runtime startup defers historical reads and retention writes", RuntimeStartupDefersHistoricalMaintenanceAsync),
     ("large OTel batch and JSONL token writes share SQLite without loss", LargeBatchDoesNotStarveJsonlWritesAsync),
     ("dashboard exposes authenticated OTel status and explicit config", DashboardOtelApiIsExplicitAsync),
-    ("dashboard refuses config while same-port OTel runtime is degraded", DashboardRejectsDegradedOtelConfigAsync)
+    ("dashboard refuses config while same-port OTel runtime is degraded", DashboardRejectsDegradedOtelConfigAsync),
+    ("universal OTLP GenAI gateway supports multi-harness traces logs metrics safely", UniversalGenAiOtlpSpecs.RunAllAsync)
 };
+
+// Apply --part=k/n after matching spec names.
+if (!SpecSelection.TrySelect(allSpecs, args, "TokenScope.Otel", out var specs))
+{
+    return 2;
+}
 
 var failures = new List<string>();
 foreach (var spec in specs)
@@ -980,9 +987,7 @@ static async Task CliResolverProbeDeadlineIsHardAsync()
             "1");
         Environment.SetEnvironmentVariable(
             "TOKENSCOPE_TEST_PROBE_HELPER",
-            Environment.ProcessPath
-                ?? throw new InvalidOperationException(
-                    "The test process path is unavailable."));
+            TestAppHostPath());
         Environment.SetEnvironmentVariable(
             "TOKENSCOPE_TEST_PROBE_HELPER_PID_FILE",
             helperPidFile);
@@ -2527,7 +2532,7 @@ static async Task RuntimeSupervisorRecoversAsync()
                 conflict.State == "degraded"
                 && conflict.ListenerState == "degraded"
                 && conflict.ErrorCode == "port_unavailable",
-                "The supervisor fixture did not begin with a classified port conflict.");
+                $"The supervisor fixture did not begin with a classified port conflict: {conflict.State}, {conflict.ListenerState}, {conflict.ErrorCode}.");
 
             listener.Stop();
             var portRecovered = await WaitForRuntimeSnapshotAsync(
@@ -4049,6 +4054,19 @@ static void DeleteTemporaryDirectory(string directory)
     }
 }
 
+// These tests as a program of their own. Started as "dotnet TokenScope.OtelSpecs.dll", the process path is dotnet itself,
+// which ends at once on arguments such as --hold-probe-pipes.
+static string TestAppHostPath()
+{
+    var path = Path.Combine(
+        AppContext.BaseDirectory,
+        OperatingSystem.IsWindows() ? "TokenScope.OtelSpecs.exe" : "TokenScope.OtelSpecs");
+    return File.Exists(path)
+        ? path
+        : Environment.ProcessPath
+            ?? throw new InvalidOperationException("The test apphost path is unavailable.");
+}
+
 static string CopyFakeCodex(
     string destinationDirectory,
     string version,
@@ -4063,20 +4081,10 @@ static string CopyFakeCodex(
             overwrite: true);
     }
 
-    var appHostName = OperatingSystem.IsWindows()
-        ? "TokenScope.OtelSpecs.exe"
-        : "TokenScope.OtelSpecs";
-    var appHostPath = Path.Combine(AppContext.BaseDirectory, appHostName);
-    if (!File.Exists(appHostPath))
-    {
-        appHostPath = Environment.ProcessPath
-            ?? throw new InvalidOperationException("The test apphost path is unavailable.");
-    }
-
     var codexPath = Path.Combine(
         destinationDirectory,
         OperatingSystem.IsWindows() ? "codex.exe" : "codex");
-    File.Copy(appHostPath, codexPath, overwrite: true);
+    File.Copy(TestAppHostPath(), codexPath, overwrite: true);
     File.WriteAllText(
         Path.Combine(destinationDirectory, "fake-codex-version.txt"),
         version,

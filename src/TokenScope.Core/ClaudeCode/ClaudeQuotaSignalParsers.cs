@@ -109,6 +109,7 @@ public sealed record ClaudeDesktopUsageSample(
 public static class ClaudeQuotaSignalParsers
 {
     private static readonly byte[] EventMarker = "\"rate_limit_event\""u8.ToArray();
+    private static readonly byte[] ResultMarker = "\"model_usage_since_last_result\""u8.ToArray();
     private static readonly Regex InstancePattern = new(
         "provider-instance:([A-Za-z0-9_.\\-]{1,64}):",
         RegexOptions.CultureInvariant | RegexOptions.Compiled);
@@ -116,6 +117,63 @@ public static class ClaudeQuotaSignalParsers
     /// <summary>Cheap byte-level filter before any JSON is parsed.</summary>
     public static bool MayContainRateLimitEvent(ReadOnlySpan<byte> line) =>
         line.IndexOf(EventMarker) >= 0;
+
+    internal static bool MayContainTurnResult(ReadOnlySpan<byte> line) => line.IndexOf(ResultMarker) >= 0;
+
+    /// <summary>
+    /// The result message of a provider log line. Its text, the answer to the user, is not read.
+    /// </summary>
+    internal static ClaudeTurnResult? ParseT3TurnResult(ReadOnlyMemory<byte> line)
+    {
+        var start = line.Span.IndexOf((byte)'{');
+        if (start < 0) return null;
+        try
+        {
+            using var document = JsonDocument.Parse(line[start..]);
+            var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object || String(root, "provider") is { } provider && provider != "claudeAgent"
+                || !root.TryGetProperty("event", out var @event) || @event.ValueKind != JsonValueKind.Object
+                || !@event.TryGetProperty("payload", out var payload) || payload.ValueKind != JsonValueKind.Object
+                || String(payload, "type") != "result"
+                || String(payload, "uuid") is not { Length: > 0 and <= 64 } id
+                || String(payload, "session_id") is not { Length: > 0 and <= 64 } session
+                || !DateTimeOffset.TryParse(String(payload, "written_at"), CultureInfo.InvariantCulture,
+                    DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var at)
+                || Dollars(payload, "total_cost_usd") is not { } total
+                || !payload.TryGetProperty("model_usage_since_last_result", out var since) || since.ValueKind != JsonValueKind.Object)
+                return null;
+
+            var models = new Dictionary<string, ClaudeSideTokens>(StringComparer.Ordinal);
+            var cost = 0d;
+            foreach (var model in since.EnumerateObject())
+            {
+                if (Dollars(model.Value, "costUSD") is not { } usd) return null;
+                cost += usd;
+                var written = Count(model.Value, "cacheCreationInputTokens");
+                var hour = Count(model.Value, "cacheCreationEphemeral1hInputTokens");
+                var used = new ClaudeSideTokens(Count(model.Value, "inputTokens"), Count(model.Value, "outputTokens"), written - hour, hour,
+                    Count(model.Value, "cacheReadInputTokens"), Count(model.Value, "webSearchRequests"), (decimal)usd);
+                if (used.Negative) return null;
+                var name = ClaudeModelPricing.NormalizeModel(model.Name);
+                if (name.Length is > 0 and <= 128) models[name] = models.GetValueOrDefault(name) + used;
+            }
+            var instance = InstancePattern.Match(String(root, "providerSessionId") ?? string.Empty);
+            return new(id, session, instance.Success ? ClaudeQuotaSignalKeys.SafeLabel(instance.Groups[1].Value) : null,
+                at.AddMilliseconds(-Math.Clamp(Dollars(payload, "duration_ms") ?? 0, 0, TimeSpan.FromDays(30).TotalMilliseconds)), at,
+                total - cost, total, models);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+
+        static double? Dollars(JsonElement item, string key) =>
+            item.ValueKind == JsonValueKind.Object && item.TryGetProperty(key, out var value)
+                && value.ValueKind == JsonValueKind.Number && value.TryGetDouble(out var number) && double.IsFinite(number) && number >= 0
+                ? number : null;
+        static long Count(JsonElement item, string key) =>
+            item.TryGetProperty(key, out var value) && value.ValueKind == JsonValueKind.Number && value.TryGetInt64(out var count) ? count : 0;
+    }
 
     /// <summary>
     /// Parses one provider log line: <c>[time] TAG: {json}</c>. Only a decoded

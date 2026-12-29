@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using TokenScope.Core.Configuration;
 using TokenScope.Core.Domain;
+using TokenScope.Core.History;
 using TokenScope.Core.IO;
 using TokenScope.Core.Monitoring;
 using TokenScope.Core.Parsing;
@@ -108,6 +109,7 @@ public sealed class CodexRateLimitObservationCollector
     private long _firstPassStartedTimestamp;
     private readonly (string Prefix, string RootKind)[] _namedPathRoots;
     private readonly SourceFileTiering _tiering = new(FullPassInterval, HotFileWindow);
+    private readonly VerifiedPrefixCache _verifiedPrefixes = new(TimeSpan.FromMinutes(60));
     private int _lastFullPassFileCount;
     private int _lastRoundTransient;
 
@@ -746,7 +748,7 @@ public sealed class CodexRateLimitObservationCollector
             var unchangedTerminal = false;
             try
             {
-                file.Refresh();
+                file.RefreshLive();
                 if (!file.Exists)
                 {
                     continue; // moved or compressed since the scan; the next pass sees its new path
@@ -900,7 +902,7 @@ public sealed class CodexRateLimitObservationCollector
         var restarts = checkpoint?.Restarts ?? 0;
         var resume = checkpoint is not null && checkpoint.State != "failed";
         using var verified = resume && !compressed && checkpoint!.DecodedOffset > 0
-            && checkpoint.DecodedOffset < length && OperatingSystem.IsWindows()
+            && checkpoint.DecodedOffset < length
             ? new SourceContinuityFingerprint.VerifiedAppend() : null;
         if (resume && compressed)
         {
@@ -909,14 +911,34 @@ public sealed class CodexRateLimitObservationCollector
         }
         else if (resume && checkpoint!.DecodedOffset > 0)
         {
-            resume = checkpoint.DecodedOffset <= length
-                     && (await SourceContinuityFingerprint.VerifyBeforeReadAsync(
-                         CheckedSource(path),
-                         checkpoint.DecodedOffset,
-                         checkpoint.ContinuityFingerprint,
-                         verifyAllBlocks: checkpoint.DecodedOffset == length,
-                         verified,
-                         cancellationToken)).IsMatch;
+            if (checkpoint.DecodedOffset > length)
+            {
+                _verifiedPrefixes.Forget(path);
+                resume = false;
+            }
+            else if (checkpoint.DecodedOffset < length
+                     && SourceContinuityFingerprint.IsVersion2(checkpoint.ContinuityFingerprint))
+            {
+                resume = (await SourceContinuityFingerprint.VerifyIncrementalAppendAsync(
+                    CheckedSource(path),
+                    checkpoint.DecodedOffset,
+                    checkpoint.ContinuityFingerprint!,
+                    _verifiedPrefixes,
+                    path,
+                    verified!,
+                    cancellationToken)).IsMatch;
+            }
+            else
+            {
+                _verifiedPrefixes.Forget(path);
+                resume = (await SourceContinuityFingerprint.VerifyBeforeReadAsync(
+                    CheckedSource(path),
+                    checkpoint.DecodedOffset,
+                    checkpoint.ContinuityFingerprint,
+                    verifyAllBlocks: checkpoint.DecodedOffset == length,
+                    verified,
+                    cancellationToken)).IsMatch;
+            }
         }
 
         if (currentPagesOnly && !resume && checkpoint is { DecodedOffset: > 0 })
@@ -928,6 +950,7 @@ public sealed class CodexRateLimitObservationCollector
         {
             // Changed behind the committed boundary: re-read. Source keys are
             // content-derived, so readings already stored are ignored.
+            _verifiedPrefixes.Forget(path);
             restarts++;
             UpdateStatus(status => status with { ContinuityRestarts = status.ContinuityRestarts + 1 });
         }
@@ -1106,6 +1129,17 @@ public sealed class CodexRateLimitObservationCollector
                 verified,
                 verified?.Generation is not null ? reader.TryReadGeneration() : null,
                 cancellationToken)).Fingerprint;
+            if (reader.Offset > 0 && SourceContinuityFingerprint.IsVersion2(fingerprint))
+            {
+                await SourceContinuityFingerprint.RecordVerifiedPrefixAsync(
+                    CheckedSource(path),
+                    reader.Offset,
+                    fingerprint!,
+                    _verifiedPrefixes,
+                    path,
+                    verified?.FullProofAt,
+                    cancellationToken);
+            }
         }
 
         var next = current with

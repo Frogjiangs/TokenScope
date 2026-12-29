@@ -41,6 +41,12 @@
 .balance-dial.ts-balance-ring .ts-ring-track { stroke: var(--line-strong); }
 .balance-dial.ts-balance-ring .ts-ring-value { stroke: var(--accent); }
 .balance-dial.ts-balance-ring.low .ts-ring-value { stroke: var(--warning); }
+/* Nothing is left, and that is confirmed: the empty circle and the words beside it warn. An unused one or an old zero stays grey. */
+.balance-dial.ts-balance-ring.low[data-state="live"]:not(:has(.ts-ring-value)) {
+  & .ts-ring-track:only-child { stroke: color-mix(in srgb, var(--sem-critical-text) 38%, transparent); }
+  & + div > strong { color: var(--sem-critical-text); }
+}
+.claude-pool-row .ts-spent { color: var(--sem-critical-text); }
 .balance-dial.ts-balance-ring[data-state="aged"] .ts-ring-value { stroke: var(--subtle); }
 .ts-balance-ring[data-state="gap"] .ts-ring-track { stroke-dasharray: 3 7; }
 .ts-balance-ring[data-state="withdrawn"] path { stroke: var(--subtle); }

@@ -201,6 +201,6 @@ test("Claude account: a conversion for a session that this page does not list ye
   page.take({ anthropic: { accounts: [{ slot: "personal", windowScope: "five_hour", remainingPercent: 99, observedAt: iso(start - 1000),
     resetsAt: iso(start + 5 * hour), models: [{ modelId: "claude-opus-5-6", remainingPercent: 99, resetsAt: iso(start + 5 * hour), leftTokens: 990, roundTokens: 1000 }] }] } });
   await page.read();
-  assert.match(page.text(), /周窗 88%.*约 4905/);
+  assert.match(page.text(), /7 天额度 88%.*约 4905/);
   assert.doesNotMatch(page.text().split("Fable")[0], /未报告|990/);
 });

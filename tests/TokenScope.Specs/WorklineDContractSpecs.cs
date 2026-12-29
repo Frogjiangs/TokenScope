@@ -1250,11 +1250,12 @@ internal static class WorklineDContractSpecs
             null,
             null,
             new DateTimeOffset(2026, 8, 12, 1, 0, 1, TimeSpan.Zero));
+        // Store packages exist on Windows only. Anywhere else the same evidence has to be refused.
         Expect(
             CodexProcessMonitor.IsTrustedCodexDesktopParentIdentity(
                 parentIdentity,
-                childIdentity),
-            "The official same-package Codex desktop identity was rejected.");
+                childIdentity) == OperatingSystem.IsWindows(),
+            "The official same-package Codex desktop identity was rejected on Windows, or trusted elsewhere.");
         Expect(
             !CodexProcessMonitor.IsTrustedCodexDesktopParentIdentity(
                 parentIdentity with

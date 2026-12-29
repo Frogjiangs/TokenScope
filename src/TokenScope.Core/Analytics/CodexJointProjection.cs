@@ -161,16 +161,16 @@ internal sealed class CodexJointProjection
     {
         if (last.ClockAmbiguous || last.Earliest > last.Latest || QuotaEvidenceClock.Last(last) > now ||
             QuotaEvidenceClock.Seen(last) > now || QuotaFallBoundary.Cell.From(last) is not { } cell)
-            return new(0, 100, "末报时界或量化格无法核实，余量只受 0 至 100 点的物理范围约束。");
+            return new(0, 100, "最近读数时界或量化格无法核实，余量只受 0 至 100 点的物理范围约束。");
 
         var current = QuotaEvidenceClock.First(last) == now;
         var censored = last.Censor == "lower" || last.Censor == "auto" && last.Used >= 100;
         var low = current && !censored && !fall ? 100 - cell.Upper : 0;
         var high = last.Censor == "upper" ? 100 : 100 - cell.Lower;
-        var basis = fall ? "回落尚未确认，末报只作上界，旧制度边界另列" :
-            censored ? "末报只给已耗下界" :
-            !current ? "末报未证实有效至当前，不能保证仍有余量" :
-            last.Censor == "upper" ? "末报只给已耗上界" : "按当前读数的量化格";
+        var basis = fall ? "回落尚未确认，最近读数只作上界，旧制度边界另列" :
+            censored ? "最近读数只给已耗下界" :
+            !current ? "最近读数未证实有效至当前，不能保证仍有余量" :
+            last.Censor == "upper" ? "最近读数只给已耗上界" : "按当前读数的量化格";
         return new((double)low, (double)high, $"{basis}，余量按 {low:G} 至 {high:G} 点计算。");
     }
 
@@ -282,7 +282,7 @@ internal sealed class CodexJointProjection
                 {
                     TokensPerPoint = new Estimate(v, l, h), RemainingTokens = trialTokens,
                     HoursAtCurrentThroughput = throughput > 0 ? trialTokens.Scale(1 / throughput) : m.HoursAtCurrentThroughput,
-                    Basis = "joint_target_calibrated", BasisText = "每点按同原点配对通过的联合投影；剩余和时长按末报试算，当前余量界另列。",
+                    Basis = "joint_target_calibrated", BasisText = "每点按同原点配对通过的联合投影；剩余和时长按最近读数试算，当前余量界另列。",
                     Scenarios = m.Scenarios.Any(x => x.Id == "card") ? m.Scenarios : [.. m.Scenarios, card]
                 };
             }

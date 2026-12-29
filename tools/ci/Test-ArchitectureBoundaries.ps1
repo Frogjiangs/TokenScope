@@ -88,7 +88,7 @@ function Assert-NoRawPattern {
 # The WPF App composition root may construct Core storage services. Other UI
 # sources must stay out of Core storage, accounting, and SQLite implementation.
 Assert-NoPattern -Path $core -Pattern "System\.Windows|Windows\.Forms|WebView2|TokenScope\.App" -Name "Core stays independent from desktop UI"
-Assert-NoPattern -Path $app -Pattern "TokenScope\.Core\.Accounting|Microsoft\.Data\.Sqlite|\b(PRAGMA|SELECT|INSERT|UPDATE|DELETE)\s" -Name "App stays out of accounting and SQLite internals"
+Assert-NoPattern -Path $app -Pattern "TokenScope\.Core\.Accounting|Microsoft\.Data\.Sqlite|\b(PRAGMA|SELECT|INSERT|(?<!Last )UPDATE|DELETE)\s" -Name "App stays out of accounting and SQLite internals"
 Assert-PatternOnlyInAllowedFiles -Path $app -Pattern "TokenScope\.Core\.Storage" -AllowedRelativePaths @("App.xaml.cs") -Name "App Core storage dependency is limited to its composition root"
 
 $canonicalLedgerWritePattern = "(?is)\b(?:INSERT(?:\s+OR\s+(?:ABORT|FAIL|IGNORE|REPLACE|ROLLBACK))?\s+INTO|UPDATE|DELETE\s+FROM)\s+(?:main\s*\.\s*)?(?:token_samples|logical_token_conflicts)\b"

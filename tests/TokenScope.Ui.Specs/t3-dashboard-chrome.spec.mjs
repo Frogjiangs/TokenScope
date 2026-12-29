@@ -710,7 +710,7 @@ try {
     assert.equal(await evaluate("document.querySelectorAll('.t3-model-row').length"), 1);
     assert.equal(await evaluate("document.querySelector('.t3-row-tokens strong').textContent"), "未记录");
     await filter("local"); await click(".t3-model-row summary");
-    assert.match(await evaluate("document.querySelector('.t3-model-row').innerText"), /模型未记录[\s\S]*请求模型[\s\S]*custom-requested-model/);
+    assert.match(await evaluate("document.querySelector('.t3-model-row').innerText"), /未记录模型名[\s\S]*请求模型[\s\S]*custom-requested-model/);
     await filter("codex");
     assert.match(await evaluate("document.querySelector('#t3-model-list').innerText"), /多个模型标识/);
     assert.equal(await evaluate("document.querySelectorAll('.t3-model-row').length"), 2, "Combine only the same model/provider.");

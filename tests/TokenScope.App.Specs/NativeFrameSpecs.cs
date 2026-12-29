@@ -24,11 +24,121 @@ internal static class NativeFrameSpecs
 
     internal static readonly (string Name, Func<Task> Run)[] All =
     [
+        ("native frame client resize hit-test covers 12 DIP inner corners and edges across DPI scales", () =>
+        {
+            ClientResizeHitTestCoversInnerCornersAndEdges();
+            return Task.CompletedTask;
+        }),
         ("a native window has no system border, gap or grip on any side", () => OnUiThread(EdgesAreTheContent)),
         ("a native window is not white where nothing has been drawn yet and keeps what has been drawn", () => OnUiThread(UndrawnPartsAreNotWhite)),
         ("a native window is still resized at every edge and corner", () => OnUiThread(EdgesStillResize)),
         ("a native window shows every text whole at its smallest size", () => OnUiThread(TextsFitTheSmallestSize)),
+        ("native small windows expose inner 12 DIP resize hit-test, dark scrollbar, full header drag, and balances strip headroom", () => OnUiThread(SmallWindowPackDDefectsAreFixed)),
     ];
+
+    private static void ClientResizeHitTestCoversInnerCornersAndEdges()
+    {
+        foreach (var scale in new[] { 1.0, 1.25, 1.5, 2.0 })
+        {
+            var width = (int)Math.Round(650 * scale);
+            var height = (int)Math.Round(156 * scale);
+            var inset4 = Math.Max(1, (int)Math.Floor(4 * scale));
+            var inset10 = Math.Max(1, (int)Math.Floor(10 * scale));
+            var inset20 = Math.Max(1, (int)Math.Ceiling(20 * scale));
+
+            // 12 DIP bottom-right and bottom-left inner corners.
+            Expect(NativeWindowFrame.HitClientResizeBorder(width - 1 - inset4, height - 1 - inset4, width, height, scale, scale) == NativeWindowFrame.HitBottomRight,
+                $"scale {scale}: bottom-right 4 DIP did not return HTBOTTOMRIGHT.");
+            Expect(NativeWindowFrame.HitClientResizeBorder(width - 1 - inset10, height - 1 - inset10, width, height, scale, scale) == NativeWindowFrame.HitBottomRight,
+                $"scale {scale}: bottom-right 10 DIP did not return HTBOTTOMRIGHT.");
+            Expect(NativeWindowFrame.HitClientResizeBorder(inset10, height - 1 - inset10, width, height, scale, scale) == NativeWindowFrame.HitBottomLeft,
+                $"scale {scale}: bottom-left 10 DIP did not return HTBOTTOMLEFT.");
+
+            // Inner bottom, right, and left edges below the top header / close button exclusion zone.
+            Expect(NativeWindowFrame.HitClientResizeBorder(width / 2, height - 1 - inset4, width, height, scale, scale) == NativeWindowFrame.HitBottom,
+                $"scale {scale}: bottom inner edge did not return HTBOTTOM.");
+            Expect(NativeWindowFrame.HitClientResizeBorder(width - 1 - inset4, height - 1 - inset20, width, height, scale, scale) == NativeWindowFrame.HitRight,
+                $"scale {scale}: right inner edge below header did not return HTRIGHT.");
+            Expect(NativeWindowFrame.HitClientResizeBorder(inset4, height - 1 - inset20, width, height, scale, scale) == NativeWindowFrame.HitLeft,
+                $"scale {scale}: left inner edge below header did not return HTLEFT.");
+
+            // Top-right close button / header exclusion zone must never be hijacked by right-edge resize.
+            Expect(NativeWindowFrame.HitClientResizeBorder(width - 1 - inset4, inset20, width, height, scale, scale) == 0,
+                $"scale {scale}: top-right close button zone unexpectedly returned a resize hit code.");
+
+            // Interior client area and outside-client points return 0 (handled normally / by Windows outer border).
+            Expect(NativeWindowFrame.HitClientResizeBorder(width / 2, height / 2, width, height, scale, scale) == 0,
+                $"scale {scale}: center client point unexpectedly returned a resize hit code.");
+            Expect(NativeWindowFrame.HitClientResizeBorder(-2, height / 2, width, height, scale, scale) == 0,
+                $"scale {scale}: negative X outside client unexpectedly handled by inner hit-test.");
+            Expect(NativeWindowFrame.HitClientResizeBorder(width + 2, height / 2, width, height, scale, scale) == 0,
+                $"scale {scale}: X past client width unexpectedly handled by inner hit-test.");
+        }
+
+        // Belt-and-suspenders WPF DIP helper used to prevent DragMove() from stealing corner resize.
+        Expect(NativeWindowFrame.IsClientResizeZone(new Point(644, 150), 650, 156),
+            "IsClientResizeZone missed bottom-right 12 DIP inner corner.");
+        Expect(!NativeWindowFrame.IsClientResizeZone(new Point(644, 24), 650, 156),
+            "IsClientResizeZone intruded into top-right close button region.");
+        Expect(!NativeWindowFrame.IsClientResizeZone(new Point(325, 78), 650, 156),
+            "IsClientResizeZone falsely flagged the window center.");
+    }
+
+    private static void SmallWindowPackDDefectsAreFixed(NativeTelemetryWindowBase[] windows)
+    {
+        foreach (var window in windows)
+        {
+            if (window is NativeOverlayWindow { ShowsBalances: true } balancesWindow)
+            {
+                Expect(balancesWindow.MaxHeight >= 240,
+                    $"Balances strip MaxHeight was {balancesWindow.MaxHeight}, expected >= 240.");
+            }
+
+            if (window is NativeCompactWindow compactWindow)
+            {
+                var root = (Grid)compactWindow.Content;
+                var headerBorder = root.Children.OfType<Border>().FirstOrDefault();
+                Expect(headerBorder is not null && headerBorder.Padding == new Thickness(15, 0, 10, 0),
+                    "NativeCompactWindow header must be wrapped in a draggable Border with Padding(15, 0, 10, 0) to eliminate edge drag dead zones.");
+                var scroll = root.Children.OfType<ScrollViewer>().Single();
+                Expect(scroll.Resources[typeof(ScrollBar)] is Style,
+                    "NativeCompactWindow ScrollViewer is missing a custom dark ScrollBar style.");
+            }
+
+            var handle = ShowCloaked(window);
+            Expect(GetClientRect(handle, out var client), "The window has no client rectangle.");
+            var origin = new Position();
+            Expect(ClientToScreen(handle, ref origin), "ClientToScreen failed.");
+            var dpi = VisualTreeHelper.GetDpi(window);
+            var cornerInset = Math.Max(2, (int)Math.Floor(6 * dpi.DpiScaleX));
+            var brX = origin.X + client.Right - 1 - cornerInset;
+            var brY = origin.Y + client.Bottom - 1 - cornerInset;
+            var brHit = (int)SendMessageW(handle, 0x0084, 0, (brX & 0xffff) | (brY & 0xffff) << 16);
+            Expect(brHit == NativeWindowFrame.HitBottomRight,
+                $"{window.Title}: client bottom-right inner 12 DIP answered {brHit} instead of {NativeWindowFrame.HitBottomRight}.");
+
+            var blX = origin.X + cornerInset;
+            var blY = origin.Y + client.Bottom - 1 - cornerInset;
+            var blHit = (int)SendMessageW(handle, 0x0084, 0, (blX & 0xffff) | (blY & 0xffff) << 16);
+            Expect(blHit == NativeWindowFrame.HitBottomLeft,
+                $"{window.Title}: client bottom-left inner 12 DIP answered {blHit} instead of {NativeWindowFrame.HitBottomLeft}.");
+
+            // Hide and re-show must repaint the full client surface dark instead of flashing white.
+            window.Hide();
+            Pump(60);
+            window.ShowWithoutActivation();
+            _ = DwmFlush();
+            var pixels = Picture(handle, out _);
+            var white = 0;
+            for (var i = 0; i < pixels.Length; i += 4)
+            {
+                if (pixels[i] > 0xf0 && pixels[i + 1] > 0xf0 && pixels[i + 2] > 0xf0) white++;
+            }
+            if (white >= pixels.Length / 4 / 100)
+                ExpectDisplayOff($"{window.Title}: {white} white pixels flashed after Hide() -> ShowWithoutActivation().");
+            window.Close();
+        }
+    }
 
     private static void EdgesAreTheContent(NativeTelemetryWindowBase[] windows)
     {
@@ -211,8 +321,11 @@ internal static class NativeFrameSpecs
         Quota =
         [
             new QuotaFigure("openai.5h", "openai", "current", 300, "codex_jsonl", 97.4, At.AddDays(-1), At.AddDays(6), At.AddDays(6), "unconfirmed").At(At),
+            new QuotaFigure("openai.7d", "openai", "current", 10080, "codex_app_server_v2", 82.5, At.AddDays(-1), At.AddDays(6), At.AddDays(6)).At(At),
+            new QuotaFigure("claude.personal.5h", "anthropic", "personal", 300, "claude_native", 99.95, At.AddDays(-1), At.AddDays(6), At.AddDays(6)).At(At),
             new QuotaFigure("claude.personal.7d", "anthropic", "personal", 10080, "claude_native", 97.4, At.AddDays(-1), At.AddHours(-1), At.AddDays(6)).At(At),
             new QuotaFigure("google.gemini.5h", "google", "gemini", 300, "antigravity", 99.95, At, At.AddDays(6), At.AddDays(6)).At(At),
+            new QuotaFigure("google.gemini.7d", "google", "gemini", 10080, "antigravity", 74.2, At.AddDays(-1), At.AddDays(6), At.AddDays(6)).At(At),
         ]
     };
 
@@ -278,7 +391,11 @@ internal static class NativeFrameSpecs
     // WPF hands Windows no content while the display is off. Edges and colours can still be told then, lost content cannot.
     private static void ExpectContent(byte[] pixels, string message)
     {
-        if (Lettering(pixels) > 500) return;
+        if (Lettering(pixels) <= 500) ExpectDisplayOff(message);
+    }
+
+    private static void ExpectDisplayOff(string message)
+    {
         Expect(DisplayIsOff(), message);
         if (_noted) return;
         _noted = true;
@@ -430,6 +547,9 @@ internal static class NativeFrameSpecs
 
     [DllImport("user32.dll")]
     private static extern bool GetWindowRect(nint window, out Bounds bounds);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetClientRect(nint window, out Bounds bounds);
 
     [DllImport("user32.dll")]
     private static extern bool SetWindowPos(nint window, nint after, int x, int y, int width, int height, uint flags);

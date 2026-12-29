@@ -358,7 +358,7 @@ internal sealed partial class QuotaForecastV2Service(TelemetryRepository reposit
     {
         void Report()
         {
-            if (resolved > 0) issues.Add($"历史 {resolved} 条缺计划读数按同一重置簇唯一计划对齐，属弱计划证据。");
+            if (resolved > 0) issues.Add($"历史上有 {resolved} 条读数没写套餐，已按同一轮里唯一出现的套餐补上，把握较低。");
         }
         // Missing metadata is not a plan transition. This series already
         // has a single account, limit and slot. Require exactly one plan
@@ -796,7 +796,7 @@ internal sealed partial class QuotaForecastV2Service(TelemetryRepository reposit
             mode = latest.Rounding;
             if (!latest.ClockAmbiguous && QuotaFallBoundary.Cell.From(latest) is { } cell)
             {
-                text = $"按官方末报，读数分辨率 {cell.Step:G} 个百分点。";
+                text = $"按官方最近读数，读数分辨率 {cell.Step:G} 个百分点。";
                 remaining = new Estimate(left, latest.Censor == "lower" ? 0 : (double)(100 - cell.Upper),
                     latest.Censor == "upper" ? 100 : (double)(100 - cell.Lower));
             }

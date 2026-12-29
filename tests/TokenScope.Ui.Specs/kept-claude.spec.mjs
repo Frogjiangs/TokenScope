@@ -60,7 +60,7 @@ async function opened(readings = { personal: [pool("five_hour", 94), pool("weekl
   return c;
 }
 const holds = (c, when, { five = 94, week = 71 } = {}) => {
-  assert.match(c.body, new RegExp("5 小时池[\\s\\S]*剩余 " + five + "%[\\s\\S]*共享周池[\\s\\S]*剩余 " + week + "%"), when + ": both percentages");
+  assert.match(c.body, new RegExp("5 小时额度[\\s\\S]*剩余 " + five + "%[\\s\\S]*7 天额度[\\s\\S]*剩余 " + week + "%"), when + ": both percentages");
   assert.match(c.body, /近 24 小时 · 已核记录[\s\S]*保活 7 次[\s\S]*4,321 Token/, when + ": the day's record");
   assert.doesNotMatch(c.body, /cf-skeleton|正在核对|正在读取|缺少同账户/, when);
 };
@@ -170,8 +170,8 @@ test("a reset ends one pool in words and leaves the other alone", async () => {
   await c.tick(29000);
   holds(c, "a second before");
   await c.tick(1000);
-  assert.match(c.body, /5 小时池[\s\S]*已重置，等新读数[\s\S]*重置前余 94%/);
-  assert.match(c.body, /共享周池[\s\S]*<b>剩余 71%/);
+  assert.match(c.body, /5 小时额度[\s\S]*已重置，等新读数[\s\S]*重置前余 94%/);
+  assert.match(c.body, /7 天额度[\s\S]*<b>剩余 71%/);
   // The service knows of the reset and has no reading yet.
   const waiting = overview({ personal: [without("five_hour", "reset_pending"), pool("weekly_all", 71)] });
   await c.sees(waiting);
@@ -191,8 +191,8 @@ test("after its reset a shared pool that is no longer listed waits for a reading
   const left = overview({ personal: [pool("weekly_all", 71)] });
   await c.sees(left);
   await c.answers(answer(left));
-  assert.match(c.body, /共享周池[\s\S]*<b>剩余 71%/);
-  assert.match(c.body, /5 小时池[\s\S]*已重置，等新读数[\s\S]*重置前余 94%/);
+  assert.match(c.body, /7 天额度[\s\S]*<b>剩余 71%/);
+  assert.match(c.body, /5 小时额度[\s\S]*已重置，等新读数[\s\S]*重置前余 94%/);
   assert.doesNotMatch(c.body, /Opus/);
 });
 

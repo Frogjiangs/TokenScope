@@ -274,9 +274,9 @@ internal static class CodexSpeedSpecs
         var hot = now.AddSeconds(33);
         await monitor.ScanAsync(hot);
         Expect(SpeedOutput(monitor, hot) == 100, "A hot scan read a file whose last write was over ten minutes old.");
-        var later = now.AddSeconds(62);
+        var later = now.AddSeconds(42);
         await monitor.ScanAsync(later);
-        Expect(SpeedOutput(monitor, later) == 160, "The next full scan did not read an append to a cold file.");
+        Expect(SpeedOutput(monitor, later) == 160, "The full scan ten seconds after the last one did not read an append to a cold file.");
     });
 
     // A file the full scan just read stays in the hot set even when its last write time is old:

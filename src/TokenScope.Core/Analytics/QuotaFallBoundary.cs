@@ -58,7 +58,7 @@ internal static class QuotaFallBoundary
         var high = window.Readings.MaxBy(r => r.Used)!;
         var pool = window.Readings.Where(SamePool).ToArray();
         var missingPool = !pool.Any(r => r.Used == high.Used)
-            ? Missing("高位和末报缺少同一账户、同一额度池的证据。") : null;
+            ? Missing("高位和最近读数缺少同一账户、同一额度池的证据。") : null;
         bool ValidClock(ForecastReading r) => !r.ClockAmbiguous && !(r.Earliest > r.Latest) &&
             !(r.EffectiveAt > now) && !(r.Latest > now) && !(r.Earliest > r.At);
         var usable = pool.Where(ValidClock).Select(Cell.From).OfType<Cell>().ToArray();
@@ -79,7 +79,7 @@ internal static class QuotaFallBoundary
         var low = Cell.From(latest);
         ForecastValue remaining = low is { } cell && latest.Censor is "none" or "auto" && ValidClock(latest)
             ? new Estimate(100 - latest.Used, (double)(100 - cell.Upper), (double)(100 - cell.Lower))
-            : Missing("末报没有可核对的双侧量化范围。");
+            : Missing("最近读数没有可核对的双侧量化范围。");
         var oldUnits = Upper(limit, change.From);
         var lowUnits = missingPool ?? remaining.Times(change.To ?? Missing("没有低位有效时的每点标尺。"));
         var pace = snapshot.Pace;
@@ -87,7 +87,7 @@ internal static class QuotaFallBoundary
             UpperHours(oldUnits, pace.Wall24h, false));
         var lowPool = new LowPoolEstimate(remaining, Hours(lowUnits, pace.Wall60m, false),
             Hours(lowUnits, pace.Wall24h, false));
-        const string explanation = "主表剩余和时长按末报试算，不是旧制度的已核余量。";
+        const string explanation = "主表剩余和时长按最近读数试算，不是旧制度的已核余量。";
         var detail = explanation + Describe(high, latest, oldPool, lowPool, lag);
         var boundary = new FallBoundary(high.Used, high.At.ToUniversalTime(), lower, lag, oldPool, lowPool, detail);
         return snapshot with
@@ -187,7 +187,7 @@ internal static class QuotaFallBoundary
         {
             if (scenarios[i].Id == "recent_scale")
                 scenarios[i] = missingPool is not null
-                    ? scenarios[i] with { Label = "固定末报余量换尺试算（同池未核实）" }
+                    ? scenarios[i] with { Label = "固定最近读数余量换尺试算（同池未核实）" }
                     : scenarios[i] with
                     {
                         RemainingTokens = balance, Hours = lowModel.Hours60m,
@@ -225,7 +225,7 @@ internal static class QuotaFallBoundary
               Clocks(old.Hours60mUpper, old.Hours24hUpper)
             : ((Unavailable)old.RemainingPointsUpper).Detail;
         var second = low.RemainingPoints is Estimate reading
-            ? $"若末报 {latest.Used:G}% 有效，按余 {reading.Value:G} 点和低位标尺试算，" +
+            ? $"若最近读数 {latest.Used:G}% 有效，按余 {reading.Value:G} 点和低位标尺试算，" +
               Clocks(low.Hours60m, low.Hours24h)
             : ((Unavailable)low.RemainingPoints).Detail;
         if (lag is not RequiredSnapshotAge age)

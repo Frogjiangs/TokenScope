@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.IO.Enumeration;
 using TokenScope.Core.IO;
 using TokenScope.Core.Configuration;
 
@@ -143,6 +142,7 @@ public sealed partial class ClaudeCodeCollector : IAsyncDisposable
     private bool _transcriptScanPending = true;
     private readonly SourceFileTiering _tiering = new(
         TimeSpan.FromMilliseconds(FullPassIntervalMilliseconds), HotFileWindow, unlistedNameForcesFull: true);
+    private readonly ClaudeFolderListings _folders = new();
     private int _watcherError;
     private bool _lastRoundBudgetExhausted;
     private HashSet<string>? _lastFullRoots;
@@ -188,6 +188,9 @@ public sealed partial class ClaudeCodeCollector : IAsyncDisposable
 
     /// <summary>Byte budget per incremental pass; specs may lower it to exercise exhaustion.</summary>
     internal long MaximumBytesPerPass { get; set; } = ScanByteBudget;
+
+    /// <summary>How many folders the full rounds have listed; specs tell by it that one was not listed again.</summary>
+    internal long FoldersListed => _folders.Listed;
 
     public event EventHandler? DataChanged;
 
@@ -452,6 +455,8 @@ public sealed partial class ClaudeCodeCollector : IAsyncDisposable
         var seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var roundFiles = tiering ? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) : null;
         var observed = tiering ? new List<FullPassFile>() : null;
+        var everyFolder = true;
+        _folders.BeginRound();
         foreach (var root in discovery.Roots)
         {
             var scan = new RootScan(root);
@@ -463,9 +468,10 @@ public sealed partial class ClaudeCodeCollector : IAsyncDisposable
             }
 
             var timedTranscripts = Metrics?.Measure("claude.full.transcripts");
-            foreach (var path in EnumerateTranscripts(root.ProjectsPath, scan))
+            foreach (var transcript in EnumerateTranscripts(root.ProjectsPath, scan, again: fromStart))
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                var path = transcript.FullName;
                 // A root nested inside another is read once, under the
                 // first root that reaches the file.
                 if (!seenPaths.Add(path))
@@ -480,7 +486,7 @@ public sealed partial class ClaudeCodeCollector : IAsyncDisposable
                     roundFiles[path] = root.ProjectsPath;
                 }
                 var step = await ProcessTranscriptAsync(
-                    root.ProjectsPath, path, states, fromStart, budget, cancellationToken);
+                    root.ProjectsPath, path, states, fromStart, budget, cancellationToken, transcript);
                 budget -= step.Bytes;
                 bytes += step.Bytes;
                 ingested += step.Records;
@@ -493,6 +499,7 @@ public sealed partial class ClaudeCodeCollector : IAsyncDisposable
 
                 if (step.Outcome == TranscriptStepOutcome.BudgetExhausted)
                 {
+                    everyFolder = false;
                     break;
                 }
             }
@@ -502,6 +509,7 @@ public sealed partial class ClaudeCodeCollector : IAsyncDisposable
                 sideCallsAdded += await ScanSideCallsAsync(scan, fromStart, cancellationToken);
         }
 
+        if (everyFolder) _folders.EndRound();
         _lastRoundBudgetExhausted = budget <= 0;
         if (tiering)
         {
@@ -709,12 +717,16 @@ public sealed partial class ClaudeCodeCollector : IAsyncDisposable
         IReadOnlyDictionary<string, ClaudeFileState> states,
         bool fromStart,
         long budget,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        FileInfo? listed = null)
     {
         FileInfo info;
         try
         {
-            info = new FileInfo(_fixture?.RequireSourcePath(path) ?? path);
+            var source = _fixture?.RequireSourcePath(path) ?? path;
+            info = listed ?? new FileInfo(source);
+            // The listed length and time can lag an open writer.
+            listed?.RefreshLive();
             if (!info.Exists)
             {
                 return new TranscriptStep(
@@ -925,6 +937,7 @@ public sealed partial class ClaudeCodeCollector : IAsyncDisposable
         long records = 0;
         long bytesRead = 0;
         var discardOversized = false;
+        Dictionary<string, double>? costTotals = null;
         while (offset < info.Length && bytesRead < maximumBytes)
         {
             var result = await SharedJsonlReader.ReadCompleteLinesAsync(
@@ -935,12 +948,29 @@ public sealed partial class ClaudeCodeCollector : IAsyncDisposable
                 discardOversized,
                 cancellationToken);
             var parsed = new List<ClaudeTranscriptRecord>(result.Lines.Count);
-            foreach (var line in result.Lines)
+            var afterTime = 0;
+            DateTimeOffset? previousTime = null;
+            for (var i = 0; i < result.Lines.Count; i++)
             {
-                if (ClaudeCodeTranscriptParser.Parse(line, fileSessionId) is { } record)
+                if (ClaudeCodeTranscriptParser.Parse(result.Lines[i], fileSessionId) is not { } record) continue;
+                if (record.Timestamp is { } timestamp)
                 {
-                    parsed.Add(record);
+                    previousTime = timestamp;
+                    afterTime = i + 1;
                 }
+                if (record is { Kind: ClaudeTranscriptKind.CostState, ReportedCostUsd: not null })
+                {
+                    costTotals ??= new(StringComparer.Ordinal);
+                    if (record.Timestamp is null)
+                    {
+                        previousTime = ClaudeCodeTranscriptParser.LastTimestamp(result.Lines, afterTime, i) ?? previousTime;
+                        if (previousTime is null && afterTime == 0 && offset > 0)
+                            previousTime = await PreviousTimestampAsync(path, offset, cancellationToken);
+                        record = record with { CostStateFallbackAt = previousTime };
+                        afterTime = i + 1;
+                    }
+                }
+                parsed.Add(record);
             }
 
             if (result.NextOffset <= offset && !result.IsDiscardingOversizedLine)
@@ -958,7 +988,7 @@ public sealed partial class ClaudeCodeCollector : IAsyncDisposable
                 result.NextOffset,
                 result.FileLength,
                 new DateTimeOffset(info.LastWriteTimeUtc, TimeSpan.Zero),
-                new ClaudeReadContext(root, parentPath, StartsFromBeginning: offset == 0),
+                new ClaudeReadContext(root, parentPath, StartsFromBeginning: offset == 0, CostTotals: costTotals),
                 cancellationToken);
             // A line cut by the chunk size continues in the next read; only a
             // partial line at the end of the file is still being written.
@@ -976,37 +1006,34 @@ public sealed partial class ClaudeCodeCollector : IAsyncDisposable
         return (records, bytesRead);
     }
 
-    private IEnumerable<string> EnumerateTranscripts(string root, RootScan scan)
+    // A scan may resume immediately before an undated cost-state. Look only
+    // behind the checkpoint, skipping the partial first line of each window.
+    private async Task<DateTimeOffset?> PreviousTimestampAsync(string path, long offset, CancellationToken token)
     {
-        var options = new EnumerationOptions
+        for (var bytes = 4096; ; bytes = Math.Min(bytes * 4, ReadChunkBytes))
         {
-            RecurseSubdirectories = false,
-            IgnoreInaccessible = true,
-            AttributesToSkip = FileAttributes.ReparsePoint
-        };
+            var start = Math.Max(0, offset - bytes);
+            var prefix = await SharedJsonlReader.ReadCompleteLinesAsync(
+                _fixture?.RequireSourcePath(path) ?? path, start, (int)(offset - start),
+                MaximumLineBytes, start > 0, token);
+            var at = ClaudeCodeTranscriptParser.LastTimestamp(prefix.Lines, 0, prefix.Lines.Count);
+            if (at is not null || start == 0 || bytes == ReadChunkBytes) return at;
+        }
+    }
+
+    private IEnumerable<FileInfo> EnumerateTranscripts(string root, RootScan scan, bool again)
+    {
         var pending = new Stack<(string Directory, int Depth)>();
         pending.Push((root, 0));
         while (pending.Count > 0)
         {
             var (directory, depth) = pending.Pop();
-            var files = new List<string>();
-            var subdirectories = new List<string>();
+            ClaudeFolderListings.Listing listing;
             try
             {
                 _fixture?.RequireSourcePath(directory);
-                var sideCalls = IsSideCallDirectory(directory) ? new List<string>() : null;
-                // Enumerate names only. The collector still stats each log directly:
-                // directory lengths can lag an open writer.
-                var entries = new FileSystemEnumerable<(string Path, bool Directory)>(
-                    directory, static (ref FileSystemEntry e) => (e.ToSpecifiedFullPath(), e.IsDirectory), options);
-                foreach (var (path, isDirectory) in entries)
-                {
-                    if (isDirectory) subdirectories.Add(path);
-                    else if (path.EndsWith(".jsonl", StringComparison.OrdinalIgnoreCase)) files.Add(path);
-                    else if (sideCalls is not null && path.EndsWith(".jsonl.record", StringComparison.OrdinalIgnoreCase))
-                        sideCalls.Add(path);
-                }
-                if (sideCalls is not null) scan.SideCallFiles.AddRange(sideCalls);
+                listing = _folders.Read(directory, IsSideCallDirectory(directory), again, MonotonicMilliseconds());
+                scan.SideCallFiles.AddRange(listing.SideCalls);
             }
             catch (Exception exception) when (exception is IOException
                                                   or UnauthorizedAccessException)
@@ -1020,22 +1047,22 @@ public sealed partial class ClaudeCodeCollector : IAsyncDisposable
                 continue;
             }
 
-            files.Sort(StringComparer.OrdinalIgnoreCase);
-            foreach (var file in files)
+            // The collector still asks for each log's live values: listed lengths can
+            // lag an open writer.
+            foreach (var file in listing.Files)
             {
                 yield return file;
             }
 
             if (depth >= MaximumDirectoryDepth)
             {
-                scan.DeepDirectoriesSkipped += subdirectories.Count;
+                scan.DeepDirectoriesSkipped += listing.Folders.Length;
                 continue;
             }
 
-            subdirectories.Sort(StringComparer.OrdinalIgnoreCase);
-            for (var index = subdirectories.Count - 1; index >= 0; index--)
+            for (var index = listing.Folders.Length - 1; index >= 0; index--)
             {
-                pending.Push((subdirectories[index], depth + 1));
+                pending.Push((listing.Folders[index], depth + 1));
             }
         }
     }
@@ -1169,6 +1196,6 @@ public sealed partial class ClaudeCodeCollector : IAsyncDisposable
         public string? Issue { get; set; }
         public int FilesFound { get; set; }
         public int DeepDirectoriesSkipped { get; set; }
-        public List<string> SideCallFiles { get; } = [];
+        public List<FileInfo> SideCallFiles { get; } = [];
     }
 }

@@ -1,7 +1,9 @@
+using System.Buffers.Binary;
 using System.Globalization;
 using System.Text.Json;
 using Microsoft.Data.Sqlite;
 using TokenScope.Core.Domain;
+using TokenScope.Core.IO;
 
 namespace TokenScope.Core.Storage;
 
@@ -56,9 +58,140 @@ public sealed partial class TelemetryRepository
     private QuotaHistoryKinds _quotaBookKinds = new();
     private (int Days, long Until) _quotaBookReach;
     private long _quotaBookRefusedUntil;
+    private long _quotaBookReadGeneration;
+    private long _quotaBookBuildId;
+    private long _databasePoolClearGeneration;
     private int _quotaBookReads;
     private int _quotaBookBuilds;
     private int _quotaBookRowsRead;
+
+    private readonly record struct DatabaseFileStamp(
+        long Length,
+        long LastWriteUtcTicks,
+        long CreationUtcTicks,
+        string? WindowsIdentity,
+        long? WindowsChangeTime,
+        uint? SqliteChangeCounter,
+        uint? SqlitePageCount,
+        uint? SqliteFreelistHead,
+        uint? SqliteFreelistCount,
+        uint? SqliteSchemaCookie);
+
+    private static bool IsHandleAlive(WeakReference<SQLitePCL.sqlite3>? handleRef) =>
+        handleRef is not null
+        && handleRef.TryGetTarget(out var handle)
+        && !handle.IsClosed
+        && !handle.IsInvalid;
+
+    private static WeakReference<SQLitePCL.sqlite3>? CaptureHandle(SqliteConnection connection) =>
+        connection.Handle is { IsClosed: false, IsInvalid: false } handle
+            ? new WeakReference<SQLitePCL.sqlite3>(handle)
+            : null;
+
+    private DatabaseFileStamp? TryReadDatabaseFileStamp()
+    {
+        try
+        {
+            var info = new FileInfo(_databasePath);
+            if (!OperatingSystem.IsWindows())
+            {
+                // SQLite's own documentation (§2.2, howtocorrupt) warns that closing
+                // a separate descriptor of a live database drops this process's POSIX
+                // advisory locks. Keep the non-Windows probe to stat metadata only;
+                // schema_version/data_version and handle liveness carry continuity.
+                if (!info.Exists)
+                {
+                    return null;
+                }
+
+                var statLength = info.Length;
+                if (statLength < 100)
+                {
+                    return null;
+                }
+
+                return new DatabaseFileStamp(
+                    statLength,
+                    info.LastWriteTimeUtc.Ticks,
+                    info.CreationTimeUtc.Ticks,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null);
+            }
+
+            if (!info.Exists)
+            {
+                return null;
+            }
+
+            using var handle = File.OpenHandle(
+                _databasePath,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete);
+            var length = RandomAccess.GetLength(handle);
+            if (length < 100)
+            {
+                return null;
+            }
+
+            Span<byte> header = stackalloc byte[100];
+            var totalRead = 0;
+            while (totalRead < header.Length)
+            {
+                var read = RandomAccess.Read(handle, header[totalRead..], totalRead);
+                if (read <= 0)
+                {
+                    return null;
+                }
+
+                totalRead += read;
+            }
+
+            if (!header[..16].SequenceEqual("SQLite format 3\0"u8))
+            {
+                return null;
+            }
+
+            var windowsGen = SourceGeneration.TryRead(handle);
+            return new DatabaseFileStamp(
+                length,
+                windowsGen?.LastWriteTime ?? info.LastWriteTimeUtc.Ticks,
+                info.CreationTimeUtc.Ticks,
+                windowsGen?.Identity,
+                windowsGen?.ChangeTime,
+                BinaryPrimitives.ReadUInt32BigEndian(header.Slice(24, 4)),
+                BinaryPrimitives.ReadUInt32BigEndian(header.Slice(28, 4)),
+                BinaryPrimitives.ReadUInt32BigEndian(header.Slice(32, 4)),
+                BinaryPrimitives.ReadUInt32BigEndian(header.Slice(36, 4)),
+                BinaryPrimitives.ReadUInt32BigEndian(header.Slice(40, 4)));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            return null;
+        }
+    }
+
+    private void InvalidateDatabaseSessionCaches()
+    {
+        Interlocked.Increment(ref _databasePoolClearGeneration);
+        lock (_quotaOwnersCacheGate)
+        {
+            _quotaOwnersCache.Clear();
+        }
+
+        ResetRateLimitObservationCaches();
+    }
+
+    private void ResetRateLimitObservationCaches()
+    {
+        Volatile.Write(ref _codexRateLimitObservationLayout, null);
+        Volatile.Write(ref _codexObservationStatusProjection, null);
+    }
 
     /// <summary>Off, every history is read in full. Specs compare the two.</summary>
     internal bool FollowQuotaHistory { get; set; } = true;
@@ -84,11 +217,16 @@ public sealed partial class TelemetryRepository
         public required long Schema { get; init; }
         public required long LastRow { get; init; }
         public required string? LastKey { get; init; }
+        public required string? FirstRowDigest { get; init; }
         public required long From { get; init; }
         public required SortedList<long, QuotaHistoryBlock[]> Blocks { get; init; }
         public required Dictionary<string, long> Pending { get; init; }
         /// <summary>The decisions seen last. An older copy of this database has not made at least one of them.</summary>
         public required string[] LastDecided { get; init; }
+        public required WeakReference<SQLitePCL.sqlite3>? PublisherHandle { get; init; }
+        public required DatabaseFileStamp? FileStamp { get; init; }
+        public required long PoolClearGeneration { get; init; }
+        public required long BuildId { get; init; }
     }
 
     private static async Task<bool> HasQuotaGuardsAsync(SqliteCommand command, CancellationToken token)
@@ -130,18 +268,21 @@ public sealed partial class TelemetryRepository
 
     // Null when the kept readings cannot answer; the caller then reads the range in full. The first
     // statement of the transaction runs inside the gate, so no caller ever sees an older snapshot than the book.
-    private async Task<QuotaHistoryBook?> ReadQuotaBookAsync(SqliteConnection connection, SqliteTransaction transaction,
+    private async Task<(QuotaHistoryBook? Book, long ReadGeneration, DatabaseFileStamp? FileStamp)> ReadQuotaBookAsync(
+        SqliteConnection connection, SqliteTransaction transaction,
         int days, DateTimeOffset windowEnd, CancellationToken token)
     {
-        if (!FollowQuotaHistory) return null;
+        if (!FollowQuotaHistory) return (null, 0, null);
         await _quotaBookGate.WaitAsync(token);
         try
         {
             var clock = Environment.TickCount64;
-            if (clock < _quotaBookRefusedUntil) return null;
+            if (clock < _quotaBookRefusedUntil) return (null, 0, null);
             // A longer range asked for a moment ago is asked for again soon.
             if (days >= _quotaBookReach.Days || clock >= _quotaBookReach.Until) _quotaBookReach = (days, clock + 15 * 60_000);
             var from = QuotaBlock(windowEnd.UtcTicks - _quotaBookReach.Days * TimeSpan.TicksPerDay);
+            var poolClearGeneration = Volatile.Read(ref _databasePoolClearGeneration);
+            var fileStamp = TryReadDatabaseFileStamp();
 
             await using var command = connection.CreateCommand();
             command.Transaction = transaction;
@@ -151,47 +292,211 @@ public sealed partial class TelemetryRepository
                        (SELECT rowid FROM quota_samples ORDER BY rowid DESC LIMIT 1),
                        (SELECT event_key FROM quota_samples ORDER BY rowid DESC LIMIT 1),
                        (SELECT event_key FROM quota_samples WHERE rowid = $last),
-                       EXISTS (SELECT 1 FROM quota_samples WHERE quality_epoch < $quality_epoch);
+                       EXISTS (SELECT 1 FROM quota_samples WHERE quality_epoch < $quality_epoch),
+                       (SELECT rowid || '|' || event_key || '|' || observed_at || '|' || used_percent
+                        FROM quota_samples ORDER BY rowid ASC LIMIT 1);
                 """;
             AddParameter(command, "$last", held?.LastRow ?? 0);
             AddParameter(command, "$quality_epoch", CurrentQualityEpoch);
             long schema, last;
-            string? lastKey, heldKey;
+            string? lastKey, heldKey, firstRowDigest;
             await using (var reader = await command.ExecuteReaderAsync(token))
             {
                 await reader.ReadAsync(token);
-                if (reader.GetInt64(4) != 0) return null;
+                if (reader.GetInt64(4) != 0) return (null, 0, fileStamp);
                 schema = reader.GetInt64(0);
                 last = reader.IsDBNull(1) ? 0 : reader.GetInt64(1);
                 lastKey = reader.IsDBNull(2) ? null : reader.GetString(2);
                 heldKey = reader.IsDBNull(3) ? null : reader.GetString(3);
+                firstRowDigest = reader.IsDBNull(5) ? null : reader.GetString(5);
             }
             command.Parameters.Clear();
 
+            // The probe SELECT above has already pinned this reader's SQLite snapshot
+            // inside _quotaBookGate, so readGeneration is strictly monotonic with
+            // snapshot order and prevents stale concurrent reads from overwriting newer caches.
+            var readGeneration = ++_quotaBookReadGeneration;
+            var handleRef = CaptureHandle(connection);
+
             QuotaHistoryBook? next = null;
-            if (held is not null && held.Schema == schema && heldKey == held.LastKey)
-                next = await FollowQuotaBookAsync(command, held, from, last, lastKey, token);
+            if (held is not null
+                && CanFollowHeldBook(held, schema, last, heldKey, firstRowDigest, fileStamp, poolClearGeneration))
+            {
+                // A live handle from this process proves the physical file outlived
+                // external pool clears; otherwise the old ten-minute blocks must be
+                // re-verified against this snapshot before any of them are kept.
+                var continuous = IsHandleAlive(held.PublisherHandle);
+                if (!continuous && from >= held.From)
+                    continuous = await VerifyHeldBlocksAsync(command, held, from, token);
+                if (continuous)
+                    next = await FollowQuotaBookAsync(
+                        command, held, from, last, lastKey, firstRowDigest, handleRef, fileStamp, poolClearGeneration, token);
+            }
             if (next is null)
             {
+                if (held is not null)
+                {
+                    ResetRateLimitObservationCaches();
+                }
+
                 _quotaBook = null;
                 command.Parameters.Clear();
-                if (!await HasQuotaGuardsAsync(command, token)) return null;
-                next = await BuildQuotaBookAsync(command, schema, from, last, lastKey, token);
+                if (!await HasQuotaGuardsAsync(command, token)) return (null, readGeneration, fileStamp);
+                var buildId = ++_quotaBookBuildId;
+                next = await BuildQuotaBookAsync(
+                    command, schema, from, last, lastKey, firstRowDigest, handleRef, fileStamp, poolClearGeneration, buildId, token);
                 Interlocked.Increment(ref _quotaBookBuilds);
             }
             else Interlocked.Increment(ref _quotaBookReads);
             if (next.Blocks.Values.Sum(blocks => blocks.Sum(block => block.Readings.Length)) > MaximumFollowedQuotaRows)
                 throw new UnfollowableQuotaException();
-            return _quotaBook = next;
+            return (_quotaBook = next, readGeneration, fileStamp);
         }
         catch (UnfollowableQuotaException)
         {
             // Not worth trying again for every packet.
             _quotaBook = null;
             _quotaBookRefusedUntil = Environment.TickCount64 + 10 * 60_000;
-            return null;
+            return (null, 0, null);
         }
         finally { _quotaBookGate.Release(); }
+    }
+
+    private static bool CanFollowHeldBook(
+        QuotaHistoryBook held,
+        long schema,
+        long last,
+        string? heldKey,
+        string? firstRowDigest,
+        DatabaseFileStamp? fileStamp,
+        long poolClearGeneration)
+    {
+        if (held.Schema != schema
+            || heldKey != held.LastKey
+            || held.PoolClearGeneration != poolClearGeneration
+            || !string.Equals(held.FirstRowDigest, firstRowDigest, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        if (fileStamp is not { } curStamp || held.FileStamp is not { } prevStamp)
+        {
+            return false;
+        }
+
+        if (curStamp.Length < prevStamp.Length)
+        {
+            return false;
+        }
+
+        if (OperatingSystem.IsWindows())
+        {
+            if (prevStamp.WindowsIdentity is null
+                || curStamp.WindowsIdentity is null
+                || !string.Equals(prevStamp.WindowsIdentity, curStamp.WindowsIdentity, StringComparison.Ordinal)
+                || prevStamp.CreationUtcTicks != curStamp.CreationUtcTicks
+                || prevStamp.SqliteChangeCounter is not { } prevCounter
+                || curStamp.SqliteChangeCounter is not { } curCounter
+                || curCounter < prevCounter)
+            {
+                return false;
+            }
+        }
+        else if (curStamp.LastWriteUtcTicks < prevStamp.LastWriteUtcTicks)
+        {
+            return false;
+        }
+
+        // The ledger is append-only: a same-physical database never shrinks its tail.
+        // A same or larger tail is checked via VerifyHeldBlocksAsync when the handle died.
+        if (!IsHandleAlive(held.PublisherHandle) && last < held.LastRow)
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    private async Task<bool> VerifyHeldBlocksAsync(SqliteCommand command, QuotaHistoryBook held, long from,
+        CancellationToken token)
+    {
+        var verified = new SortedList<long, QuotaHistoryBlock[]>();
+        await ReadQuotaBlocksAsync(command, verified, from, null, token, held.LastRow);
+        var expectedCount = 0;
+        foreach (var pair in held.Blocks)
+        {
+            if (pair.Key < from) continue;
+            expectedCount++;
+            if (!verified.TryGetValue(pair.Key, out var current)
+                || current is null
+                || !SameQuotaBlocks(pair.Value, current))
+            {
+                return false;
+            }
+        }
+
+        // Extra verified blocks in gaps also prove a changed prefix; reject them too.
+        if (verified.Count != expectedCount) return false;
+
+        // A sample rejected (or unseen) in the old database can be pending in this one
+        // without changing any admitted block. Compare the old prefix's pending keys and
+        // times under the same conditions that build the book.
+        command.CommandText = """
+            SELECT samples.event_key, samples.observed_at FROM quota_samples AS samples
+            WHERE samples.rowid <= $last AND samples.quality_epoch = $quality_epoch
+              AND samples.provider = 'codex' AND samples.observed_at >= $from
+              AND NOT EXISTS (SELECT 1 FROM quota_sample_admissions AS admissions
+                  WHERE admissions.event_key = samples.event_key AND admissions.admission_state <> 'pending');
+            """;
+        AddParameter(command, "$last", held.LastRow);
+        AddParameter(command, "$quality_epoch", CurrentQualityEpoch);
+        AddParameter(command, "$from", QuotaTime(from));
+        var pendingMatches = true;
+        var pendingCount = 0;
+        await using (var reader = await command.ExecuteReaderAsync(token))
+            while (await reader.ReadAsync(token))
+            {
+                var key = reader.GetString(0);
+                var at = QuotaTicks(reader, 1);
+                if (!held.Pending.TryGetValue(key, out var heldAt) || heldAt != at)
+                    pendingMatches = false;
+                else
+                    pendingCount++;
+            }
+        command.Parameters.Clear();
+        if (!pendingMatches) return false;
+        var expectedPending = 0;
+        foreach (var entry in held.Pending)
+            if (entry.Value >= from) expectedPending++;
+        return pendingCount == expectedPending;
+    }
+
+    private static bool SameQuotaBlocks(QuotaHistoryBlock[] left, QuotaHistoryBlock[] right)
+    {
+        if (left.Length != right.Length) return false;
+        for (var i = 0; i < left.Length; i++)
+        {
+            if (!string.Equals(left[i].Window, right[i].Window, StringComparison.Ordinal)) return false;
+            var a = left[i].Readings;
+            var b = right[i].Readings;
+            if (a.Length != b.Length) return false;
+            for (var j = 0; j < a.Length; j++)
+            {
+                var x = a[j];
+                var y = b[j];
+                if (x.At != y.At
+                    || x.ResetsAt != y.ResetsAt
+                    || x.UsedPercent != y.UsedPercent
+                    || x.Kind != y.Kind
+                    || x.MinuteRank != y.MinuteRank
+                    || !Equals(x.Shown, y.Shown))
+                {
+                    return false;
+                }
+            }
+        }
+
+        return true;
     }
 
     private sealed class UnfollowableQuotaException : Exception;
@@ -199,7 +504,8 @@ public sealed partial class TelemetryRepository
     private static long QuotaBlock(long ticks) => ticks - ticks % QuotaBlockTicks;
 
     private async Task<QuotaHistoryBook> BuildQuotaBookAsync(SqliteCommand command, long schema, long from,
-        long last, string? lastKey, CancellationToken token)
+        long last, string? lastKey, string? firstRowDigest, WeakReference<SQLitePCL.sqlite3>? publisherHandle,
+        DatabaseFileStamp? fileStamp, long poolClearGeneration, long buildId, CancellationToken token)
     {
         var blocks = new SortedList<long, QuotaHistoryBlock[]>();
         _quotaBookKinds = new();
@@ -228,13 +534,19 @@ public sealed partial class TelemetryRepository
         var decided = new List<string>();
         await using (var reader = await command.ExecuteReaderAsync(token))
             while (await reader.ReadAsync(token)) decided.Add(reader.GetString(0));
-        return new() { Schema = schema, LastRow = last, LastKey = lastKey, From = from, Blocks = blocks, Pending = pending,
-            LastDecided = [.. decided] };
+        return new()
+        {
+            Schema = schema, LastRow = last, LastKey = lastKey, FirstRowDigest = firstRowDigest,
+            From = from, Blocks = blocks, Pending = pending, LastDecided = [.. decided],
+            PublisherHandle = publisherHandle, FileStamp = fileStamp,
+            PoolClearGeneration = poolClearGeneration, BuildId = buildId
+        };
     }
 
     // Null means the ledger does not prove that the kept readings are still its own.
     private async Task<QuotaHistoryBook?> FollowQuotaBookAsync(SqliteCommand command, QuotaHistoryBook held, long from,
-        long last, string? lastKey, CancellationToken token)
+        long last, string? lastKey, string? firstRowDigest, WeakReference<SQLitePCL.sqlite3>? publisherHandle,
+        DatabaseFileStamp? fileStamp, long poolClearGeneration, CancellationToken token)
     {
         // The range now reaches further back than what is kept.
         if (from < held.From) return null;
@@ -308,19 +620,25 @@ public sealed partial class TelemetryRepository
         }
         return new()
         {
-            Schema = held.Schema, LastRow = last, LastKey = lastKey, From = from, Blocks = blocks, Pending = pending,
-            LastDecided = decided.Count > 0 ? [.. decided] : held.LastDecided
+            Schema = held.Schema, LastRow = last, LastKey = lastKey, FirstRowDigest = firstRowDigest,
+            From = from, Blocks = blocks, Pending = pending,
+            LastDecided = decided.Count > 0 ? [.. decided] : held.LastDecided,
+            PublisherHandle = publisherHandle ?? held.PublisherHandle,
+            FileStamp = fileStamp,
+            PoolClearGeneration = poolClearGeneration,
+            BuildId = held.BuildId
         };
     }
 
     // Replaces every block between the two times with what the ledger holds now.
     private async Task ReadQuotaBlocksAsync(SqliteCommand command, SortedList<long, QuotaHistoryBlock[]> blocks,
-        long from, long? until, CancellationToken token)
+        long from, long? until, CancellationToken token, long? maxRowId = null)
     {
-        command.CommandText = QuotaHistoryRowsSql(keyed: true, checkPolls: true);
+        command.CommandText = QuotaHistoryRowsSql(keyed: true, checkPolls: true, boundedToRow: maxRowId is not null);
         AddParameter(command, "$quality_epoch", CurrentQualityEpoch);
         AddParameter(command, "$window_start", QuotaTime(from));
         AddParameter(command, "$window_end", until is { } end ? QuotaTime(end) : "9999-12-31T23:59:59.9999999Z");
+        if (maxRowId is { } rowId) AddParameter(command, "$max_rowid", rowId);
         var found = new Dictionary<long, List<QuotaHistoryBlock>>();
         var readings = new List<HeldQuotaReading>();
         var (window, block) = ("", 0L);

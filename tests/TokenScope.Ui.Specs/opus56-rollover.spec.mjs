@@ -44,13 +44,13 @@ test("总览：只有旧 5.5 估算时，5.6 卡退回官方百分比，不借 5
   assert.ok(card, "首屏没有 5.6 卡");
   assert.doesNotMatch(card, /1111111|3333333/);
   assert.match(card, /balance-primary[^>]*>37(\.0)?%/, "个人官方百分比必须可见");
-  assert.match(card, /v4-peer-acct[\s\S]*41(\.0)?%/, "学校官方百分比必须可见");
+  assert.match(card, /v4-peer-acct[\s\S]*41(\.0)?%/, "机构官方百分比必须可见");
 });
 
-test("总览：两个账户进度不同（个人只有 5.5，学校已有 5.6）时不串号", () => {
+test("总览：两个账户进度不同（个人只有 5.5，机构已有 5.6）时不串号", () => {
   const html = hero([OLD], [NEW]), card = article(html, NEW);
   assert.ok(card, "首屏没有 5.6 卡");
-  assert.match(card, /学校[\s\S]*2222222/);
+  assert.match(card, /机构[\s\S]*2222222/);
   assert.doesNotMatch(card, /1111111|个人[^<]*2222222/);
   assert.match(html, /个人 37(\.0)?%/);
 });
@@ -75,7 +75,7 @@ function detail(ids) {
     observedAt, resetAt: resetsAt, usedPercent: 63, remainingPercent: 37, reasons: [] };
   const bottleneck = family => ({ family, applicablePoolKeys: ["w"], limitingPoolKeys: ["w"], remainingPercent: 37, gap: null });
   const view = createAnthropicVariantView(el, { tz: "UTC", cards, format,
-    accountLabels: { school: "学校", personal: "个人" }, store: { outcome: () => null, header: () => null },
+    accountLabels: { school: "机构", personal: "个人" }, store: { outcome: () => null, header: () => null },
     ...drawnFrom(null, { openai: { models: [] }, google: { windows: [] }, anthropic: { accounts: [account("personal", 37, ids)] } }),
     schemeB: { header: { asOf: observedAt, refreshState: "ready" }, accounts: [{ slot: "personal", scopeKey: "p", state: "ready",
       reasons: [], pools: [pool], bottlenecks: ["opus", "fable"].map(bottleneck), exact48h: 5, models48h: [] }] } });

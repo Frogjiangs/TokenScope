@@ -1659,7 +1659,7 @@ public sealed partial class TelemetryRepository
             """;
     }
 
-    private static async Task<SessionActivityAggregate>
+    internal static async Task<SessionActivityAggregate>
         ReadArchivedAndOtherActivityAsync(
             SqliteConnection connection,
             bool useDerivedReadModel,
@@ -1706,7 +1706,6 @@ public sealed partial class TelemetryRepository
             $"""
             WITH hidden_sessions AS MATERIALIZED (
                 SELECT
-                    sessions.provider,
                     sessions.session_id,
                     sessions.last_event_at,
                     {activityKind} AS activity_kind
@@ -1727,32 +1726,27 @@ public sealed partial class TelemetryRepository
                     MAX(last_event_at) AS last_event_at
                 FROM hidden_sessions
             ),
+            {BuildCodexUsageOfSessionsSql("hidden_sessions", "activity_kind")},
             hidden_exact AS (
                 SELECT
-                    hidden_sessions.activity_kind,
-                    COALESCE(SUM(samples.delta_total_tokens), 0) AS exact_tokens
-                FROM hidden_sessions
-                JOIN ({BuildCodexUsageRowsSql()}) AS samples
-                  ON samples.provider = hidden_sessions.provider
-                 AND samples.session_id = hidden_sessions.session_id
-                GROUP BY hidden_sessions.activity_kind
+                    COALESCE(SUM(tokens), 0) AS all_tokens,
+                    COALESCE(
+                        SUM(CASE WHEN activity_kind = 'archived' THEN tokens END),
+                        0) AS archived_tokens,
+                    COALESCE(
+                        SUM(CASE WHEN activity_kind = 'other' THEN tokens END),
+                        0) AS other_tokens
+                FROM usage_of_sessions
             )
             SELECT
-                COALESCE(
-                    (SELECT SUM(exact_tokens) FROM hidden_exact),
-                    0),
-                COALESCE(
-                    (SELECT exact_tokens FROM hidden_exact
-                     WHERE activity_kind = 'archived'),
-                    0),
-                COALESCE(
-                    (SELECT exact_tokens FROM hidden_exact
-                     WHERE activity_kind = 'other'),
-                    0),
+                hidden_exact.all_tokens,
+                hidden_exact.archived_tokens,
+                hidden_exact.other_tokens,
                 hidden_counts.archived_count,
                 hidden_counts.other_count,
                 hidden_counts.last_event_at
-            FROM hidden_counts;
+            FROM hidden_counts
+            CROSS JOIN hidden_exact;
             """;
         AddParameter(command, "$quality_epoch", CurrentQualityEpoch);
         AddParameter(

@@ -26,12 +26,11 @@ export function loadLookPreferences(storage) {
 const countsToday = (data, now) => Number.isSafeInteger(data?.deepSeekToday) && data.deepSeekToday >= 0
   && Date.parse(data.asOf) <= now && Date.parse(data.dayEndsAt) > now;
 
-const windowName = minutes => minutes === 10080 ? "周窗" : minutes === 300 ? "5 小时"
-  : minutes % 60 ? minutes + " 分钟" : minutes / 60 + " 小时";
+const windowName = minutes => minutes === 10080 ? "7 天额度" : minutes % 60 ? minutes + " 分钟额度" : minutes / 60 + " 小时额度";
 function groupRows(figures) {
   const google = [...new Set(["google", ...figures.filter(f => f.provider === "google").map(f => f.id.split(".")[0])])];
   const accounts = [["openai", "openai", "current", "Codex"], ["anthropic", "claude.personal", "personal", "个人"],
-    ["anthropic", "claude.school", "school", "学校"], ...google.map((name, i) =>
+    ["anthropic", "claude.school", "school", "机构"], ...google.map((name, i) =>
       ["google", name + ".gemini", "gemini-" + (i + 1), google.length > 1 ? "Gemini " + (i + 1) : "Gemini"])];
   return accounts.map(([provider, name, slot, label]) => {
     // Without the limits of single models: those have three dots in their names.
@@ -55,7 +54,7 @@ function reading(figure, now, used) {
 
 export function quickLookMarkup(figures, data, { now = Date.now(), used = false, open = "" } = {}) {
   const title = used ? "已用" : "剩余";
-  const headings = ["5 小时", "周窗"];
+  const headings = ["5 小时额度", "7 天额度"];
   const item = (slot, i) => {
     const r = reading(slot,now,used);
     const name = headings[i] || r.name;
@@ -71,11 +70,11 @@ export function quickLookMarkup(figures, data, { now = Date.now(), used = false,
     const expanded = open === key;
     const ds = provider === "deepseek";
     const today = data?.deepSeekToday;
-    const dsInfo = countsToday(data, now) ? `<span class="ql-ds-usage"><span>今日已核</span><strong title="${today.toLocaleString("zh-CN")} Token">${esc(formatTokens(today))} <small>Token</small></strong>
+    const dsInfo = countsToday(data, now) ? `<span class="ql-ds-usage"><span>今天用了</span><strong title="${today.toLocaleString("zh-CN")} Token">${esc(formatTokens(today))} <small>Token</small></strong>
       <span>${data.deepSeekCoverage === "partial" ? "部分来源 · " : ""}截至 ${time(data.asOf,now)}</span></span>`
       : '<span class="ql-ds-usage">今日用量待核</span>';
     const more = extra.length ? extra.map(r=>item(r,2)).join("") : "";
-    const detail = ds ? "按本机已识别的模型和通道统计。没有渠道余额时，只列已核用量。"
+    const detail = ds ? "按本机已识别的模型和通道统计。没有渠道余额时，只列用量。"
       : [...cells,...extra].map(r=>reading(r,now,used).detail).filter(Boolean).join("") ||
         ({openai:"尚未取得 Codex 的额度窗口。", anthropic:"尚未取得这个账户的原生额度窗口。",
           google:"尚未取得 Antigravity 的 Gemini 额度组。"}[provider]);
@@ -90,7 +89,7 @@ export function quickLookMarkup(figures, data, { now = Date.now(), used = false,
     </div>`;
   }
   const accounts = groupRows(figures);
-  return `<div class="ql-axes" aria-hidden="true"><span>供应商与账户</span><span>5 小时${title}</span><span>周窗${title}</span></div>
+  return `<div class="ql-axes" aria-hidden="true"><span>供应商与账户</span><span>5 小时额度${title}</span><span>7 天额度${title}</span></div>
     ${accounts.map(line).join("")}${line({provider:"deepseek",label:"本机",key:"deepseek"})}`;
 }
 

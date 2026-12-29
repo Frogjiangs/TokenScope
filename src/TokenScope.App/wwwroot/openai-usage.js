@@ -89,7 +89,7 @@ export function createOpenAiUsage(root, { store, format }) {
       : loading ? "正在核对精确账本" : "本期未收到已核用量");
     // Announced as it changes, so without the seconds.
     const age = reading && reading + " · " + (failed ? "更新失败" : "更新中");
-    put(status, age || (known.length ? "本地精确" : loading ? "读取中" : failed ? "读取失败" : "无已核用量"));
+    put(status, age || (known.length ? "本机记录" : loading ? "读取中" : failed ? "读取失败" : "无已核用量"));
     status.className = "source-badge " + (known.length && !age ? "exact" : "partial");
     put(note, (age ? age + "。" : "") + (!separate ? "仅显示当前精确账本；待回填来源不会冒充已完成统计"
       : known.some(estimate) ? "“+估”是独立估算，不计入精确数" : "当前没有非精确补量") + " · 时区 " + tz);

@@ -81,8 +81,12 @@ public sealed partial class ClaudeCodeAnalyticsService
         var usage = kept?.Usage?.At(now);
         var accountKeys = await AccountKeysAsync(desktop, ledger, cancellationToken);
         var account = Canonical(ResolveAccount(accountScope, desktop), accountKeys);
-        var allMessages = await ReadRowsAsync(ledger, now - LoadHorizon, now.AddMinutes(1), accountKeys, cancellationToken);
+        var (allMessages, side) = await ReadRowsAsync(ledger, now - LoadHorizon, now.AddMinutes(1), accountKeys, cancellationToken);
         var messages = allMessages.Of(account);
+        IEnumerable<ClaudeSideRow> SideOf(string? key) =>
+            key is null ? side.All : side.All.Where(row => ApiAccountKey(row.Account, accountKeys) == key);
+        var ownSide = SideOf(account).ToArray();
+        ClaudeSideShare? SideShare(DateTimeOffset start, DateTimeOffset end) => side.Share(ClaudeSideRows.Between(ownSide, start, end), start);
         var allTime = ledger?.Totals(account)
             ?? await _store.GetTotalsAsync(cancellationToken: cancellationToken, accountKey: account);
         var trustedSessions = await TrustedSessionsAsync(account, desktop, ledger, cancellationToken);
@@ -102,13 +106,14 @@ public sealed partial class ClaudeCodeAnalyticsService
             return new(key, label, start, end, messages.Between(start, end).Totals())
             {
                 AllTokens = everybody.Totals().TotalTokens,
-                UnassignedTokens = everybody.Of(ClaudeDesktopAccounts.Unassigned).Totals().TotalTokens
+                UnassignedTokens = everybody.Of(ClaudeDesktopAccounts.Unassigned).Totals().TotalTokens,
+                Side = SideShare(start, end)
             };
         }
         async Task<long> LifetimeAsync(string? key)
         {
             var row = ledger?.Totals(key) ?? await _store.GetTotalsAsync(cancellationToken: cancellationToken, accountKey: key);
-            return row.InputTokens + row.OutputTokens + row.CacheWriteTokens + row.CacheReadTokens;
+            return row.InputTokens + row.OutputTokens + row.CacheWriteTokens + row.CacheReadTokens + SideOf(key).Sum(static used => used.Tokens.Total);
         }
         var periods = new List<ClaudeUsagePeriod>
         {
@@ -121,7 +126,7 @@ public sealed partial class ClaudeCodeAnalyticsService
                 "全部历史",
                 allTime.FirstAt,
                 now,
-                new ClaudeUsageTotals(
+                ClaudeRowsWithSide.Add(new ClaudeUsageTotals(
                     allTime.Messages,
                     allTime.Sessions,
                     allTime.InputTokens,
@@ -130,10 +135,11 @@ public sealed partial class ClaudeCodeAnalyticsService
                     allTime.CacheReadTokens,
                     allTime.InputTokens + allTime.OutputTokens
                     + allTime.CacheWriteTokens + allTime.CacheReadTokens,
-                    allTime.CostUsd))
+                    allTime.CostUsd), ownSide))
             {
                 AllTokens = await LifetimeAsync(null),
-                UnassignedTokens = await LifetimeAsync(ClaudeDesktopAccounts.Unassigned)
+                UnassignedTokens = await LifetimeAsync(ClaudeDesktopAccounts.Unassigned),
+                Side = side.Share(ownSide, null)
             }
         };
 
@@ -178,7 +184,8 @@ public sealed partial class ClaudeCodeAnalyticsService
                 model.Tokens, model.Cost * 12m / model.Slots)).OrderBy(x => x.Model).ToArray();
         var attribution = await AttributionSummaryAsync(accountKeys, ledger, cancellationToken);
         var overlap = await ReadOverlapAsync(
-            overlapWindow, account, messages, status.TranscriptScanPending, turns, ledger, cancellationToken);
+            // T3 names the main responses of a turn and what they used. It knows of no side call.
+            overlapWindow, account, messages.Responses, status.TranscriptScanPending, turns, ledger, cancellationToken);
         // Nothing from here on is read from the ledger.
         kept?.Dispose();
         var signals = QuotaSource?.Invoke();
@@ -205,8 +212,8 @@ public sealed partial class ClaudeCodeAnalyticsService
             ObservedRates7d = rates,
             QuotaSummary = summary,
             AccountScope = account ?? "all",
-            Rolling48HoursExact = rolling48,
-            Rolling24HoursExact = rolling24,
+            Rolling48HoursExact = rolling48 with { Side = SideShare(rolling48.From, rolling48.To) },
+            Rolling24HoursExact = rolling24 with { Side = SideShare(rolling24.From, rolling24.To) },
             Rolling1HoursExact = rolling1,
             CanCalibrateAccount = IsNamedAccount(account),
             DesktopQuota = account is not null ? desktop.QuotaByAccount.GetValueOrDefault(account) : null,
@@ -216,13 +223,20 @@ public sealed partial class ClaudeCodeAnalyticsService
         };
     }
 
-    private async Task<ClaudeUsageRows> ReadRowsAsync(ClaudePageLedger? ledger, DateTimeOffset since, DateTimeOffset until,
-        IReadOnlyDictionary<string, string> accountKeys, CancellationToken cancellationToken, string? account = null)
+    // The responses with the side calls on top, and all side calls there are.
+    private async Task<(ClaudeUsageRows Rows, ClaudeSideRows Side)> ReadRowsAsync(ClaudePageLedger? ledger, DateTimeOffset since,
+        DateTimeOffset until, IReadOnlyDictionary<string, string> accountKeys, CancellationToken cancellationToken, string? account = null)
     {
-        if (ledger?.Rows(since, until, accountKeys) is { } rows)
-            return ClaudeCodeStore.AccountFilter(account) is { } stored ? rows.Stored(stored) : rows;
-        return new LoadedClaudeRows(await _store.GetMessagesAsync(since, until, cancellationToken, account), accountKeys);
+        var stored = ClaudeCodeStore.AccountFilter(account);
+        ClaudeUsageRows rows = ledger?.Rows(since, until, accountKeys) is { } kept ? stored is not null ? kept.Stored(stored) : kept
+            : new LoadedClaudeRows(await _store.GetMessagesAsync(since, until, cancellationToken, account), accountKeys);
+        // After the responses, see ClaudeSideLedger.
+        var side = await _store.Side.ReadAsync(cancellationToken);
+        var used = side.Between(since, until);
+        return (ClaudeRowsWithSide.Of(rows, stored is null ? used : used.Where(row => IsOf(row, stored)).ToArray(), accountKeys), side);
     }
+
+    private static bool IsOf(ClaudeSideRow row, string stored) => (row.Account ?? ClaudeDesktopAccounts.Unassigned) == stored;
 
     /// <summary>Every followed Claude root as a coverage source, and how many could not be read.</summary>
     internal static ClaudeCoverage Coverage(ClaudeCodeCollectorStatus status)
@@ -522,7 +536,7 @@ public sealed partial class ClaudeCodeAnalyticsService
         var trustedSessions = await TrustedSessionsAsync(account, desktop, ledger, cancellationToken);
         hours = Math.Clamp(hours, 1, 24 * 90);
         bucketMinutes = Math.Clamp(bucketMinutes, 1, 24 * 60);
-        var history = await ReadRowsAsync(ledger, now - LoadHorizon, now.AddMinutes(1), accountKeys, cancellationToken, account);
+        var (history, _) = await ReadRowsAsync(ledger, now - LoadHorizon, now.AddMinutes(1), accountKeys, cancellationToken, account);
         var limitEvents = await AccountLimitsAsync(trustedSessions, cancellationToken);
         var prompts = await _store.GetPromptTimesAsync(now - LoadHorizon, now.AddMinutes(1), cancellationToken, trustedSessions);
         var windows = WithLimitHits(
@@ -532,30 +546,29 @@ public sealed partial class ClaudeCodeAnalyticsService
         // The newest window, even when it has already ended: its reset is
         // still the most useful frame until the next request opens another.
         var frame = currentWindow ? windows.LastOrDefault() : null;
-        DateTimeOffset alignedStart;
+        DateTimeOffset rangeStart;
         DateTimeOffset rangeEnd;
         if (frame is not null)
         {
             // Window starts fall on ten-minute marks; five-minute buckets
             // keep their edges on the window's own edges.
             bucketMinutes = 5;
-            alignedStart = frame.Start;
+            rangeStart = frame.Start;
             rangeEnd = frame.End;
         }
         else
         {
-            var rollingTicks = TimeSpan.FromMinutes(bucketMinutes).Ticks;
-            alignedStart = new DateTimeOffset(
-                now.AddHours(-hours).UtcTicks / rollingTicks * rollingTicks,
-                TimeSpan.Zero);
+            // Exactly the hours that are asked for. The buckets stay on the
+            // clock, so the first one only holds what is left of it.
+            rangeStart = now.AddHours(-hours).ToUniversalTime();
             rangeEnd = now;
         }
 
         var bucketTicks = TimeSpan.FromMinutes(bucketMinutes).Ticks;
         var until = rangeEnd < now ? rangeEnd : now.AddMinutes(1);
-        var messages = alignedStart >= now - LoadHorizon
-            ? history.Between(alignedStart, until)
-            : await ReadRowsAsync(ledger, alignedStart, until, accountKeys, cancellationToken, account);
+        var messages = rangeStart >= now - LoadHorizon
+            ? history.Between(rangeStart, until)
+            : (await ReadRowsAsync(ledger, rangeStart, until, accountKeys, cancellationToken, account)).Rows;
         var series = messages.Series(TimeSpan.FromTicks(bucketTicks))
             .OrderByDescending(static item => item.Cost)
             .ThenByDescending(static item => item.Tokens)
@@ -570,10 +583,10 @@ public sealed partial class ClaudeCodeAnalyticsService
                     slot.Cost,
                     slot.Messages)).ToArray()))
             .ToArray();
-        return new ClaudeTimeline(alignedStart, rangeEnd, bucketMinutes, series)
+        return new ClaudeTimeline(rangeStart, rangeEnd, bucketMinutes, series)
         {
             Windows = windows
-                .Where(window => window.End > alignedStart && window.Start < rangeEnd)
+                .Where(window => window.End > rangeStart && window.Start < rangeEnd)
                 .Select(static window => new ClaudeTimelineWindow(
                     window.Start,
                     window.End,
@@ -619,6 +632,9 @@ public sealed partial class ClaudeCodeAnalyticsService
         var trustedSessions = await TrustedSessionsAsync(account, desktop, ledger, cancellationToken);
         var aggregates = ledger?.Sessions(account) ?? await _store.GetSessionAggregatesAsync(cancellationToken, account);
         kept?.Dispose();
+        var stored = ClaudeCodeStore.AccountFilter(account);
+        var side = (await _store.Side.ReadAsync(cancellationToken)).All.Where(row => stored is null || IsOf(row, stored))
+            .ToLookup(static row => row.SessionKey, StringComparer.Ordinal);
         var sessions = await _store.GetSessionsAsync(cancellationToken);
         var prompts = await _store.GetPromptCountsAsync(cancellationToken);
         var rows = aggregates
@@ -650,7 +666,7 @@ public sealed partial class ClaudeCodeAnalyticsService
                         ? prompts.GetValueOrDefault(item.SessionId) : null,
                     item.Messages,
                     item.SubagentMessages,
-                    new ClaudeUsageTotals(
+                    ClaudeRowsWithSide.Add(new ClaudeUsageTotals(
                         item.Messages,
                         1,
                         item.InputTokens,
@@ -659,7 +675,7 @@ public sealed partial class ClaudeCodeAnalyticsService
                         item.CacheReadTokens,
                         item.InputTokens + item.OutputTokens
                         + item.CacheWriteTokens + item.CacheReadTokens,
-                        item.CostUsd),
+                        item.CostUsd), side[ClaudeQuotaSignalKeys.ShortHash(item.SessionId) ?? ""]),
                     account is null && !item.HasOtherProvider ? session?.ReportedCostUsd : null)
                 {
                     AccountKeys = item.AccountHashes
@@ -740,7 +756,6 @@ public sealed partial class ClaudeCodeAnalyticsService
         prompts ??= [];
         var blocks = new List<ClaudeBlock>();
         DateTimeOffset first = default;
-        DateTimeOffset last = default;
         DateTimeOffset start = default;
         DateTimeOffset end = default;
         var official = false;
@@ -782,26 +797,28 @@ public sealed partial class ClaudeCodeAnalyticsService
                     nextEnd = nextStart + BlockLength;
                 }
 
+                // A side call opens no window if only its turn is known. All belong to the one they fall into, also before its response.
+                var from = nextStart;
                 if (open)
                 {
+                    var until = at < end ? at : end;
                     blocks.Add(
-                        BuildBlock(start, nextStart < end ? nextStart : end, messages.Between(first, last, through: true), now)
+                        BuildBlock(start, nextStart < end ? nextStart : end, messages.Between(first, until), now)
                             with { OfficialBounds = official });
+                    if (from < until) from = until;
                 }
 
                 start = nextStart;
                 end = nextEnd;
                 official = anchor is not null;
-                first = at;
+                first = from;
                 open = true;
             }
-
-            last = at;
         }
 
         if (open)
         {
-            blocks.Add(BuildBlock(start, end, messages.Between(first, last, through: true), now) with { OfficialBounds = official });
+            blocks.Add(BuildBlock(start, end, messages.Between(first, end), now) with { OfficialBounds = official });
         }
 
         return blocks;

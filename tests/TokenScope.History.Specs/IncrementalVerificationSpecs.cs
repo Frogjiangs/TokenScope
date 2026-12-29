@@ -551,7 +551,7 @@ internal static class IncrementalVerificationSpecs
         }
     }
 
-    public static async Task LanesAreIndependentAsync()
+    public static async Task LanesShareVerifiedPrefixAsync()
     {
         var home = Directory.CreateTempSubdirectory("tokenscope-incremental-");
         try
@@ -579,8 +579,8 @@ internal static class IncrementalVerificationSpecs
             }
 
             Expect(
-                cache.FullProofs == 2 && cache.IncrementalProofs == 0,
-                "The quota-history lane must prove the whole prefix on first use.");
+                cache.FullProofs == 1 && cache.IncrementalProofs == 1,
+                $"The quota-history lane must share the history lane's verified prefix for the same file (full={cache.FullProofs}, incremental={cache.IncrementalProofs}).");
 
             AppendBytes(path, firstAppend);
             boundary += firstAppend.Length;
@@ -591,8 +591,8 @@ internal static class IncrementalVerificationSpecs
             }
 
             Expect(
-                cache.FullProofs == 2 && cache.IncrementalProofs == 1,
-                "The history lane must verify incrementally after its own full proof.");
+                cache.FullProofs == 1 && cache.IncrementalProofs == 2,
+                $"The history lane must verify incrementally after the shared proof (full={cache.FullProofs}, incremental={cache.IncrementalProofs}).");
 
             await using (var reader = new ActivePrefixRead(path, cache, "quota-history"))
             {
@@ -600,8 +600,8 @@ internal static class IncrementalVerificationSpecs
             }
 
             Expect(
-                cache.FullProofs == 2 && cache.IncrementalProofs == 2,
-                "The quota-history lane must verify incrementally after its own full proof.");
+                cache.FullProofs == 1 && cache.IncrementalProofs == 3,
+                $"The quota-history lane must reuse the shared extended proof (full={cache.FullProofs}, incremental={cache.IncrementalProofs}).");
         }
         finally
         {

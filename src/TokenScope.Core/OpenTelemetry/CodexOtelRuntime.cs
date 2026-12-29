@@ -133,7 +133,7 @@ public sealed class CodexOtelRuntime : IAsyncDisposable
 
             EnsureSupervisorStarted();
 
-            var status = _host?.Status;
+            var status = _host?.CodexStatus;
             var health = EvaluateHealth(status);
             _state = health.State;
             _errorCode = health.ErrorCode;
@@ -168,7 +168,7 @@ public sealed class CodexOtelRuntime : IAsyncDisposable
 
         // Read host status after the potentially cached summary so LastBatch is
         // never held behind the aggregate query/cache duration.
-        var status = _host?.Status;
+        var status = _host?.CodexStatus;
         var health = EvaluateHealth(status);
         _state = health.State;
         _errorCode = health.ErrorCode;
@@ -543,7 +543,7 @@ public sealed class CodexOtelRuntime : IAsyncDisposable
                     if (_host is null)
                     {
                         await TryStartReceiverCoreAsync(cancellationToken);
-                        var status = _host?.Status;
+                        var status = _host?.CodexStatus;
                         var summary = await GetDefaultSummaryAsync(cancellationToken);
                         await SyncDiagnosticSafelyAsync(
                             EvaluateHealth(status),

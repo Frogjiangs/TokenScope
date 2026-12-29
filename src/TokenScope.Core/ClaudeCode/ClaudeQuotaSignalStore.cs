@@ -81,6 +81,7 @@ public sealed partial class ClaudeQuotaSignalStore
     public const int SchemaVersion = 2;
     private const string SchemaMetaKey = "quota_signals.schema_version";
     private readonly string _connectionString;
+    private readonly string _readOnlyConnectionString;
 
     private ISnapshotRevisionTracker? _revisions;
     internal void AttachRevisionTracker(ISnapshotRevisionTracker? tracker) => _revisions = tracker;
@@ -99,9 +100,26 @@ public sealed partial class ClaudeQuotaSignalStore
             Cache = SqliteCacheMode.Default,
             Pooling = true
         }.ToString();
+        _readOnlyConnectionString = new SqliteConnectionStringBuilder(_connectionString)
+        {
+            Mode = SqliteOpenMode.ReadOnly
+        }.ToString();
     }
 
     public string DatabasePath { get; }
+
+    public void ClearIdleConnectionPool()
+    {
+        using (var rwMarker = new SqliteConnection(_connectionString))
+        {
+            SqliteConnection.ClearPool(rwMarker);
+        }
+
+        using (var roMarker = new SqliteConnection(_readOnlyConnectionString))
+        {
+            SqliteConnection.ClearPool(roMarker);
+        }
+    }
 
     public async Task InitializeAsync(CancellationToken cancellationToken = default)
     {
@@ -184,6 +202,27 @@ public sealed partial class ClaudeQuotaSignalStore
             CREATE TRIGGER IF NOT EXISTS cc_quota_readings_append_only_delete
                 BEFORE DELETE ON cc_quota_readings
                 BEGIN SELECT RAISE(ABORT, 'cc_quota_readings is append-only'); END;
+            CREATE TABLE IF NOT EXISTS cc_turn_usage (
+                result_id TEXT NOT NULL,
+                model TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                instance TEXT,
+                started_at TEXT NOT NULL,
+                observed_at TEXT NOT NULL,
+                opening_cost_usd REAL NOT NULL,
+                closing_cost_usd REAL NOT NULL,
+                input_tokens INTEGER NOT NULL,
+                output_tokens INTEGER NOT NULL,
+                cache_write_5m_tokens INTEGER NOT NULL,
+                cache_write_1h_tokens INTEGER NOT NULL,
+                cache_read_tokens INTEGER NOT NULL,
+                web_search_requests INTEGER NOT NULL,
+                cost_usd REAL NOT NULL,
+                recorded_at TEXT NOT NULL,
+                PRIMARY KEY (result_id, model)
+            );
+            CREATE INDEX IF NOT EXISTS ix_cc_turn_usage_session ON cc_turn_usage(session_id, observed_at);
+            CREATE INDEX IF NOT EXISTS ix_cc_turn_usage_time ON cc_turn_usage(observed_at, session_id);
             CREATE TABLE IF NOT EXISTS claude_instance_account_links (
                 instance TEXT NOT NULL,
                 account_key TEXT NOT NULL CHECK (length(account_key) = 10 AND account_key NOT GLOB '*[^a-f0-9]*'),
@@ -258,7 +297,8 @@ public sealed partial class ClaudeQuotaSignalStore
         InsertBatchAsync(records, null, null, cancellationToken);
 
     internal async Task<ClaudeQuotaInsertResult> InsertBatchAsync(
-        IReadOnlyList<ClaudeQuotaRecord> records, string? cursorKey, string? cursor, CancellationToken cancellationToken)
+        IReadOnlyList<ClaudeQuotaRecord> records, string? cursorKey, string? cursor, CancellationToken cancellationToken,
+        IReadOnlyList<ClaudeTurnResult>? results = null)
     {
         if (records.Count == 0 && cursorKey is null)
         {
@@ -380,6 +420,33 @@ public sealed partial class ClaudeQuotaSignalStore
             }
         }
 
+        var turns = 0;
+        foreach (var result in results ?? [])
+        {
+            // The same message can come again: after a restart, or from a log that was renamed.
+            await using var turn = connection.CreateCommand();
+            turn.Transaction = transaction;
+            turn.CommandText = """
+                INSERT OR IGNORE INTO cc_turn_usage VALUES ($id, $model, $session, $instance, $started, $at, $opening, $closing,
+                    $input, $output, $five, $hour, $read, $web, $usd, $now);
+                """;
+            foreach (var (model, used) in result.Models)
+            {
+                turn.Parameters.Clear();
+                foreach (var (name, value) in new (string, object?)[]
+                         {
+                             ("$id", result.ResultId), ("$model", model), ("$session", result.SessionId), ("$instance", result.Instance),
+                             ("$started", ClaudeQuotaSignalKeys.Format(result.StartedAt)), ("$at", ClaudeQuotaSignalKeys.Format(result.At)),
+                             ("$opening", result.OpeningUsd), ("$closing", result.ClosingUsd),
+                             ("$input", used.Input), ("$output", used.Output), ("$five", used.Write5m), ("$hour", used.Write1h),
+                             ("$read", used.CacheRead), ("$web", used.Searches), ("$usd", (double)used.Usd),
+                             ("$now", ClaudeQuotaSignalKeys.Format(DateTimeOffset.UtcNow))
+                         })
+                    turn.Parameters.AddWithValue(name, value ?? DBNull.Value);
+                turns += await turn.ExecuteNonQueryAsync(cancellationToken);
+            }
+        }
+
         if (cursorKey is not null)
         {
             await using var progress = connection.CreateCommand();
@@ -393,7 +460,7 @@ public sealed partial class ClaudeQuotaSignalStore
             await progress.ExecuteNonQueryAsync(cancellationToken);
         }
         await transaction.CommitAsync(cancellationToken);
-        if (observations != 0 || readings != 0) _revisions?.Advance(SnapshotSource.Claude);
+        if (observations != 0 || readings != 0 || turns != 0) _revisions?.Advance(SnapshotSource.Claude);
         return new ClaudeQuotaInsertResult(observations, readings);
     }
 
@@ -711,9 +778,7 @@ public sealed partial class ClaudeQuotaSignalStore
     private async Task<SqliteConnection> OpenAsync(CancellationToken cancellationToken, bool readOnly = false,
         bool durable = false)
     {
-        var connection = new SqliteConnection(readOnly
-            ? new SqliteConnectionStringBuilder(_connectionString) { Mode = SqliteOpenMode.ReadOnly }.ToString()
-            : _connectionString);
+        var connection = new SqliteConnection(readOnly ? _readOnlyConnectionString : _connectionString);
         await connection.OpenAsync(cancellationToken);
         await SqliteSession.ConfigureAsync(connection, cancellationToken);
         await using var pragma = connection.CreateCommand();

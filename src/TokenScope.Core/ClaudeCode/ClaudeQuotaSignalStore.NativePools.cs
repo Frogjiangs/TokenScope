@@ -1,4 +1,6 @@
+using TokenScope.Core.Analytics;
 using TokenScope.Core.ClaudeCode.Forecast;
+using TokenScope.Core.Domain;
 
 namespace TokenScope.Core.ClaudeCode;
 
@@ -45,11 +47,12 @@ public sealed partial class ClaudeQuotaSignalStore
         IReadOnlyCollection<WaitingReading> held, ClaudeQuotaIdentities identities, DateTimeOffset now, Dictionary<string, List<Interval>> timelines,
         HashSet<string> ambiguousInstances, IReadOnlyDictionary<NativeLogin, NativePlan>? activeProfiles)
     {
+        var latestReading = now + QuotaFigure.ClockTolerance;
         var accepted = new List<Signal>();
         int quarantined = 0, unlinked = 0;
         foreach (var signal in signals)
         {
-            if (signal.At > now || signal.Source is not (ClaudeQuotaSources.T3ProviderLog
+            if (signal.At > latestReading || signal.Source is not (ClaudeQuotaSources.T3ProviderLog
                 or ClaudeQuotaSources.T3SeedCsv or ClaudeQuotaSources.ClaudeConfigCache
                 or ClaudeQuotaSources.DesktopPlanHistory)) continue;
             var decision = decisions[signal.Key];
@@ -121,7 +124,7 @@ public sealed partial class ClaudeQuotaSignalStore
             w.Scope is ClaudeQuotaScopes.FiveHour or ClaudeQuotaScopes.WeeklyAll ? w.Scope : w.Key;
 
         // A newer reading that waits for its verdict must not look like silence.
-        var waiting = held.Where(h => h.Signal.At <= now && h.Why != ClaudeQuotaSignalReader.EndedByReset
+        var waiting = held.Where(h => h.Signal.At <= latestReading && h.Why != ClaudeQuotaSignalReader.EndedByReset
             && decisions[h.Signal.Key].Reason is not null).ToArray();
         ClaudeHeldReading? Waiting(string account, string? org, string pool, DateTimeOffset shown)
         {
@@ -157,16 +160,37 @@ public sealed partial class ClaudeQuotaSignalStore
                 .Select(g =>
                 {
                     var (s, w) = g.OrderByDescending(p => p.Signal.At)
-                        .ThenByDescending(p => p.Signal.Source == ClaudeQuotaSources.ClaudeConfigCache).First();
+                        .ThenBy(p => p.Window.Step ?? double.PositiveInfinity).First();
                     var conflict = g.Any(p => p.Signal.At == s.At && p.Signal.Source == s.Source
                         && (p.Window.Percent, p.Window.ExactReset ?? p.Window.Reset, p.Window.Active)
                            != (w.Percent, w.ExactReset ?? w.Reset, w.Active));
                     var rejected = s.Rejected && ClaudeQuotaScopes.Normalize(s.RawType) == w.Scope;
+                    var planConfirmed = SamePlan(s);
+                    static QuotaPoint Point(Signal signal, SignalWindow window) =>
+                        new(signal.At, window.ExactReset ?? window.Reset, window.Percent,
+                            window.Status == "rejected" || signal.Rejected && ClaudeQuotaScopes.Normalize(signal.RawType) == window.Scope
+                                ? null : window.Step, window.Rounding);
+
+                    // The collector already has the resolved ledger, including after a restart. At most two
+                    // reading lifetimes cover a fine reading and the one that preceded it.
+                    var from = s.At - 2 * QuotaForecastV2Service.ReadingLifetime;
+                    var earlier = g.Where(p => p.Signal.At < s.At && p.Signal.At > from)
+                        .GroupBy(p => p.Signal.At).OrderByDescending(bucket => bucket.Key)
+                        .Select(bucket =>
+                        {
+                            var (signal, window) = bucket.MinBy(p => p.Window.Step ?? double.PositiveInfinity);
+                            var point = Point(signal, window);
+                            return planConfirmed && window.Step < w.Step && !SamePlan(signal)
+                                || bucket.Any(p => p.Signal.Source == signal.Source && Point(p.Signal, p.Window) != point)
+                                ? point with { Step = null } : point;
+                        });
+                    var percent = conflict ? w.Percent : QuotaPoint.DisplayUsed(Point(s, w), earlier);
                     return new ClaudeNativePool(w.Scope, w.Key, w.Model, s.At, w.ExactReset ?? w.Reset,
-                        w.Active, w.Percent, s.Source, w.Status)
+                        w.Active, percent, s.Source, w.Status)
                     {
                         Rejected = rejected,
-                        PlanConfirmed = SamePlan(s),
+                        ReadPercent = w.Percent,
+                        PlanConfirmed = planConfirmed,
                         CapacityState = conflict ? "conflict" : "unverified",
                         Held = Waiting(group.Key, decisions[s.Key].Org, g.Key, s.At)
                     };
@@ -224,7 +248,7 @@ public sealed partial class ClaudeQuotaSignalStore
                 return new("unlinked", "此账户有多个组织的读数，无法确定当前额度池。", []);
 
             var identity = !pending && status.State == "watching" ? index.Bindings?.ForScope(scope) : null;
-            var pools = group.Pools.Where(p => p.ObservedAt <= now)
+            var pools = group.Pools.Where(p => p.ObservedAt <= now + QuotaFigure.ClockTolerance)
                 .Select(p => ClaudeCapacityResponse.Measure(p, identity, now)).ToArray();
             return pools.Length == 0 ? new("unavailable", "来源没有报告额度池读数。", [])
                 : new("observed", pending ? "额度记录回放中，显示已核对的读数。" : "按各池最近一次原生观测。", pools);

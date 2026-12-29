@@ -1,5 +1,6 @@
 using System.Text.Json;
 using TokenScope.Core.Configuration;
+using TokenScope.Core.Harnesses;
 
 namespace TokenScope.Core.ClaudeCode;
 
@@ -33,6 +34,7 @@ public sealed record ClaudeProjectRoot(
 public static class ClaudeRootKinds
 {
     public const string Default = "default";
+    public const string Wsl = "wsl";
     public const string T3Instance = "t3-instance";
     public const string Setting = "setting";
     public const string Environment = "environment";
@@ -73,9 +75,14 @@ public sealed record ClaudeRootDiscoveryOptions
     /// <summary>The CLAUDE_CONFIG_DIR TokenScope itself inherited; it only ever adds roots.</summary>
     public string? InheritedClaudeConfigDir { get; init; }
 
+    /// <summary>Optional verified local WSL2 home resolver; null disables WSL root discovery and WSL path admission.</summary>
+    public WslLocalHomeResolver? WslResolver { get; init; }
+
     internal FixtureSources? Fixture { get; init; }
 
-    public static ClaudeRootDiscoveryOptions FromEnvironment(IReadOnlyList<string>? configuredDirectories = null)
+    public static ClaudeRootDiscoveryOptions FromEnvironment(
+        IReadOnlyList<string>? configuredDirectories = null,
+        WslLocalHomeResolver? wslResolver = null)
     {
         var profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
@@ -95,7 +102,8 @@ public sealed record ClaudeRootDiscoveryOptions
             UserProfile = profile,
             T3Homes = homes,
             ConfiguredDirectories = configuredDirectories ?? [],
-            InheritedClaudeConfigDir = Environment.GetEnvironmentVariable("CLAUDE_CONFIG_DIR")
+            InheritedClaudeConfigDir = Environment.GetEnvironmentVariable("CLAUDE_CONFIG_DIR"),
+            WslResolver = wslResolver
         };
     }
 }
@@ -140,14 +148,39 @@ public static class ClaudeProjectRootDiscovery
             existing.Sources.Add(source);
         }
 
+        var effectiveWslResolver = options.Fixture is null ? options.WslResolver : null;
+
         var defaultHome = NormalizeDirectory(Path.Combine(options.UserProfile, ".claude"), options.UserProfile, out _)!;
         Add(defaultHome, new ClaudeRootSource(ClaudeRootKinds.Default), "default", isDefault: true);
+
+        if (effectiveWslResolver is { ReachableHomes.Count: > 0 })
+        {
+            foreach (var home in effectiveWslResolver.ReachableHomes)
+            {
+                if (!home.IsReachable || string.IsNullOrWhiteSpace(home.HomePath))
+                {
+                    continue;
+                }
+
+                var candidate = WslLocalHomeResolver.CombinePath(home.HomePath, ".claude");
+                if (!effectiveWslResolver.TryNormalizeVerifiedLocalPath(candidate, out var configDir))
+                {
+                    continue;
+                }
+
+                Add(
+                    configDir,
+                    new ClaudeRootSource(ClaudeRootKinds.Wsl, home.DistroName, Via: "wsl"),
+                    $"wsl:{home.DistroName}",
+                    isDefault: false);
+            }
+        }
 
         var homeStatuses = new List<ClaudeT3HomeStatus>();
         var seenHomes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var (rawHome, origin) in options.T3Homes)
         {
-            var home = NormalizeDirectory(rawHome, options.UserProfile, out var homeIssue);
+            var home = NormalizeDirectory(rawHome, options.UserProfile, out var homeIssue, effectiveWslResolver);
             if (home is null)
             {
                 homeStatuses.Add(new ClaudeT3HomeStatus(rawHome, origin, false, false, homeIssue, []));
@@ -159,7 +192,7 @@ public static class ClaudeProjectRootDiscovery
                 continue;
             }
 
-            homeStatuses.Add(ReadT3Home(home, origin, options.UserProfile, defaultHome, Add, options.Fixture));
+            homeStatuses.Add(ReadT3Home(home, origin, options.UserProfile, defaultHome, Add, options.Fixture, effectiveWslResolver));
         }
 
         var settingIndex = 0;
@@ -169,7 +202,8 @@ public static class ClaudeProjectRootDiscovery
             var directory = NormalizeDirectory(
                 Environment.ExpandEnvironmentVariables(configured ?? string.Empty),
                 options.UserProfile,
-                out var issue);
+                out var issue,
+                effectiveWslResolver);
             if (directory is null)
             {
                 issues.Add($"设置中的第 {settingIndex} 个 Claude 目录无法使用：{issue}");
@@ -187,7 +221,7 @@ public static class ClaudeProjectRootDiscovery
                          StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
             {
                 environmentIndex++;
-                var directory = NormalizeDirectory(part, options.UserProfile, out var issue);
+                var directory = NormalizeDirectory(part, options.UserProfile, out var issue, effectiveWslResolver);
                 if (directory is null)
                 {
                     issues.Add($"继承的 CLAUDE_CONFIG_DIR 第 {environmentIndex} 项无法使用：{issue}");
@@ -210,7 +244,7 @@ public static class ClaudeProjectRootDiscovery
             return new ClaudeProjectRoot(
                 key,
                 root.Config,
-                Path.Combine(root.Config, "projects"),
+                WslLocalHomeResolver.CombinePath(root.Config, "projects"),
                 root.Sources.ToArray())
             {
                 IsDefaultHome = root.IsDefault
@@ -244,7 +278,8 @@ public static class ClaudeProjectRootDiscovery
         string userProfile,
         string defaultHome,
         Action<string, ClaudeRootSource, string, bool> add,
-        FixtureSources? fixture)
+        FixtureSources? fixture,
+        WslLocalHomeResolver? wslResolver = null)
     {
         if (fixture is not null && !fixture.AllowsSourcePath(home))
             return new ClaudeT3HomeStatus(home, origin, false, false, "Fixture T3 home is not readable.", []);
@@ -253,7 +288,7 @@ public static class ClaudeProjectRootDiscovery
             return new ClaudeT3HomeStatus(home, origin, false, false, null, []);
         }
 
-        var settingsPath = Path.Combine(home, "userdata", "settings.json");
+        var settingsPath = WslLocalHomeResolver.CombinePath(home, "userdata", "settings.json");
         if (fixture is not null && !fixture.AllowsSourcePath(settingsPath))
             return new ClaudeT3HomeStatus(home, origin, true, false, "Fixture T3 settings path is not readable.", []);
         if (!File.Exists(settingsPath))
@@ -299,7 +334,7 @@ public static class ClaudeProjectRootDiscovery
                 var enabled = !instance.Value.TryGetProperty("enabled", out var flag)
                               || flag.ValueKind != JsonValueKind.False;
                 var (configDirectory, via, issue) = fixture is null
-                    ? ResolveInstanceConfigDirectory(instance.Value, userProfile)
+                    ? ResolveInstanceConfigDirectory(instance.Value, userProfile, wslResolver)
                     : fixture.ResolveProviderHome(instance.Value, T3ClaudeDriver);
                 if (configDirectory is null)
                 {
@@ -329,7 +364,8 @@ public static class ClaudeProjectRootDiscovery
     /// </summary>
     private static (string? ConfigDirectory, string Via, string? Issue) ResolveInstanceConfigDirectory(
         JsonElement instance,
-        string userProfile)
+        string userProfile,
+        WslLocalHomeResolver? wslResolver = null)
     {
         var config = instance.TryGetProperty("config", out var rawConfig) && rawConfig.ValueKind == JsonValueKind.Object
             ? rawConfig
@@ -337,7 +373,7 @@ public static class ClaudeProjectRootDiscovery
         var homePath = config.ValueKind == JsonValueKind.Object ? String(config, "homePath")?.Trim() : null;
         if (!string.IsNullOrEmpty(homePath))
         {
-            var resolved = NormalizeDirectory(homePath, userProfile, out var issue);
+            var resolved = NormalizeDirectory(homePath, userProfile, out var issue, wslResolver);
             return (resolved, "homePath", issue);
         }
 
@@ -364,7 +400,7 @@ public static class ClaudeProjectRootDiscovery
                 var value = String(variable, "value")?.Trim();
                 if (!string.IsNullOrEmpty(value))
                 {
-                    var resolved = NormalizeDirectory(value, userProfile, out var issue);
+                    var resolved = NormalizeDirectory(value, userProfile, out var issue, wslResolver);
                     return (resolved, "instance-environment", issue);
                 }
             }
@@ -376,12 +412,30 @@ public static class ClaudeProjectRootDiscovery
     /// <summary>
     /// A listed folder may be a config directory or its projects folder.
     /// </summary>
-    private static string ConfigFromEither(string directory) =>
-        string.Equals(Path.GetFileName(directory), "projects", StringComparison.OrdinalIgnoreCase)
+    private static string ConfigFromEither(string directory)
+    {
+        if (directory.StartsWith("\\\\", StringComparison.Ordinal))
+        {
+            var lastSeparator = directory.LastIndexOf('\\');
+            if (lastSeparator > 2
+                && string.Equals(directory[(lastSeparator + 1)..], "projects", StringComparison.OrdinalIgnoreCase))
+            {
+                return directory[..lastSeparator];
+            }
+
+            return directory;
+        }
+
+        return string.Equals(Path.GetFileName(directory), "projects", StringComparison.OrdinalIgnoreCase)
             ? Path.GetDirectoryName(directory) ?? directory
             : directory;
+    }
 
-    internal static string? NormalizeDirectory(string? value, string userProfile, out string? issue)
+    internal static string? NormalizeDirectory(
+        string? value,
+        string userProfile,
+        out string? issue,
+        WslLocalHomeResolver? wslResolver = null)
     {
         issue = null;
         var text = value?.Trim().Trim('"');
@@ -402,6 +456,11 @@ public static class ClaudeProjectRootDiscovery
 
         try
         {
+            if (wslResolver is not null && wslResolver.TryNormalizeVerifiedLocalPath(text, out var wslPath))
+            {
+                return wslPath.TrimEnd('\\');
+            }
+
             if (text.StartsWith("\\\\", StringComparison.Ordinal) || text.StartsWith("//", StringComparison.Ordinal))
             {
                 issue = "网络路径不采集";

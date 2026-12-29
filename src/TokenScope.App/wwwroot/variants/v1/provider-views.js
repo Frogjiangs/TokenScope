@@ -213,7 +213,7 @@ function anthropicPanels(ctx, ui) {
   const rows = gap ? "" : (account.models48h ?? []).map(model => modelRow(ctx, model)).join("");
   const at = ui.time(stamp(scheme?.header?.asOf));
   return [
-    `<div class="card-head"><h2 id="an-r1a-h">学校与个人额度</h2><span>原生比例 · 未换算 Token</span></div>
+    `<div class="card-head"><h2 id="an-r1a-h">机构与个人额度</h2><span>原生比例 · 未换算 Token</span></div>
     <div class="v1-accounts" role="group" aria-label="切换账户用量与图表" data-live>
       ${slots.map(slot => accountCard(ctx, scheme, slot, ui)).join("")}
     </div>`,

@@ -79,7 +79,7 @@ function browser(t) {
     store.figures.subscribe(() => lastReplies.put("quota", store.figures.all()));
     const chart = name => (_slot, ctx) => { charts[name] = ctx.panel[name].flatMap(line => line.points ?? line.buckets).length; return { dispose() {} }; };
     const orchestrator = createVariantOrchestrator({ document, store, lastReplies, shell: {}, api: null, heroApi: later(asked.conversions),
-      config: parseVariantConfig("?variant=v2&mix=hero:v4,quota:v3,flow:v3&preview=0"), accountLabels: { school: "学校", personal: "个人" },
+      config: parseVariantConfig("?variant=v2&mix=hero:v4,quota:v3,flow:v3&preview=0"), accountLabels: { school: "机构", personal: "个人" },
       format: { localZone: () => "Etc/UTC", number: String, formatTokens: String, modelSeries: () => "model-1", windowLabel: () => "7 天" },
       importModule: async path => path === "./shared-cards-ui.js" ? cards
         : path === "./shared-charts-ui.js" ? { createSyncCrosshairBus: () => ({}) }
@@ -127,7 +127,7 @@ test("a page that is opened again is complete before the service has answered an
   await tab.tick(minute);
   await after.reads({ left: 58, exact: 2000 });
   assert.match(after.quota(), /个人 58%/, "the new packet takes its place");
-  assert.match(after.quota(), /60% · 14:59[\s\S]*约 4905 /, "the conversion says what it was made from");
+  assert.match(after.quota(), /约 4905 上次估算 14:59 按 60%/, "the conversion says what it was made from");
   assert.match(card(after.usage(), "今日"), /2005/);
   after.close();
 });

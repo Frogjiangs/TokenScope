@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { nearDay } from "../../src/TokenScope.App/wwwroot/t3-dashboard.js";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import * as cards from "../../src/TokenScope.App/wwwroot/shared-cards-ui.js";
@@ -14,7 +15,7 @@ const openai = {
   secondaryLabel: "整轮", secondaryValue: "约 43.29 亿",
 };
 const pools = [
-  { provider: "anthropic", label: "Opus 5.5", seriesClass: "series-claude", badgeText: "学校",
+  { provider: "anthropic", label: "Opus 5.5", seriesClass: "series-claude", badgeText: "机构",
     primarySub: "5 小时会话池", primaryValue: "68%", ringPercent: 68 },
   { provider: "anthropic", label: "Fable 5.2", badgeText: "个人",
     primarySub: "7 天 Fable 池", primaryValue: "49%", ringPercent: 49 },
@@ -92,12 +93,12 @@ test("withdrawn and gap never draw a previous reading or convert absence to zero
 });
 
 test("the balance overview preserves its meter, reset clock, metadata and inline badge", () => {
-  const html = renderBalanceOverview({ remainingPercent: 12, lowThreshold: 12, label: "学校 · 最紧池 12%",
-    meta: "5 小时窗口 · 20:55 读数", resetsAtLabel: "12/13 21:11", extraHtml: '<span class="ts-provider-pill">学校</span>' });
+  const html = renderBalanceOverview({ remainingPercent: 12, lowThreshold: 12, label: "机构 · 最紧池 12%",
+    meta: "5 小时窗口 · 20:55 读数", resetsAtLabel: "12/13 21:11", extraHtml: '<span class="ts-provider-pill">机构</span>' });
   assert.match(html, /balance-overview[\s\S]+balance-meter low[\s\S]+balance-dial [^"]*low/);
-  assert.match(html, /<strong>学校 · 最紧池 12%<\/strong><span>5 小时窗口 · 20:55 读数<\/span>/);
+  assert.match(html, /<strong>机构 · 最紧池 12%<\/strong><span>5 小时窗口 · 20:55 读数<\/span>/);
   assert.match(html, /class="balance-reset"><span>下次重置<\/span><b>12\/13 21:11<\/b>/);
-  assert.match(html, /<span class="ts-provider-pill">学校<\/span>/);
+  assert.match(html, /<span class="ts-provider-pill">机构<\/span>/);
   assert.doesNotMatch(renderBalanceOverview({ state: "gap", label: "缺少观测" }), /balance-reset|0%/);
   assert.match(renderBalanceOverview({ remainingPercent: 0, resetHeading: "重置", resetsAtLabel: "未记录" }),
     /<span>重置<\/span><b>未记录<\/b>/);
@@ -137,7 +138,7 @@ test("a missing native reading retains the reason and never invents a token or p
 });
 
 test("an expired balance is withdrawn from the headline and primary quote, not just the arc", () => {
-  const overview = renderBalanceOverview({ remainingPercent: 68, state: "withdrawn", label: "学校 · 最紧池 68%" });
+  const overview = renderBalanceOverview({ remainingPercent: 68, state: "withdrawn", label: "机构 · 最紧池 68%" });
   const expired = renderHeroModelCard({ ...pools[0], ringState: "withdrawn", statusNote: "到期 21:11" });
   assert.match(overview, /<strong>当前余量已撤<\/strong>/);
   assert.match(expired, /class="balance-primary">当前余量已撤<\/strong>/);
@@ -234,4 +235,18 @@ test("the shared stylesheet scopes original-scale cards, keyboard cues and narro
   assert.match(css, /\[aria-expanded="true"\]/);
   assert.match(css, /@container \(width < 420px\)/);
   assert.doesNotMatch(css, /#dashboard-grid|\.ov-chip|\.glance-band/);
+});
+
+test("a reset of today or tomorrow is named by its day in the zone of the page, and any other keeps its date", () => {
+  const now = Date.parse("2026-12-28T04:30:00Z"); // 23:30 on 12/27 in New York
+  const day = (iso, zone) => nearDay(Date.parse(iso), zone, now);
+  assert.equal(day("2026-12-28T04:59:00Z", "America/New_York"), "今天");
+  assert.equal(day("2026-12-28T04:59:00Z", "UTC"), "今天");
+  assert.equal(day("2026-12-28T05:01:00Z", "America/New_York"), "明天");
+  assert.equal(day("2026-12-29T04:59:00Z", "America/New_York"), "明天");
+  assert.equal(day("2026-12-29T05:01:00Z", "America/New_York"), null);
+  assert.equal(day("2026-12-28T04:29:59Z", "UTC"), null, "a reset that has passed keeps its date");
+  assert.equal(day("not a time", "UTC"), null);
+  // The night the clocks change: the day after 11/01 is 11/02 although it has 25 hours.
+  assert.equal(nearDay(Date.parse("2026-11-02T06:00:00Z"), "America/New_York", Date.parse("2026-11-01T04:30:00Z")), "明天");
 });

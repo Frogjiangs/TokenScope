@@ -103,7 +103,7 @@ function kit(ctx) {
     exact: typeof format.number === "function" ? format.number : number,
     series: typeof format.modelSeries === "function" ? format.modelSeries : modelSeries,
     window: typeof format.windowLabel === "function" ? format.windowLabel : windowLabel,
-    account: slot => labels[slot] ?? (slot === "school" ? "学校" : "个人"),
+    account: slot => labels[slot] ?? (slot === "school" ? "机构" : "个人"),
     clock: value => Number.isFinite(at(value)) ? formatter(tz, CLOCK).format(at(value)) : "未记录",
     // A date and its clock stay on one line ("12/14 01:17"); lists of stamps still wrap between items.
     stamp: value => Number.isFinite(at(value)) ? formatter(tz, STAMP).format(at(value)).replace(/\s+/g, NBSP) : null,
@@ -120,7 +120,7 @@ function historical(k, row) {
   const value = reading.value ?? {};
   const when = k.clock(value.observedAt ?? reading.asOf);
   return Number.isFinite(value.remainingPercent)
-    ? `${when} 读数 · 当时余 ${pct0(value.remainingPercent)}` : `${when} 末报未含比例`;
+    ? `${when} 读数 · 当时余 ${pct0(value.remainingPercent)}` : `${when} 最近读数未含比例`;
 }
 
 function withdrawal(k, row) {
@@ -265,7 +265,7 @@ function openaiBasis(k, model, loading) {
   else if (read.state === "live") {
     const left = safe(oa.remainingTokens) ? `${k.exact(oa.remainingTokens)} Token` : "未换算";
     const whole = safe(oa.fullTokens) ? `${k.exact(oa.fullTokens)} Token` : "未换算";
-    parts.push(`末报剩余 ${left}`, `整轮 ${whole}`, `${k.stamp(oa.resetAt) ?? "重置时刻未报告"} 重置`,
+    parts.push(`剩余可用 ${left}`, `整轮 ${whole}`, `${k.stamp(oa.resetAt) ?? "重置时刻未报告"} 重置`,
       `${k.clock(oa.observedAt)} 观测`);
   } else parts.push(read.detail, read.historical);
   parts.push("与另一款二选一，不可相加", "查看依据");

@@ -219,7 +219,7 @@ internal static class QuotaModelProjection
         if (meter.LocalReserve is not null)
         {
             text = text.TrimEnd('。') + "；按同账户本机用量预留，未确认结算。";
-            Add("reported_balance", "未预留 · 按官方末报", point, meter.RemainingPoints.Times(longPoint));
+            Add("reported_balance", "未预留 · 按官方最近读数", point, meter.RemainingPoints.Times(longPoint));
         }
         if (id == CodexRateLedger.Astra63)
         {
@@ -249,14 +249,14 @@ internal static class QuotaModelProjection
             }
             if (change is { Basis: "H2", State: "conflict" })
             {
-                Alternative("unchanged", "固定末报余量换尺试算（非旧制已核余量）", change.From);
+                Alternative("unchanged", "固定最近读数余量换尺试算（非旧制已核余量）", change.From);
                 Alternative("recent_scale", "若同窗回落有效，按新标尺情景", change.To);
                 if (change.L2Candidate is { } candidate)
                     Alternative("l2_candidate_scale", "两块统计候选 · 按近段标尺试算", candidate.To);
             }
             if ((change.RelatedChange ?? change) is { Basis: "H3", State: "undetermined" } rise)
             {
-                var trial = change.RelatedChange is null ? "" : "（按相同末报余量试算）";
+                var trial = change.RelatedChange is null ? "" : "（按相同最近读数余量试算）";
                 Alternative("external", "若为外部用量或延后结算，沿用原标尺" + trial, rise.From);
                 Alternative("capacity_drop", "若原累计消耗保留且额度下调" + trial, rise.To);
             }

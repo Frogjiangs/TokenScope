@@ -11,14 +11,24 @@ namespace TokenScope.Core.Hosting;
 /// </summary>
 public sealed partial class LocalDashboardHost
 {
+    private static readonly TimeSpan DefaultClaudeQuotaSignalStopTimeout = TimeSpan.FromSeconds(5);
+
     private ClaudeQuotaSignalCollector? _claudeQuotaSignals;
+    private bool _claudeQuotaSignalsOwnedByHost;
+    private bool _claudeQuotaSignalStopRequested;
     private CancellationTokenSource? _claudeQuotaSignalCancellation;
     private Task? _claudeQuotaSignalTask;
+
+    internal TimeSpan ClaudeQuotaSignalStopTimeout { get; set; } = DefaultClaudeQuotaSignalStopTimeout;
+    internal Func<ClaudeQuotaSignalCollector, CancellationToken, Task>? ClaudeQuotaSignalLoopRunner { get; set; }
+
+    private bool HasRunningClaudeQuotaSignalTask => _claudeQuotaSignalTask is { IsCompleted: false };
 
     /// <summary>Connects a signal collector whose lifetime the caller owns (tests, tools).</summary>
     public void AttachClaudeQuotaSignals(ClaudeQuotaSignalCollector collector)
     {
         _claudeQuotaSignals = collector;
+        _claudeQuotaSignalsOwnedByHost = false;
         collector.DataChanged += (_, _) => ReleaseClaudeCodeCache();
     }
 
@@ -32,6 +42,13 @@ public sealed partial class LocalDashboardHost
     {
         if (_claudeQuotaSignals is not null)
         {
+            // An injected collector is never taken over; only a host-owned loop
+            // stopped by an earlier failure belongs to the host and can resume.
+            if (_claudeQuotaSignalsOwnedByHost)
+            {
+                ResumeHostOwnedClaudeQuotaSignalLoop();
+            }
+
             return;
         }
 
@@ -40,33 +57,156 @@ public sealed partial class LocalDashboardHost
             _fixtureSources?.ClaudeSignalOptions() ?? ClaudeQuotaSignalOptions.ForCurrentUser(
                 Path.Combine(Path.GetDirectoryName(store.DatabasePath)!, "claude-quota-seed")));
         collector.StartupReadAhead = _repository.StartupReadAhead;
-        AttachClaudeQuotaSignals(collector);
-        var cancellation = new CancellationTokenSource();
-        _claudeQuotaSignalCancellation = cancellation;
-        _claudeQuotaSignalTask = Task.Run(() => collector.RunAsync(cancellation.Token), cancellation.Token);
+        _claudeQuotaSignals = collector;
+        _claudeQuotaSignalsOwnedByHost = true;
+        collector.DataChanged += (_, _) => ReleaseClaudeCodeCache();
+        StartHostOwnedClaudeQuotaSignalLoop(collector);
     }
 
-    private async Task StopClaudeQuotaSignalsAsync()
+    private void StartHostOwnedClaudeQuotaSignalLoop(ClaudeQuotaSignalCollector collector)
     {
-        if (Interlocked.Exchange(ref _claudeQuotaSignalCancellation, null) is not { } cancellation)
+        var cancellation = new CancellationTokenSource();
+        var runner = ClaudeQuotaSignalLoopRunner;
+        _claudeQuotaSignalStopRequested = false;
+        _claudeQuotaSignalCancellation = cancellation;
+        _claudeQuotaSignalTask = Task.Run(
+            () => runner is null
+                ? collector.RunAsync(cancellation.Token)
+                : runner(collector, cancellation.Token),
+            CancellationToken.None);
+    }
+
+    private void ResumeHostOwnedClaudeQuotaSignalLoop()
+    {
+        if (!_claudeQuotaSignalsOwnedByHost || _claudeQuotaSignals is not { } collector)
         {
             return;
         }
 
-        await cancellation.CancelAsync();
-        try
+        if (_claudeQuotaSignalTask is { IsCompleted: false })
         {
-            if (_claudeQuotaSignalTask is { } task)
+            return;
+        }
+
+        Interlocked.Exchange(ref _claudeQuotaSignalCancellation, null)?.Dispose();
+        _claudeQuotaSignalTask = null;
+        _claudeQuotaSignalStopRequested = false;
+        StartHostOwnedClaudeQuotaSignalLoop(collector);
+    }
+
+    private async Task ResumeHostOwnedClaudeQuotaSignalLoopAsync(CancellationToken cancellationToken)
+    {
+        if (!_claudeQuotaSignalsOwnedByHost || _claudeQuotaSignals is not { } collector)
+        {
+            return;
+        }
+
+        if (_claudeQuotaSignalTask is { } existingTask)
+        {
+            // A host-owned loop that has not been cancelled is already running.
+            if (!existingTask.IsCompleted && !_claudeQuotaSignalStopRequested && _claudeQuotaSignalCancellation is not null)
             {
-                await task.WaitAsync(TimeSpan.FromSeconds(5));
+                return;
+            }
+
+            // A prior StopClaudeQuotaSignalsAsync timed out while this loop was still winding down.
+            // Wait for it to exit completely so its final "stopped" state cannot overwrite the fresh loop.
+            if (!existingTask.IsCompleted)
+            {
+                try
+                {
+                    await existingTask.WaitAsync(cancellationToken);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch
+                {
+                    // The cancelled or faulted prior loop has exited; start a fresh loop below.
+                }
+            }
+
+            if (ReferenceEquals(_claudeQuotaSignalTask, existingTask))
+            {
+                _claudeQuotaSignalTask = null;
+                _claudeQuotaSignalStopRequested = false;
             }
         }
-        catch (Exception exception) when (exception is OperationCanceledException or TimeoutException)
+
+        Interlocked.Exchange(ref _claudeQuotaSignalCancellation, null)?.Dispose();
+        StartHostOwnedClaudeQuotaSignalLoop(collector);
+    }
+
+    private async Task StopClaudeQuotaSignalsAsync()
+    {
+        var task = _claudeQuotaSignalTask;
+        if (task is not null)
         {
+            _claudeQuotaSignalStopRequested = true;
+        }
+
+        var cancellation = Interlocked.Exchange(ref _claudeQuotaSignalCancellation, null);
+        try
+        {
+            if (cancellation is not null)
+            {
+                await cancellation.CancelAsync();
+            }
+
+            if (task is null)
+            {
+                return;
+            }
+
+            try
+            {
+                await task.WaitAsync(ClaudeQuotaSignalStopTimeout);
+            }
+            catch (Exception exception) when (exception is OperationCanceledException or TimeoutException)
+            {
+                // On timeout keep _claudeQuotaSignalTask and _claudeQuotaSignalStopRequested so a later
+                // retry or stop awaits its real exit before starting a new loop or clearing pools.
+            }
         }
         finally
         {
-            cancellation.Dispose();
+            cancellation?.Dispose();
+            if (task is null)
+            {
+                _claudeQuotaSignalStopRequested = false;
+            }
+            else if (task.IsCompleted && ReferenceEquals(_claudeQuotaSignalTask, task))
+            {
+                _claudeQuotaSignalTask = null;
+                _claudeQuotaSignalStopRequested = false;
+            }
+        }
+    }
+
+    private async Task WaitForClaudeQuotaSignalExitAsync()
+    {
+        if (_claudeQuotaSignalTask is not { } task)
+        {
+            _claudeQuotaSignalStopRequested = false;
+            return;
+        }
+
+        try
+        {
+            await task;
+        }
+        catch
+        {
+            // A failed or cancelled collection loop has exited; pool release still follows.
+        }
+        finally
+        {
+            if (task.IsCompleted && ReferenceEquals(_claudeQuotaSignalTask, task))
+            {
+                _claudeQuotaSignalTask = null;
+                _claudeQuotaSignalStopRequested = false;
+            }
         }
     }
 

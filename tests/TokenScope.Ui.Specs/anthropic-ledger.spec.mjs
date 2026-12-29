@@ -71,25 +71,27 @@ for (const changes of [{ isActive: false }, { state: "inactive" }, { percent: nu
 assert.match(pool({ resetsAt: time(-1) }), /已重置，等新读数 · 重置前余 100%/);
 assert.match(pool({}, true), /上次余 100%.*待核对/s);
 assert.doesNotMatch(claudePoolRow(base, { collectorState:"degraded" }), /余 /);
-assert.match(pool({ limitScope: "weekly_scoped", scopeModel: "Fable", percent: 50 }), /Fable 周.*余 50%/);
+assert.match(pool({ limitScope: "weekly_scoped", scopeModel: "Fable", percent: 50 }), /Fable 7 天额度.*余 50%/);
 assert.match(pool({ state: "missing_percent", percent: null }), /已用未报告/);
-const bins = claudeBins({ start:time(-3), end:time(0), bucketMinutes:60, series:[
-  { label:"first", points:[{bucketStart:time(-3), totalTokens:0}, {bucketStart:time(-1), totalTokens:11}] },
-  { label:"second", points:[{bucketStart:time(-1), totalTokens:9}] },
-], windows:[{start:time(-3),end:time(0),officialBounds:true,limitHitAt:time(-.5)}] });
+// The server's buckets stand on the clock.
+const whole = Math.floor(now / 3600000) * 3600000, mark = hours => new Date(whole + hours * 3600000).toISOString();
+const bins = claudeBins({ start:mark(-3), end:mark(0), bucketMinutes:60, series:[
+  { label:"first", points:[{bucketStart:mark(-3), totalTokens:0}, {bucketStart:mark(-1), totalTokens:11}] },
+  { label:"second", points:[{bucketStart:mark(-1), totalTokens:9}] },
+], windows:[{start:mark(-3),end:mark(0),officialBounds:true,limitHitAt:mark(-.5)}] });
 assert.deepEqual(Array.from(bins, b => b.total), [0, null, 20]);
 assert.equal(bins[1].rows.length,0);
 assert.equal(bins[2].events.length,2);
 assert.match(bins[2].events.join(" "), /触顶.*重置/);
-const dense = claudeBins({start:time(-1), end:time(0), bucketMinutes:15, series:[
-  {label:"one", points:[{bucketStart:time(-1), totalTokens:400, messages:3}, {bucketStart:time(-.75), totalTokens:0, messages:1},
-    {bucketStart:time(-.25), totalTokens:0, messages:2}]},
-  {label:"two", points:[{bucketStart:time(-1), totalTokens:200, messages:2}, {bucketStart:time(-.25), totalTokens:null, messages:1}]},
-],windows:[{start:time(-5.4),end:time(-.4),officialBounds:true}]});
+const dense = claudeBins({start:mark(-1), end:mark(0), bucketMinutes:15, series:[
+  {label:"one", points:[{bucketStart:mark(-1), totalTokens:400, messages:3}, {bucketStart:mark(-.75), totalTokens:0, messages:1},
+    {bucketStart:mark(-.25), totalTokens:0, messages:2}]},
+  {label:"two", points:[{bucketStart:mark(-1), totalTokens:200, messages:2}, {bucketStart:mark(-.25), totalTokens:null, messages:1}]},
+],windows:[{start:mark(-5.4),end:mark(-.4),officialBounds:true}]});
 assert.deepEqual(Array.from(dense,b=>claudeBucketUsage(b,now)),
   ["已记录 600 Token · 5 次调用","已记录 0 Token · 1 次调用","未记录响应","部分已记 0 Token · 3 次调用"]);
 assert.match(dense[2].events[0],/记录的重置时间/);
-assert.equal(claudeBucketUsage(dense[2],now-3600000),"尚未到达");
+assert.equal(claudeBucketUsage(dense[2],whole-3600000),"尚未到达");
 
 // During replay, the backend can legitimately return no active block plus
 // default zeros from local budgeting. These aren't evidence of an idle pool.
@@ -106,7 +108,7 @@ draw(budget);
 assert.match(badge.textContent,/回放中/);
 assert.match(panel.innerHTML,/5 小时窗口待核对/);
 assert.match(panel.innerHTML,/近 7 天 · 本机周预算.*已读金额占上限 &lt;0\.1%/);
-assert.match(panel.innerHTML,/7 天已用\s*<strong>22%/);
+assert.match(panel.innerHTML,/7 天额度已用\s*<strong>22%/);
 assert.doesNotMatch(panel.innerHTML,/预计耗尽|按本窗用量推算|预计可用时长/);
 assert.doesNotMatch(panel.innerHTML,/无活跃窗口|未记录进行中的|已用 &lt;0\.1%|当前没有消耗|100%/);
 draw({...budget,weekly:{...budget.weekly,usedTokens:0,usedUsd:0},collector:{state:"catching_up",lastScanAt:null}});

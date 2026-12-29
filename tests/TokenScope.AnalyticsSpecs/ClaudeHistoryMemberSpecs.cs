@@ -111,8 +111,13 @@ internal static class ClaudeHistoryMemberSpecs
         Expect(pending.Data.Views.Overview.Balances.All(b => b.RemainingPercent == null) &&
             pending.Data.QuickLook!.Rows.All(r => r.RemainingPercent == null) && book.Peek(at)?.All(f => f.State != "current") == true,
             "An unreadable login still supplied a current balance.");
+        // The number is what was read last, until the settings tell who is there. It goes on without another overview.
+        string Card() => string.Join(" ", (book.Peek(at) ?? []).Select(f => $"{f.Slot} {f.Left}:{f.State}" + (f.Hold is null ? "" : "/" + f.Hold)));
+        Expect(Card() == "school 70:last/unconfirmed", "An unreadable login took the last number with it: " + Card());
         await Refresh();
+        Expect(Card() == "school 70:last/unconfirmed", "An overview that found nobody took the last number with it: " + Card());
         await Scan("campus0");
+        Expect(Card() == "school 70:current", "The number was not the current one on recovery before the next overview: " + Card());
         Expect(SameMember(), "The login was missing on recovery before the next overview.");
         var query = new OverviewQuery("bootstrap", TimeZoneInfo.Utc);
         var week = new OverviewQuery("quota-history", TimeZoneInfo.Utc, "anthropic", 7);
@@ -157,6 +162,7 @@ internal static class ClaudeHistoryMemberSpecs
             && broken.Data.Views.Overview.Balances.All(b => b.RemainingPercent is null)
             && broken.Data.QuickLook!.Rows.All(r => r.RemainingPercent is null) && book.Peek(at)?.All(f => f.State != "current") == true,
             "A failed read on the new instance lost the verified history or retained the balance.");
+        Expect(Card() == "school 70:last/unconfirmed", "A failed read on the new instance took the last number with it: " + Card());
         Expect(Transition(otherPacket).Data.Views.Anthropic.QuotaHistory.SelectMany(l => l.Points).Any(p => p.At == at.AddMinutes(-8)),
             "A packet not requested during the verified move lost the original point when the new instance failed.");
         await SettledDay();
@@ -185,6 +191,7 @@ internal static class ClaudeHistoryMemberSpecs
                 && packet.Data.Views.Overview.QuotaHistory.All(l => l.Provider != "anthropic" || l.Points.Length == 0)
                 && Members(packet).Length == 0, $"The {name} returned history after a confirmed departure.");
         Expect(Members().Length == 0, "A successful empty scan after a read error did not withdraw the login.");
+        Expect(Card() == "", "A number outlived its login, which was gone for certain within the same epoch: " + Card());
         var departed = service.Get(query);
         Expect(departed.Fence.ScopeEpoch == waiting.Fence.ScopeEpoch && departed.Data.Views.Anthropic.QuotaHistory.All(l => l.Points.Length == 0),
             "A confirmed exit retained old history while the rebuild was blocked in the same epoch.");
@@ -221,11 +228,13 @@ internal static class ClaudeHistoryMemberSpecs
         await Refresh();
         Expect(SameMember() && Members().Single().GetProperty("scopeKey").GetString() == school,
             "A labelled but unreadable profile replaced its verified scope or concealed another account's exit.");
+        Expect(Card() == "school 70:last/unconfirmed", "What the label still names is not the last number: " + Card());
         File.WriteAllText(login, profile);
         await Scan("campus200");
+        Expect(Card() == "school 70:current", "The labelled number was missing on recovery before the next overview: " + Card());
         await Refresh();
         await Scan(null);
-        Expect(Members().Length == 0, "A label retained a departed login.");
+        Expect(Members().Length == 0 && Card() == "", "A label retained a departed login: " + Card());
         var offline = await Refresh();
         Expect(offline.Lines.Any(l => l.Points.Any(p => p.UsedPercent == 30)), "The explicitly labelled offline history disappeared.");
         Expect(Members().Length == 0, "Reading labelled offline history signed the account back in.");
@@ -472,9 +481,12 @@ internal static class ClaudeHistoryMemberSpecs
                 File.WriteAllText(homeLogin, "{");
                 await Scan(null, y);
                 bool OnlySchool(OverviewSnapshot p) => Members(p) is [var row] && Ref(row) == schoolRef && NoBalance(p)
-                    && p.Data.Views.Anthropic.QuotaHistory.All(l => l.Points.Length == 0) && book.Peek(at) is [];
-                Expect(OnlySchool(service.Get(query)), "A failed read after a verified switch kept the previous account or lost the replacement.");
-                Expect(OnlySchool(await SettledDay()), "Rebuilding after a failed read lost the last verified switch.");
+                    && p.Data.Views.Anthropic.QuotaHistory.All(l => l.Points.Length == 0)
+                    && p.Data.Views.Overview.QuotaHistory.All(l => l.Provider != "anthropic" || l.Points.Length == 0)
+                    && book.Peek(at) is [{ Slot: "school", Owner: { } owner, Left: 80, State: "last", Hold: "unconfirmed" } card]
+                    && book.ClaudeHistoryReference(owner) == schoolRef && card.ScopeKey == row.GetProperty("scopeKey").GetString();
+                Expect(OnlySchool(service.Get(query)), "Only the replacement's unconfirmed 80% should remain after a failed read: " + Card());
+                Expect(OnlySchool(await SettledDay()), "Only the replacement's unconfirmed 80% should remain after rebuild: " + Card());
                 File.WriteAllText(homeLogin, other);
                 await signals.RunOnceAsync();
                 var back = await SettledDay();
@@ -496,8 +508,10 @@ internal static class ClaudeHistoryMemberSpecs
             {
                 await signals.RunOnceAsync();
                 var repeated = service.Get(query);
-                Expect(Active() == 0 && Retained(repeated) && NoBalance(repeated) && book.Peek(at) is [],
-                    $"{step}: another failed read lost history or supplied a current card.");
+                Expect(Active() == 0 && Retained(repeated) && NoBalance(repeated)
+                    && book.Peek(at) is [{ Slot: "personal", Owner: { } owner, Left: 45, State: "last", Hold: "unconfirmed" }]
+                    && book.ClaudeHistoryReference(owner) == reference,
+                    $"{step}: another failed read should retain the same login's unconfirmed 45%: " + Card());
             }
             if (step == "main-first")
             {

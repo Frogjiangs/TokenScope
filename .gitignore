@@ -1,29 +1,16 @@
-# Build, test and release output
-bin/
-obj/
+# Build outputs
+**/bin/
+**/obj/
 artifacts/
 .artifacts/
-outputs/
-/work/
 dist/
 publish/
 release/
-release-assets/
 TestResults/
 coverage/
 coverage.*
-*.nupkg
-*.snupkg
-*.pdb
-*.zip
-node_modules/
-playwright-report/
-test-results/
-.playwright-mcp/
-__pycache__/
-*.py[cod]
 
-# Local editor state
+# IDE and editor state
 .vs/
 .vscode/
 .idea/
@@ -32,51 +19,41 @@ __pycache__/
 *.userosscache
 *.sln.docstates
 
-# Credentials, local client homes and session data
+# JavaScript test tooling
+node_modules/
+playwright-report/
+test-results/
+
+# Local configuration and secrets
 .env
 .env.*
 !.env.example
 auth.json
-credentials.json
-.credentials.json
-secrets.json
-*.pfx
-*.p12
-*.key
-*.pem
+**/auth.json
+
+# TokenScope runtime data
+**/tokenscope.db
+**/tokenscope.db-shm
+**/tokenscope.db-wal
+**/runtime.log
+**/smoke-result.json
+**/settings.json
+**/settings.local.json
+
+# Local Codex data must never be committed
 .codex/
-.claude/
-.t3/
-*.jsonl
-!packaging/fixtures/**/*.jsonl
-!tests/**/fixtures/**/*.jsonl
+**/.codex/
 
-# TokenScope runtime state and SQLite sidecars
-*.db
-*.db-*
-*.db.*
-*.sqlite
-*.sqlite-*
-*.sqlite3
-*.sqlite3-*
-*.log
-smoke-result.json
-settings.json
-settings.local.json
-dashboard-endpoint.json
-WebView2/
-
-# Temporary captures and operating system files
-/screenshots/
-/shots/
-*.local.png
-*.tmp.png
-screenshot-*.png
-!docs/assets/*.png
+# Temporary files and operating-system metadata
 .tmp/
 tmp/
 *.tmp
 *.bak
+*.log
 .DS_Store
 Thumbs.db
 Desktop.ini
+
+# Python bytecode caches
+__pycache__/
+*.pyc

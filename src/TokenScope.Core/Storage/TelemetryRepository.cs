@@ -48,6 +48,7 @@ public sealed partial class TelemetryRepository
 
     private readonly string _databasePath;
     private readonly string _connectionString;
+    private readonly string _readOnlyConnectionString;
     private readonly Func<string, long?> _availableFreeSpaceReader;
     private readonly BackgroundMaintenanceCoordinator? _maintenanceCoordinator;
     private readonly SemaphoreSlim _maintenanceGate = new(1, 1);
@@ -96,18 +97,31 @@ public sealed partial class TelemetryRepository
             ForeignKeys = true,
             DefaultTimeout = 10
         }.ToString();
+        _readOnlyConnectionString = new SqliteConnectionStringBuilder(_connectionString)
+        {
+            Mode = SqliteOpenMode.ReadOnly
+        }.ToString();
         _availableFreeSpaceReader = availableFreeSpaceReader ?? ReadAvailableFreeSpace;
         _maintenanceCoordinator = maintenanceCoordinator;
+        SourceProgressDelay = maintenanceCoordinator is null ? TimeSpan.Zero : ServiceSourceProgressDelay;
     }
 
     /// <summary>
-    /// Releases only this database's idle pooled SQLite connections. Connections
-    /// that are currently executing remain valid and are disposed instead of
-    /// returning to the old pool generation when they close.
+    /// Releases only this database's idle pooled SQLite connections (both the
+    /// primary ReadWriteCreate pool and the dedicated ReadOnly status pool).
+    /// Connections that are currently executing remain valid and are disposed
+    /// instead of returning to the old pool generation when they close.
     /// </summary>
     public void ClearIdleConnectionPool()
     {
-        using var poolMarker = new SqliteConnection(_connectionString);
+        ClearPoolForConnectionString(_connectionString);
+        ClearPoolForConnectionString(_readOnlyConnectionString);
+        InvalidateDatabaseSessionCaches();
+    }
+
+    private static void ClearPoolForConnectionString(string connectionString)
+    {
+        using var poolMarker = new SqliteConnection(connectionString);
         SqliteConnection.ClearPool(poolMarker);
     }
 
@@ -149,7 +163,6 @@ public sealed partial class TelemetryRepository
             pragmaCommand.CommandText =
                 """
                 PRAGMA journal_mode=WAL;
-                PRAGMA synchronous=NORMAL;
                 PRAGMA foreign_keys=ON;
                 PRAGMA busy_timeout=5000;
                 PRAGMA secure_delete=ON;
@@ -1075,6 +1088,10 @@ public sealed partial class TelemetryRepository
         CREATE INDEX IF NOT EXISTS ix_token_samples_baseline_time
             ON token_samples(quality_epoch, provider, is_baseline, observed_at)
             WHERE is_baseline = 1;
+        -- Active backfill ordinal lookups probe one session's token_ordinal values.
+        CREATE INDEX IF NOT EXISTS ix_token_samples_codex_ordinal
+            ON token_samples(provider, session_id, token_ordinal)
+            WHERE provider = 'codex' AND token_ordinal IS NOT NULL;
         -- Legacy and unresolved rows are still present in the base table.
         CREATE INDEX IF NOT EXISTS ix_quota_admissions_known_series
             ON quota_sample_admissions(series_key, admission_state, event_key)
@@ -1093,9 +1110,9 @@ public sealed partial class TelemetryRepository
                     'ix_sessions_project', 'ix_tool_events_session_time', 'ix_tool_events_provider_time',
                     'ix_quota_samples_time', 'ix_token_samples_quality_time',
                     'ix_quota_admissions_series_time', 'ix_quota_admissions_scope'))
-              AND EXISTS (
-                SELECT 1 FROM pragma_index_list('token_samples')
-                WHERE name = 'ix_token_samples_baseline_time' AND partial = 1)
+              AND (SELECT count(*) FROM pragma_index_list('token_samples')
+                   WHERE name IN ('ix_token_samples_baseline_time', 'ix_token_samples_codex_ordinal')
+                     AND partial = 1) = 2
               AND (SELECT count(*) FROM pragma_index_list('quota_sample_admissions')
                    WHERE name IN ('ix_quota_admissions_known_series', 'ix_quota_admissions_known_scope')
                      AND partial = 1) = 2;
@@ -1116,6 +1133,7 @@ public sealed partial class TelemetryRepository
         {
             command.CommandText = """
                 ANALYZE ix_token_samples_baseline_time;
+                ANALYZE ix_token_samples_codex_ordinal;
                 ANALYZE ix_quota_admissions_known_series;
                 ANALYZE ix_quota_admissions_known_scope;
                 """;
@@ -1127,29 +1145,36 @@ public sealed partial class TelemetryRepository
         SqliteConnection connection,
         CancellationToken cancellationToken)
     {
-        await using var command = connection.CreateCommand();
-        if (await HasWriteIndexesAsync(command, cancellationToken))
+        try
         {
-            return;
-        }
+            await using var command = connection.CreateCommand();
+            if (await HasWriteIndexesAsync(command, cancellationToken))
+            {
+                return;
+            }
 
-        await using var transaction = connection.BeginTransaction(deferred: false);
-        command.Transaction = transaction;
-        if (await HasWriteIndexesAsync(command, cancellationToken))
+            var preflight = await GetMaintenancePreflightAsync(
+                DatabaseMaintenanceOperations.Migration, cancellationToken);
+            if (!preflight.IsReady)
+            {
+                return;
+            }
+
+            await using var transaction = connection.BeginTransaction(deferred: false);
+            command.Transaction = transaction;
+            if (await HasWriteIndexesAsync(command, cancellationToken))
+            {
+                return;
+            }
+
+            await ApplyWriteIndexesAsync(command, cancellationToken);
+            await transaction.CommitAsync(cancellationToken);
+        }
+        catch (SqliteException exception) when (exception.SqliteErrorCode is 5 or 6)
         {
-            return;
+            // Optional on existing v12 databases. Retry on the next startup after BUSY/LOCKED.
+            cancellationToken.ThrowIfCancellationRequested();
         }
-
-        var preflight = await GetMaintenancePreflightAsync(
-            DatabaseMaintenanceOperations.Migration, cancellationToken);
-        if (!preflight.IsReady)
-        {
-            // Indexes are optional on an existing v12 database. Keep collecting.
-            return;
-        }
-
-        await ApplyWriteIndexesAsync(command, cancellationToken);
-        await transaction.CommitAsync(cancellationToken);
     }
 
     private static async Task<bool> HasCurrentSchemaStartupContractAsync(
@@ -1801,7 +1826,6 @@ public sealed partial class TelemetryRepository
               AND provider = $provider
               AND logical_event_key = $logical_event_key
               AND incoming_fingerprint = $incoming_fingerprint
-              AND incoming_raw_event_key = $incoming_raw_event_key
             LIMIT 1;
             """;
         AddParameter(command, "$quality_epoch", CurrentQualityEpoch);
@@ -1814,12 +1838,34 @@ public sealed partial class TelemetryRepository
             command,
             "$incoming_fingerprint",
             sample.SemanticFingerprint);
-        AddParameter(
-            command,
-            "$incoming_raw_event_key",
-            sample.EventKey);
         return await command.ExecuteScalarAsync(cancellationToken)
             is not null;
+    }
+
+    internal async Task<HashSet<(string LogicalEventKey, string Fingerprint)>>
+        GetQuarantinedSemanticConflictKeysAsync(
+            string provider,
+            CancellationToken cancellationToken = default)
+    {
+        await using var connection = await OpenAsync(cancellationToken);
+        await using var command = connection.CreateCommand();
+        command.CommandText =
+            """
+            SELECT logical_event_key, incoming_fingerprint
+            FROM logical_token_conflicts
+            WHERE quality_epoch = $quality_epoch
+              AND provider = $provider;
+            """;
+        AddParameter(command, "$quality_epoch", CurrentQualityEpoch);
+        AddParameter(command, "$provider", provider);
+        var keys = new HashSet<(string LogicalEventKey, string Fingerprint)>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            keys.Add((reader.GetString(0), reader.GetString(1)));
+        }
+
+        return keys;
     }
 
     public async Task<TokenUsage?> GetLatestTokenTotalAsync(
@@ -2345,7 +2391,21 @@ public sealed partial class TelemetryRepository
     public async Task UpsertCheckpointAsync(CollectorCheckpoint checkpoint, CancellationToken cancellationToken = default)
     {
         await using var connection = await OpenAsync(cancellationToken);
+        await using var transaction = connection.BeginTransaction(deferred: false);
+        await WaitForProgressAnnouncementAsync(cancellationToken);
+        await StoreWaitingPositionsAsync(connection, transaction, checkpoint.SourcePath, cancellationToken);
+        await UpsertCheckpointCoreAsync(connection, transaction, checkpoint, cancellationToken);
+        await CommitWithPositionAsync(() => transaction.CommitAsync(cancellationToken), null, checkpoint.SourcePath);
+    }
+
+    private static async Task UpsertCheckpointCoreAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        CollectorCheckpoint checkpoint,
+        CancellationToken cancellationToken)
+    {
         await using var command = connection.CreateCommand();
+        command.Transaction = transaction;
         command.CommandText =
             """
             INSERT INTO collector_checkpoints (
@@ -2386,46 +2446,20 @@ public sealed partial class TelemetryRepository
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
-    public async Task<CollectorCheckpoint?> GetCheckpointAsync(string sourcePath, CancellationToken cancellationToken = default)
-    {
-        await using var connection = await OpenAsync(cancellationToken);
-        await using var command = connection.CreateCommand();
-        command.CommandText =
-            """
-            SELECT source_path, byte_offset, file_length, last_write_at,
-                   pending_reason, updated_at, next_token_ordinal,
-                   token_ordinal_contract
-            FROM collector_checkpoints
-            WHERE source_path = $source_path
-              AND quality_epoch = $quality_epoch;
-            """;
-        AddParameter(command, "$source_path", sourcePath);
-        AddParameter(command, "$quality_epoch", CurrentQualityEpoch);
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        if (!await reader.ReadAsync(cancellationToken))
+    public Task<CollectorCheckpoint?> GetCheckpointAsync(string sourcePath, CancellationToken cancellationToken = default) =>
+        ReadPositionsAsync(async () =>
         {
-            return null;
-        }
+            await using var connection = await OpenAsync(cancellationToken);
+            return await ReadStoredCheckpointAsync(connection, null, sourcePath, cancellationToken) is { } stored
+                ? WithWaiting(stored) : null;
+        });
 
-        return new CollectorCheckpoint(
-            reader.GetString(0),
-            reader.GetInt64(1),
-            reader.GetInt64(2),
-            DateTimeOffset.Parse(reader.GetString(3)),
-            reader.IsDBNull(4) ? null : reader.GetString(4),
-            DateTimeOffset.Parse(reader.GetString(5)))
-        {
-            NextTokenOrdinal = reader.IsDBNull(6)
-                ? null
-                : reader.GetInt64(6),
-            TokenOrdinalContract = reader.IsDBNull(7)
-                ? CodexSemanticContract.UntrustedTokenOrdinalContractId
-                : reader.GetString(7)
-        };
-    }
+    internal Task<IReadOnlyDictionary<string, CollectorCheckpoint>>
+        GetCollectorCheckpointsAsync(CancellationToken cancellationToken = default) =>
+        ReadPositionsAsync(() => QueryCollectorCheckpointsAsync(cancellationToken));
 
-    internal async Task<IReadOnlyDictionary<string, CollectorCheckpoint>>
-        GetCollectorCheckpointsAsync(CancellationToken cancellationToken = default)
+    private async Task<IReadOnlyDictionary<string, CollectorCheckpoint>>
+        QueryCollectorCheckpointsAsync(CancellationToken cancellationToken)
     {
         await using var connection = await OpenAsync(cancellationToken);
         await using var command = connection.CreateCommand();
@@ -2458,7 +2492,7 @@ public sealed partial class TelemetryRepository
                     ? CodexSemanticContract.UntrustedTokenOrdinalContractId
                     : reader.GetString(7)
             };
-            checkpoints[checkpoint.SourcePath] = checkpoint;
+            checkpoints[checkpoint.SourcePath] = WithWaiting(checkpoint);
         }
 
         return checkpoints;
@@ -2502,17 +2536,15 @@ public sealed partial class TelemetryRepository
         CancellationToken cancellationToken = default)
     {
         await using var connection = await OpenAsync(cancellationToken);
-        if (SnapshotRevisions is null || marker.Scope is not ("history" or CodexQuotaHistoryBackfill.ContinuityScope))
-        {
-            await UpsertSourceContinuityMarkerCoreAsync(connection, null, marker, cancellationToken);
-            return;
-        }
         await using var transaction = connection.BeginTransaction(deferred: false);
-        var old = await ReadSourceContinuityMarkerAsync(connection, transaction, marker.Scope, marker.SourcePath, cancellationToken);
-        if (old == marker) return;
+        await WaitForProgressAnnouncementAsync(cancellationToken);
+        var published = SnapshotRevisions is not null && marker.Scope is "history" or CodexQuotaHistoryBackfill.ContinuityScope;
+        if (published && marker == await ReadSourceContinuityMarkerAsync(
+                connection, transaction, marker.Scope, marker.SourcePath, cancellationToken)) return;
+        await StoreWaitingPositionsAsync(connection, transaction, marker.SourcePath, cancellationToken);
         await UpsertSourceContinuityMarkerCoreAsync(connection, transaction, marker, cancellationToken);
-        await transaction.CommitAsync(cancellationToken);
-        MarkHistoryCommitted(false);
+        await CommitWithPositionAsync(() => transaction.CommitAsync(cancellationToken), null, marker.SourcePath);
+        if (published) MarkHistoryCommitted(false);
     }
 
     private static async Task UpsertSourceContinuityMarkerCoreAsync(
@@ -2545,41 +2577,25 @@ public sealed partial class TelemetryRepository
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
-    public async Task<SourceContinuityMarker?> GetSourceContinuityMarkerAsync(
+    public Task<SourceContinuityMarker?> GetSourceContinuityMarkerAsync(
         string scope,
         string sourcePath,
-        CancellationToken cancellationToken = default)
-    {
-        await using var connection = await OpenAsync(cancellationToken);
-        await using var command = connection.CreateCommand();
-        command.CommandText =
-            """
-            SELECT scope, source_path, byte_offset, fingerprint, updated_at
-            FROM source_continuity_markers
-            WHERE scope = $scope
-              AND source_path = $source_path
-              AND quality_epoch = $quality_epoch;
-            """;
-        AddParameter(command, "$scope", scope);
-        AddParameter(command, "$source_path", sourcePath);
-        AddParameter(command, "$quality_epoch", CurrentQualityEpoch);
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        if (!await reader.ReadAsync(cancellationToken))
+        CancellationToken cancellationToken = default) =>
+        ReadPositionsAsync(async () =>
         {
-            return null;
-        }
+            await using var connection = await OpenAsync(cancellationToken);
+            return WithWaiting(await ReadStoredContinuityMarkerAsync(
+                connection, null, scope, sourcePath, cancellationToken), scope, sourcePath);
+        });
 
-        return new SourceContinuityMarker(
-            reader.GetString(0),
-            reader.GetString(1),
-            reader.GetInt64(2),
-            reader.GetString(3),
-            DateTimeOffset.Parse(reader.GetString(4)));
-    }
-
-    public async Task<IReadOnlyList<SourceContinuityMarker>> GetSourceContinuityMarkersAsync(
+    public Task<IReadOnlyList<SourceContinuityMarker>> GetSourceContinuityMarkersAsync(
         string scope,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        ReadPositionsAsync(() => QuerySourceContinuityMarkersAsync(scope, cancellationToken));
+
+    private async Task<IReadOnlyList<SourceContinuityMarker>> QuerySourceContinuityMarkersAsync(
+        string scope,
+        CancellationToken cancellationToken)
     {
         await using var connection = await OpenAsync(cancellationToken);
         await using var command = connection.CreateCommand();
@@ -2596,13 +2612,13 @@ public sealed partial class TelemetryRepository
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            result.Add(
-                new SourceContinuityMarker(
-                    reader.GetString(0),
-                    reader.GetString(1),
-                    reader.GetInt64(2),
-                    reader.GetString(3),
-                    DateTimeOffset.Parse(reader.GetString(4))));
+            var marker = new SourceContinuityMarker(
+                reader.GetString(0),
+                reader.GetString(1),
+                reader.GetInt64(2),
+                reader.GetString(3),
+                DateTimeOffset.Parse(reader.GetString(4)));
+            result.Add(WithWaiting(marker, scope, marker.SourcePath)!);
         }
 
         return result;
@@ -2614,6 +2630,7 @@ public sealed partial class TelemetryRepository
         string fingerprint,
         CancellationToken cancellationToken = default)
     {
+        await FlushSourceProgressAsync(cancellationToken);
         await using var connection = await OpenAsync(cancellationToken);
         await using var command = connection.CreateCommand();
         command.CommandText =
@@ -2660,6 +2677,8 @@ public sealed partial class TelemetryRepository
 
         await using var connection = await OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await WaitForProgressAnnouncementAsync(cancellationToken);
+        await StoreWaitingPositionsAsync(connection, (SqliteTransaction)transaction, previousSourcePath, cancellationToken);
         foreach (var table in new[]
                  {
                      "history_backfill_files",
@@ -2722,7 +2741,7 @@ public sealed partial class TelemetryRepository
             await markerCommand.ExecuteNonQueryAsync(cancellationToken);
         }
 
-        await transaction.CommitAsync(cancellationToken);
+        await CommitWithPositionAsync(() => transaction.CommitAsync(cancellationToken), null, previousSourcePath);
     }
 
     private static async Task EnsureHistoryReassociationTargetIsAvailableAsync(
@@ -2789,10 +2808,12 @@ public sealed partial class TelemetryRepository
     {
         await using var connection = await OpenAsync(cancellationToken);
         await using var transaction = connection.BeginTransaction(deferred: false);
+        await WaitForProgressAnnouncementAsync(cancellationToken);
         if (await ReadHistoryCheckpointAsync(connection, transaction, checkpoint.SourcePath, cancellationToken) == checkpoint)
             return;
+        await StoreWaitingPositionsAsync(connection, transaction, checkpoint.SourcePath, cancellationToken);
         await UpsertHistoryBackfillCheckpointCoreAsync(connection, transaction, checkpoint, cancellationToken);
-        await transaction.CommitAsync(cancellationToken);
+        await CommitWithPositionAsync(() => transaction.CommitAsync(cancellationToken), null, checkpoint.SourcePath);
         MarkHistoryCommitted(false);
     }
 
@@ -2881,14 +2902,7 @@ public sealed partial class TelemetryRepository
             command,
             "$replay_contract_version",
             CurrentHistoryReplayContract);
-        long? nextTokenOrdinal =
-            string.Equals(
-                checkpoint.TokenOrdinalContract,
-                CodexTokenEnvelopeClassifier.CurrentOrdinalContract,
-                StringComparison.Ordinal)
-                ? checkpoint.NextTokenOrdinal ?? checkpoint.TokenEvents
-                : null;
-        AddParameter(command, "$next_token_ordinal", nextTokenOrdinal);
+        AddParameter(command, "$next_token_ordinal", StoredNextTokenOrdinal(checkpoint));
         AddParameter(
             command,
             "$token_ordinal_contract",
@@ -2899,6 +2913,14 @@ public sealed partial class TelemetryRepository
         command.CommandText = upsert;
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
+
+    private static long? StoredNextTokenOrdinal(HistoryBackfillCheckpoint checkpoint) =>
+        string.Equals(
+            checkpoint.TokenOrdinalContract,
+            CodexTokenEnvelopeClassifier.CurrentOrdinalContract,
+            StringComparison.Ordinal)
+            ? checkpoint.NextTokenOrdinal ?? checkpoint.TokenEvents
+            : null;
 
     internal async Task<TokenSampleBatchWriteResult> PublishHistoryChunkAsync(
         IReadOnlyList<TokenSampleBatchItem> samples,
@@ -2911,6 +2933,8 @@ public sealed partial class TelemetryRepository
     {
         await using var connection = await OpenAsync(cancellationToken);
         await using var transaction = connection.BeginTransaction(deferred: false);
+        await WaitForProgressAnnouncementAsync(cancellationToken);
+        await StoreWaitingPositionsAsync(connection, transaction, checkpoint.SourcePath, cancellationToken);
         if (expectedCandidate is not null
             && await GetHistoryByteZeroRootCandidateCoreAsync(
                 connection, transaction, expectedCandidate.SourcePath,
@@ -2920,8 +2944,8 @@ public sealed partial class TelemetryRepository
             throw new HistoryCandidateChangedException();
         }
         var historyChanged = SnapshotRevisions is not null
-            && (await ReadHistoryCheckpointAsync(connection, transaction, checkpoint.SourcePath, cancellationToken) != checkpoint
-                || continuityMarker is not null && await ReadSourceContinuityMarkerAsync(connection,
+            && (await ReadStoredHistoryCheckpointAsync(connection, transaction, checkpoint.SourcePath, cancellationToken) != checkpoint
+                || continuityMarker is not null && await ReadStoredContinuityMarkerAsync(connection,
                     transaction, continuityMarker.Scope, checkpoint.SourcePath, cancellationToken) != continuityMarker);
         var result = await UpsertTokenSampleBatchCoreAsync(
             connection, transaction, samples, cancellationToken);
@@ -2953,15 +2977,20 @@ public sealed partial class TelemetryRepository
                 continuityMarker,
                 cancellationToken);
         }
-        await CommitOverviewAsync(transaction, result.SamplesChanged > 0, cancellationToken);
+        await CommitWithPositionAsync(
+            () => CommitOverviewAsync(transaction, result.SamplesChanged > 0, cancellationToken), null, checkpoint.SourcePath);
         if (historyChanged) MarkHistoryCommitted(result.SamplesChanged > 0);
         else if (result.SamplesChanged > 0) MarkCodexCommitted();
         if (session is not null) MarkRunwayFilterCommitted();
         return result;
     }
 
-    public async Task<IReadOnlyDictionary<string, HistoryBackfillCheckpoint>>
-        GetHistoryBackfillCheckpointsAsync(CancellationToken cancellationToken = default)
+    public Task<IReadOnlyDictionary<string, HistoryBackfillCheckpoint>>
+        GetHistoryBackfillCheckpointsAsync(CancellationToken cancellationToken = default) =>
+        ReadPositionsAsync(() => QueryHistoryBackfillCheckpointsAsync(cancellationToken));
+
+    private async Task<IReadOnlyDictionary<string, HistoryBackfillCheckpoint>>
+        QueryHistoryBackfillCheckpointsAsync(CancellationToken cancellationToken)
     {
         await using var connection = await OpenAsync(cancellationToken);
         await using var command = connection.CreateCommand();
@@ -2988,7 +3017,7 @@ public sealed partial class TelemetryRepository
         while (await reader.ReadAsync(cancellationToken))
         {
             var checkpoint = ReadHistoryBackfillCheckpoint(reader);
-            result[checkpoint.SourcePath] = checkpoint;
+            result[checkpoint.SourcePath] = WithWaiting(checkpoint);
         }
 
         return result;
@@ -3000,11 +3029,15 @@ public sealed partial class TelemetryRepository
             CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sourcePath);
-        await using var connection = await OpenAsync(cancellationToken);
-        return await ReadHistoryCheckpointAsync(connection, null, sourcePath, cancellationToken);
+        return await ReadPositionsAsync(async () =>
+        {
+            await using var connection = await OpenAsync(cancellationToken);
+            return await ReadStoredHistoryCheckpointAsync(connection, null, sourcePath, cancellationToken) is { } stored
+                ? WithWaiting(stored) : null;
+        });
     }
 
-    private static async Task<HistoryBackfillCheckpoint?> ReadHistoryCheckpointAsync(
+    private static async Task<HistoryBackfillCheckpoint?> ReadStoredHistoryCheckpointAsync(
         SqliteConnection connection, SqliteTransaction? transaction, string sourcePath,
         CancellationToken cancellationToken)
     {
@@ -3105,6 +3138,13 @@ public sealed partial class TelemetryRepository
             return null;
         }
 
+        // The query below joins stored positions. Only a file quiet since the given time can be selected, so a
+        // waiting position matters here only while the collector catches up with a file that has long been quiet.
+        var growing = _progress.Rows<CollectorCheckpoint>(SourceProgressBuffer.Collector);
+        if (growing.Any(row => row.Current.LastWriteAt <= latestLastWriteAt))
+            await FlushSourceProgressAsync(cancellationToken);
+        var stillGrowing = growing.Where(row => row.Current.LastWriteAt > latestLastWriteAt)
+            .Select(static row => row.Current.SourcePath).ToHashSet(StringComparer.Ordinal);
         await using var connection = await OpenAsync(cancellationToken);
         var sourcePaths = new List<string>();
         await using (var command = connection.CreateCommand())
@@ -3164,7 +3204,7 @@ public sealed partial class TelemetryRepository
 
         foreach (var sourcePath in sourcePaths)
         {
-            if (!sourceAllowed(sourcePath))
+            if (stillGrowing.Contains(sourcePath) || !sourceAllowed(sourcePath))
             {
                 continue;
             }
@@ -3201,13 +3241,25 @@ public sealed partial class TelemetryRepository
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sourcePath);
         sourcePath = Path.GetFullPath(sourcePath);
-        await using var connection = await OpenAsync(cancellationToken);
-        return await AssessHistoryByteZeroRootCoreAsync(
-            connection,
-            transaction: null,
-            sourcePath,
-            cancellationToken, activePrefix);
+        async Task<HistoryByteZeroRootAssessment> AssessStoredAsync()
+        {
+            await using var connection = await OpenAsync(cancellationToken);
+            return await AssessHistoryByteZeroRootCoreAsync(
+                connection,
+                transaction: null,
+                sourcePath,
+                cancellationToken, activePrefix);
+        }
+
+        var (assessment, waiting) = await ReadPositionsAsync(
+            async () => (await AssessStoredAsync(), _progress.List(sourcePath).Length > 0));
+        // A sub-agent's file is no root whatever its positions say, and it is asked about after every append.
+        if (!waiting || assessment.Reason == NotParentlessRootScope) return assessment;
+        await FlushSourceProgressAsync(cancellationToken);
+        return await AssessStoredAsync();
     }
+
+    private const string NotParentlessRootScope = "not_parentless_root_scope";
 
     private static async Task<HistoryByteZeroRootCandidate?>
         GetHistoryByteZeroRootCandidateCoreAsync(
@@ -3378,7 +3430,7 @@ public sealed partial class TelemetryRepository
         {
             return Result(
                 HistoryByteZeroRootAssessmentKind.NotApplicable,
-                "not_parentless_root_scope");
+                NotParentlessRootScope);
         }
 
         var emptyAnchor = activePrefix && historyState is "pending" or "paused" or "complete"
@@ -3758,7 +3810,7 @@ public sealed partial class TelemetryRepository
     public async Task UpsertSourceDiagnosticAsync(SourceDiagnostic diagnostic, CancellationToken cancellationToken = default)
     {
         await using var connection = await OpenAsync(cancellationToken);
-        await UpsertSourceDiagnosticAsync(connection, diagnostic, cancellationToken);
+        await UpsertSourceDiagnosticAsync(connection, transaction: null, diagnostic, cancellationToken);
     }
 
     internal async Task UpsertRuntimeSourceDiagnosticAsync(
@@ -3776,15 +3828,22 @@ public sealed partial class TelemetryRepository
         await using var connection = new SqliteConnection(options.ToString());
         await connection.OpenAsync(cancellationToken);
         await SqliteSession.ConfigureAsync(connection, cancellationToken);
-        await UpsertSourceDiagnosticAsync(connection, diagnostic, cancellationToken);
+        await using (var settings = connection.CreateCommand())
+        {
+            settings.CommandText = $"PRAGMA synchronous=FULL; PRAGMA wal_autocheckpoint={WalAutoCheckpointPages};";
+            await settings.ExecuteNonQueryAsync(cancellationToken);
+        }
+        await UpsertSourceDiagnosticAsync(connection, transaction: null, diagnostic, cancellationToken);
     }
 
     private static async Task UpsertSourceDiagnosticAsync(
         SqliteConnection connection,
+        SqliteTransaction? transaction,
         SourceDiagnostic diagnostic,
         CancellationToken cancellationToken)
     {
         await using var command = connection.CreateCommand();
+        command.Transaction = transaction;
         command.CommandText =
             """
             INSERT INTO source_diagnostics (
@@ -5529,9 +5588,14 @@ public sealed partial class TelemetryRepository
             // CTEs over a large local ledger. SQLite otherwise spills their
             // transient B-trees to the Windows temp directory, turning a
             // read-only dashboard refresh into sustained disk writes.
+            //
+            // The ledger flushes every commit: booked usage survives a power
+            // cut. A pooled connection keeps its last setting, so every open
+            // sets it, and nothing else in this class may lower it.
             await using var command = connection.CreateCommand();
             command.CommandText =
-                $"PRAGMA temp_store=MEMORY; PRAGMA wal_autocheckpoint={WalAutoCheckpointPages}; PRAGMA mmap_size=2147483648;";
+                "PRAGMA temp_store=MEMORY; PRAGMA synchronous=FULL; "
+                + $"PRAGMA wal_autocheckpoint={WalAutoCheckpointPages}; PRAGMA mmap_size=2147483648;";
             await command.ExecuteNonQueryAsync(cancellationToken);
             return connection;
         }

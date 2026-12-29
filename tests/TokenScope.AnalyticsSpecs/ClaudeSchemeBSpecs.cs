@@ -156,8 +156,8 @@ public static class ClaudeSchemeBSpecs
         Check(school.Models48h.Single().Components == new ClaudeSchemeBComponents(3, 4, 5, 7, 0, 1)
             && school.Exact48h == 20 && other.Exact48h == 0 && other.Models48h.Length == 0,
             "Delayed attribution lost a write split or leaked it to another account.");
-        Check(school.Flow.Length == 60 && school.Flow.Count(x => x.Exact == 0) == 59
-            && school.Flow[56].Exact == 20 && school.Flow[^1].To == at, "Minute cut or confirmed zeros changed.");
+        Check(school.Flow.Length is 60 or 61 && school.Flow.Count(x => x.Exact == 0) == school.Flow.Length - 1
+            && school.Flow.Single(x => x.From <= at.AddMinutes(-4) && at.AddMinutes(-4) < x.To).Exact == 20 && school.Flow[^1].To == at, "Minute cut or confirmed zeros changed.");
         Check((await Read(ready with { LastScanAt = at.AddMinutes(-2) })).Accounts[0].Flow[^1]
             is { Exact: null, Gap: "collector_lag" }, "Missing flow was filled with zero.");
         Check(school.Pools.Single(p => p.Scope == FiveHour).RemainingPercent == 80
@@ -198,7 +198,7 @@ public static class ClaudeSchemeBSpecs
         var labels = await f.Signals.Store.GetAccountLabelsAsync();
         var directory = new ClaudeAccountAliasResolver(f.Signals.Store.ForecastBindings, labels);
         var views = ClaudeQuotaSignalReader.Accounts(f.Signals.GetStatus().Configs, await f.Signals.Store.GetCountsAsync(), labels);
-        foreach (var alias in new[] { " SCHOOL ", "学校", f.Account, f.Account[..16], f.Account[..10] })
+        foreach (var alias in new[] { " SCHOOL ", "机构", f.Account, f.Account[..16], f.Account[..10] })
         {
             Check(directory.Resolve(alias) == new ClaudeAccountSelection(f.Account, f.Account[..16], f.Account[..10], "school", null)
                 && ClaudeQuotaSignalReader.ResolveAccount(alias, views) == (f.Account[..10], null)

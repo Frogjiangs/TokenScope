@@ -397,7 +397,9 @@ internal static class AntigravityObservationSpecs
             && weekly.ResetsAt == at.AddDays(6) && weekly.ObservedAt == at.AddMinutes(-1)
             && now.Single(w => w.WindowKind == "5h").RemainingPercent == 100,
             "Live Gemini ID must beat old labels and the separate Claude/GPT pool.");
-        Expect((await Read(at.AddMinutes(18))).Length == 0, "Stale history was reused as live quota.");
+        Expect((await Read(at.AddMinutes(18))).SequenceEqual(now), "A reading that has only become old lost its worth, its percentage or its time.");
+        Expect((await Read(at.AddHours(4))).Single().WindowKind == "weekly" && (await Read(at.AddDays(6))).Length == 0,
+            "A reading was used after its round.");
         await Cache(home, at, Window("not-gemini", "Weekly", 10080, 4, at.AddDays(1)));
         await worker.PollAsync(default);
         Expect((await Read(at.AddSeconds(1))).Length == 0, "Unidentified Weekly must not be assigned to Gemini.");

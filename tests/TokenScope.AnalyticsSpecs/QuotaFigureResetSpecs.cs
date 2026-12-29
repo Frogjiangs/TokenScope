@@ -53,9 +53,14 @@ internal static class QuotaFigureResetSpecs
         Check(before == "claude.school.5h=29:current claude.school.7d=60:current", "Before the reset: " + before);
         Check(page.Account("claude.school.5h") == A.Key, "The list does not say whose it is by the name of the ledger.");
         // The new reset time waits for the next reading. Until then the old number is what was left last.
-        var again = T0.AddMinutes(10).AddHours(5);
-        await world.EventAsync("one", T0.AddMinutes(10), "five_hour", 1, again);
-        var waits = await page.AtAsync(T0.AddMinutes(10));
+        var at = T0.AddMinutes(10);
+        var again = at.AddHours(5);
+        await world.EventAsync("one", at, "five_hour", 1, again);
+        await world.ResolveAsync(at.AddSeconds(-61));
+        Check(world.Shown(A, ClaudeQuotaScopes.FiveHour) is { Held: null }, "A reading 61 seconds ahead put the old one in doubt.");
+        await world.ResolveAsync(at.AddSeconds(-30));
+        Check(world.Shown(A, ClaudeQuotaScopes.FiveHour)?.Held?.ObservedAt == at, "A reading 30 seconds ahead was missing from the waiting list.");
+        var waits = await page.AtAsync(at);
         Check(waits == "claude.school.5h=29:last claude.school.7d=60:current", "While the new reading waits: " + waits);
         await world.FileAsync("t3:one", A, T0.AddMinutes(11), new(new(1.4, again), new(40.2, WeekA)));
         var after = await page.AtAsync(T0.AddMinutes(11));

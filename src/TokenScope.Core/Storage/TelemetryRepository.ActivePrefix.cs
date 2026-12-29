@@ -16,6 +16,7 @@ public sealed partial class TelemetryRepository
     // Null keeps every active-lane proof a whole-prefix proof.
     internal VerifiedPrefixCache? ActiveVerifiedPrefixes { get; set; }
     private ActiveHistoryManifest _activeManifest = ActiveHistoryManifest.Empty;
+    private int _activeLineLimit;
     internal ActiveHistoryManifest ActiveManifest => Volatile.Read(ref _activeManifest);
 
     internal void NotifyActiveSource(string path)
@@ -47,7 +48,10 @@ public sealed partial class TelemetryRepository
     internal async Task RestoreActiveSourcesAsync(ActiveHistoryLane lane,
         HistoryBackfillOptions options, CancellationToken token)
     {
+        // Every turn of an active lane comes through here before it reads with these options.
+        Volatile.Write(ref _activeLineLimit, Math.Min(options.MaxLineBytes, 16 * 1024 * 1024));
         if (lane.Restored) return;
+        await FlushSourceProgressAsync(token);
         await using var connection = await OpenAsync(token);
         await using var command = connection.CreateCommand();
         command.CommandText = """
@@ -172,12 +176,14 @@ public sealed partial class TelemetryRepository
         await using var connection = await OpenAsync(token);
         ActiveWriteConnectionOpened?.Invoke(connection);
         await using var transaction = connection.BeginTransaction(deferred: false);
+        await WaitForProgressAnnouncementAsync(token);
         if (await ReadSourceContinuityMarkerAsync(connection, transaction, scope, path, token) != expected
             || await ReadSourceContinuityMarkerAsync(connection, transaction, scope + "-invalidated", path, token) is not null)
             return;
+        await StoreWaitingPositionsAsync(connection, transaction, path, token);
         await UpsertSourceContinuityMarkerCoreAsync(connection, transaction,
             new(scope + "-invalidated", path, offset, expected?.Fingerprint ?? "missing", DateTimeOffset.UtcNow), token);
-        await transaction.CommitAsync(token);
+        await CommitWithPositionAsync(() => transaction.CommitAsync(token), null, path);
         MarkHistoryCommitted(false);
     }
 
@@ -202,7 +208,8 @@ public sealed partial class TelemetryRepository
             throw new HistoryCandidateChangedException();
     }
 
-    private static async Task VerifyActiveIdentityAsync(SqliteConnection connection,
+    /// <summary>Returns the identity row as it is; the caller stores the new one with its position.</summary>
+    private async Task<SourceContinuityMarker?> VerifyActiveIdentityAsync(SqliteConnection connection,
         SqliteTransaction transaction, SourceContinuityMarker marker, SourceContinuityMarker? expected, string identity,
         CancellationToken token)
     {
@@ -213,8 +220,7 @@ public sealed partial class TelemetryRepository
         var old = await ReadSourceContinuityMarkerAsync(connection, transaction, scope, marker.SourcePath, token);
         if (old is not null && (old.Fingerprint != identity || expected is null || expected.ByteOffset < old.ByteOffset))
             throw new InvalidDataException("invalidated");
-        await UpsertSourceContinuityMarkerCoreAsync(connection, transaction,
-            marker with { Scope = scope, Fingerprint = identity }, token);
+        return old;
     }
 
     internal async Task<(int Exact, long Length)> PublishActiveHistoryAsync(
@@ -222,20 +228,23 @@ public sealed partial class TelemetryRepository
         HistoryByteZeroRootCandidate? candidate, HistoryBackfillCheckpoint checkpoint,
         SourceContinuityMarker marker, ActivePrefixRead source, IReadOnlyList<TokenSampleBatchItem> samples,
         IReadOnlyList<HistoryTokenFingerprint> fingerprints, IReadOnlyList<CodexServiceTierEvent> tiers,
-        SessionSnapshot? session, bool discardingOversizedLine, CancellationToken token)
+        SessionSnapshot? session, bool discardingOversizedLine, bool isFork, CancellationToken token)
     {
         var verify = await source.VerifyAsync(marker.ByteOffset, marker.Fingerprint, discardingOversizedLine, token);
         await using var connection = await OpenAsync(token);
         ActiveWriteConnectionOpened?.Invoke(connection);
         await EnsureServiceTierSchemaAsync(connection, token);
         await using var transaction = connection.BeginTransaction(deferred: false);
+        await WaitForProgressAnnouncementAsync(token);
         var path = marker.SourcePath;
         await VerifyActiveSourceAsync(connection, transaction, path, candidate is not null, token);
         if (await ReadHistoryCheckpointAsync(connection, transaction, path, token) != expected
             || await ReadSourceContinuityMarkerAsync(connection, transaction, marker.Scope, path, token) != expectedMarker)
             throw new HistoryCandidateChangedException();
+        var knownIdentity = await VerifyActiveIdentityAsync(connection, transaction, marker, expectedMarker, source.Identity, token);
         if (candidate is not null)
         {
+            await StoreWaitingPositionsAsync(connection, transaction, path, token);
             var current = (await AssessHistoryByteZeroRootCoreAsync(connection, transaction, path,
                 token, activePrefix: true)).Candidate;
             if (current is null || current.SessionId != candidate.SessionId
@@ -244,7 +253,6 @@ public sealed partial class TelemetryRepository
                     && current.CollectorContinuityFingerprint != candidate.CollectorContinuityFingerprint)
                 throw new HistoryCandidateChangedException();
         }
-        await VerifyActiveIdentityAsync(connection, transaction, marker, expectedMarker, source.Identity, token);
         var inserted = await InsertActiveSamplesOnlyAsync(connection, transaction, path, samples, token);
         if (fingerprints.Count > 0)
         {
@@ -256,7 +264,20 @@ public sealed partial class TelemetryRepository
         var tierChanges = await InsertActiveContextsAsync(connection, transaction, tiers, token);
         if (session is not null && session.LastEventAt != inserted.SkippedAt)
             await UpsertSessionCoreAsync(connection, transaction, session, false, token);
-        await UpsertSourceContinuityMarkerCoreAsync(connection, transaction, marker, token);
+        var identity = marker with { Scope = marker.Scope + "-active-identity", Fingerprint = source.Identity };
+        // A baseline waiting for promotion is found by comparing stored positions. And the sweep notes each long line
+        // it skips, so it must not come across one that this lane has passed: a step this short cannot hold one.
+        // A fork must reconstruct its own matcher before it can replay another line.
+        // Keep its checkpoint with the fingerprints needed for that reconstruction.
+        var positionWaits = candidate is null && inserted.Pending == 0 && knownIdentity is not null
+            && !(isFork && fingerprints.Count > 0)
+            && MayWait(expected, checkpoint) && MayWait(expectedMarker, marker)
+            && checkpoint.ByteOffset - expected!.ByteOffset <= Volatile.Read(ref _activeLineLimit);
+        if (!positionWaits)
+        {
+            await UpsertSourceContinuityMarkerCoreAsync(connection, transaction, identity, token);
+            await UpsertSourceContinuityMarkerCoreAsync(connection, transaction, marker, token);
+        }
         var finalLength = verify();
         if (finalLength > checkpoint.FileLength)
             checkpoint = checkpoint with
@@ -265,13 +286,17 @@ public sealed partial class TelemetryRepository
                 PendingReason = checkpoint.PendingReason is "oversized_line" or SharedJsonlReader.OversizedNonTokenLineReason
                     ? checkpoint.PendingReason : candidate is null ? "budget_paused" : "collector_pending"
             };
-        await UpsertHistoryBackfillCheckpointCoreAsync(connection, transaction,
-            checkpoint with { ExactSamples = checkpoint.ExactSamples - inserted.Pending }, token);
+        checkpoint = checkpoint with { ExactSamples = checkpoint.ExactSamples - inserted.Pending };
+        if (!positionWaits) await UpsertHistoryBackfillCheckpointCoreAsync(connection, transaction, checkpoint, token);
         bool usageChanged = inserted.Changed > 0 || tierChanges && tiers.Any(t => t.Model is not null);
         var owner = samples.Count > 0 ? samples[0].Sample.SessionId : tiers.FirstOrDefault()?.SessionId;
         if (owner is not null && (samples.Any(s => s.Sample.SessionId != owner) || tiers.Any(t => t.SessionId != owner)))
             owner = null;
-        await CommitOverviewAsync(transaction, usageChanged, token, owner);
+        await CommitWithPositionAsync(() => CommitOverviewAsync(transaction, usageChanged, token, owner),
+            candidate is null ? SourceProgressBuffer.History : null, path, positionWaits
+                ? [(SourceProgressBuffer.Position, expected!, checkpoint with { NextTokenOrdinal = StoredNextTokenOrdinal(checkpoint) }),
+                    (marker.Scope, expectedMarker!, marker), (identity.Scope, knownIdentity!, identity)]
+                : []);
         MarkHistoryCommitted(inserted.Changed > 0 || tierChanges);
         if (session is not null && session.LastEventAt != inserted.SkippedAt) MarkRunwayFilterCommitted();
         return (inserted.Exact, finalLength);

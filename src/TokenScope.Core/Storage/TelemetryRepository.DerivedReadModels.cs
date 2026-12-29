@@ -413,11 +413,14 @@ public sealed partial class TelemetryRepository
         CancellationToken cancellationToken = default)
     {
         Task refreshTask;
+        Task progressWriter;
         lock (_derivedReadModelRefreshSync)
         {
             _derivedReadModelRefreshStopped = true;
+            SourceProgressDelay = TimeSpan.Zero;
             _derivedReadModelRefreshStop.Cancel();
             refreshTask = _derivedReadModelRefreshTask;
+            progressWriter = _progressWriteTask;
         }
 
         try
@@ -429,6 +432,9 @@ public sealed partial class TelemetryRepository
                   && !cancellationToken.IsCancellationRequested)
         {
         }
+
+        // The last call of an orderly stop, after every reader of the rollouts.
+        await StopSourceProgressAsync(progressWriter, cancellationToken);
     }
 
     private async Task RefreshDerivedReadModelInBackgroundAsync(

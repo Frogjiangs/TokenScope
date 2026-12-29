@@ -877,7 +877,9 @@ test("two disjoint offline claims remove every B reading from both disk and memo
   seed.close();
   const p = await open("codex", B), lastTwo = part(1, 2, B);
   await receiveHistory(p, advance(minute), { ...lastTwo, points: b.points });
-  assert.deepEqual(plotted(p), [32, 33]);
+  assert.deepEqual(plotted(p), [31, 32, 33]);
+  assert.equal(p.state.quotaHistoryPlot[0].unverifiedAccount, true);
+  assert.equal(p.state.quotaHistoryPlot[1].source.breakBefore, true);
   await p.live(new Error("offline"));
   await receiveHistory(p, advance(minute), part(0, 0, A), lastTwo);
   await receiveHistory(p, advance(minute), part(1, 2, A));

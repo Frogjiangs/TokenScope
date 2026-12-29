@@ -691,9 +691,10 @@ public static class QuotaAccuracySpecs
                 "codex",
                 null,
                 now.AddSeconds(-3),
+                // More than the other source has a moment later, which no use explains.
                 Window(
                     "primary",
-                    10,
+                    90,
                     300,
                     now.AddHours(1),
                     "low-frequency-source",

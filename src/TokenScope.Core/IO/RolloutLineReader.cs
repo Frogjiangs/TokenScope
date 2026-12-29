@@ -78,6 +78,7 @@ public sealed class RolloutLineReader : IAsyncDisposable, IDisposable
     private long _position;
     private long _lineStart;
     private bool _eof;
+    private bool _reachedStreamEof;
     private bool _disposed;
     private bool _skipCompressedPrefix;
 
@@ -123,6 +124,17 @@ public sealed class RolloutLineReader : IAsyncDisposable, IDisposable
 
     /// <summary>Plain .jsonl only: decoded bytes after <see cref="Offset"/> that have no newline yet.</summary>
     public long IncompleteTailBytes { get; private set; }
+
+    /// <summary>
+    /// The unterminated tail holds only zero bytes: a write the PC lost power in. Windows had given the file its length,
+    /// but its text never reached the disk, so there is nothing to read.
+    /// </summary>
+    internal bool IncompleteTailIsBlank =>
+        IncompleteTailBytes > 0 && !_discarding && _line.AsSpan(0, _lineLength).IndexOfAnyExcept((byte)0) < 0;
+
+    internal bool HasIncompleteOversizedTail => _discarding;
+
+    internal string? IncompleteOversizedRecordType => _discardRecordType;
 
     /// <summary>
     /// Plain .jsonl only: the on-disk generation of the file, taken from the handle this reader
@@ -217,11 +229,29 @@ public sealed class RolloutLineReader : IAsyncDisposable, IDisposable
 
             _chunkStart = 0;
             var available = _options.EndOffset - _position;
-            _chunkEnd = available <= 0 ? 0 : await _stream.ReadAsync(
-                _chunk.AsMemory(0, (int)Math.Min(_chunk.Length, available)), cancellationToken);
-            if (_chunkEnd == 0)
+            if (available <= 0)
             {
+                _chunkEnd = 0;
                 _eof = true;
+                if (IsCompressed
+                    && _options.CompressedFinalLineIsComplete
+                    && (_lineLength > 0 || _discarding))
+                {
+                    _reachedStreamEof = await _stream.ReadAsync(
+                        _chunk.AsMemory(0, 1),
+                        cancellationToken) == 0;
+                }
+            }
+            else
+            {
+                _chunkEnd = await _stream.ReadAsync(
+                    _chunk.AsMemory(0, (int)Math.Min(_chunk.Length, available)),
+                    cancellationToken);
+                if (_chunkEnd == 0)
+                {
+                    _eof = true;
+                    _reachedStreamEof = true;
+                }
             }
         }
     }
@@ -369,7 +399,7 @@ public sealed class RolloutLineReader : IAsyncDisposable, IDisposable
             return null;
         }
 
-        if (IsCompressed && _options.CompressedFinalLineIsComplete)
+        if (IsCompressed && _options.CompressedFinalLineIsComplete && _reachedStreamEof)
         {
             var line = CompleteLine(_position, terminated: false);
             if (line is not null)
@@ -381,7 +411,8 @@ public sealed class RolloutLineReader : IAsyncDisposable, IDisposable
             return null;
         }
 
-        // A plain rollout may still be written: keep the resume point at the line start.
+        // A plain rollout or a mid-line EndOffset slice may end without LF:
+        // keep the resume point at the line start.
         IncompleteTailBytes = _position - _lineStart;
         return null;
     }

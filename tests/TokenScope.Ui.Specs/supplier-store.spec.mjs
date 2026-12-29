@@ -564,7 +564,7 @@ test("the last reading belongs to the limit, whatever end the next packet names,
   store.dispose();
 });
 
-test("T12: expiry boundary, three failures, and null expiry withdraw only current balances", async () => {
+test("T12: expiry and three failures withdraw current balances, a fresh reading with null expiry restores them", async () => {
   const { store, advance, pending, send } = scenario();
   await send(reqBoot, { validUntil: stamp(anchor + 1000) });
   const entry = () => item(store, bootstrap, "openai", "pool:primary", "now");
@@ -590,8 +590,8 @@ test("T12: expiry boundary, three failures, and null expiry withdraw only curren
   }
   assert.equal(item(store, bootstrap, "openai", "hist:primary", "1d").value.points.length, 2);
   await send(reqBoot, { snapshotSeq: 3, validUntil: null });
-  assert.equal(entry().withdrawalReason, "no_valid_until");
-  assert.equal(entry().value.remainingPercent, null);
+  assert.equal(entry().withdrawalReason, undefined);
+  assert.equal(entry().value.remainingPercent, 68);
   assert.equal((createGlanceShell(null).ring({ state: "withdrawn", remainingPercent: 68 })).includes("stroke-dasharray"), false);
   store.dispose();
 });
@@ -887,6 +887,39 @@ test("selecting the 1-day chart before a blank restart leaves the complete copy 
   tab.store.dispose();
   assert.equal(writes, 1);
   assert.equal(text, whole);
+});
+
+for (const complete of [false, true]) test("a day read before the first overview" + (complete ? ", then a complete one," : "")
+    + " leaves the complete copy as it was through a blank restart", async () => {
+  let text = null, writes = 0;
+  const storage = { getItem: () => text, setItem(_, value) { ++writes; text = value; } };
+  const first = scenario({ storage });
+  await first.send(reqBoot);
+  await first.send(scheme, { snapshotSeq: 2 });
+  await first.send(observations, { snapshotSeq: 3 });
+  first.store.dispose();
+  const whole = text, tab = scenario({ storage });
+  const day = wirePacket(history + "?days=1&view=overview&tz=UTC", { snapshotSeq: 4, at: anchor + 60000 });
+  tab.store.retainDay("Etc/UTC", day.quotaHistory, new Map(), () => false, () => undefined, day, false);
+  if (complete) await tab.send(reqBoot, { snapshotSeq: 5, at: anchor + 60000 });
+  await blankOverview(tab);
+  tab.store.save();
+  tab.store.dispose();
+  assert.equal(writes, 1);
+  assert.equal(text, whole);
+});
+
+test("B9: null validUntil keeps live pool and bottleneck balances instead of withdrawing with no_valid_until", async () => {
+  const { store, send } = scenario();
+  await send(reqBoot, { snapshotSeq: 1, validUntil: null });
+  await send(scheme, { snapshotSeq: 2, validUntil: null });
+  const pool = item(store, bootstrap, "openai", "pool:primary", "now");
+  assert.equal(pool.withdrawalReason, undefined);
+  assert.equal(pool.value.remainingPercent, 68);
+  const claudeUsage = item(store, scheme, "anthropic", "usage", "48h");
+  assert.equal(claudeUsage.withdrawalReason, undefined);
+  assert.equal(claudeUsage.value.bottlenecks[0].remainingPercent, 68);
+  store.dispose();
 });
 
 test("a blank new boot cannot give an old tab priority over the last reading of the previous boot", async () => {

@@ -38,7 +38,13 @@ let generation = {}, schemeMode = {}, settings = {}, origin, server, profile, ch
 let seq = 0, rectShift = 0, whiteFrames = 0, bleed = 0, cold = null;
 const measurements = {}, tokens = {}, screenshots = [];
 let rejected = {};
-const sha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8", windowsHide: true }).trim();
+const sha = (() => {
+  try {
+    return execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8", windowsHide: true, stdio: "pipe" }).trim();
+  } catch {
+    return "cluster";
+  }
+})();
 const arg = process.argv.indexOf("--out");
 const output = path.resolve(arg < 0 ? path.join(repo, "../../evidence/v2/switch-perf", sha) : process.argv[arg + 1]);
 
@@ -562,28 +568,47 @@ async function keys(key) {
 async function verifyScroll() {
   await viewport(1440, 900);
   await select("openai");
-  const fold = await evaluate(() => document.querySelector("#realtime").getBoundingClientRect().bottom + scrollY);
   const cycle = ["overview", "anthropic", "google", "openai"];
-  let sharedMaxScroll = Infinity;
+  let sharedMaxScroll = Infinity, sharedFold = Infinity;
   for (const name of cycle) {
     await select(name);
     await doubleFrame();
-    sharedMaxScroll = Math.min(sharedMaxScroll, await evaluate(() =>
-      document.scrollingElement.scrollHeight - document.scrollingElement.clientHeight));
+    const metrics = await evaluate(view => {
+      const root = document.querySelector(view === "overview" ? "#overview-dashboard"
+        : view === "openai" ? "#dashboard-grid" : "#" + view + "-view");
+      const lower = root?.querySelector(view === "openai" ? "#realtime" : '[data-slot="r2b"]');
+      return {
+        maxScroll: document.scrollingElement.scrollHeight - document.scrollingElement.clientHeight,
+        fold: lower ? lower.getBoundingClientRect().bottom + scrollY : Infinity,
+      };
+    }, name);
+    sharedMaxScroll = Math.min(sharedMaxScroll, metrics.maxScroll);
+    sharedFold = Math.min(sharedFold, metrics.fold);
   }
-  const sharedAboveFold = Math.min(Math.floor(fold) - 1, sharedMaxScroll);
+  const sharedAboveFold = Math.min(Math.floor(sharedFold) - 1, sharedMaxScroll);
   assert.ok(sharedAboveFold >= 120, "all four views must support the 120px probe");
-  for (const y of [0, 120, sharedAboveFold]) {
-    await evaluate(y => scrollTo({ top: y, behavior: "instant" }), y);
-    const reference = (await probe("openai")).slots.map(slot => slot.rect);
-    assert.equal(reference.length, 4);
+  // At top (y = 0), switching stays at top with 0px slot shift across all four views.
+  await evaluate(() => scrollTo({ top: 0, behavior: "instant" }));
+  const topReference = (await probe("openai")).slots.map(slot => slot.rect);
+  assert.equal(topReference.length, 4);
+  for (const name of cycle) {
+    await select(name);
+    const sample = await probe(name);
+    assert.equal(sample.scroll, 0, name + " scroll at 0");
+    assert.deepEqual(sample.slots.map(slot => slot.rect), topReference, name + " rectShift at 0");
+  }
+  // Above the fold (mid-card), switching resets scroll to top (0) so cards never open half-scrolled.
+  for (const y of [120, sharedAboveFold]) {
     for (const name of cycle) {
+      await evaluate(y => scrollTo({ top: y, behavior: "instant" }), y);
+      assert.equal(await evaluate(() => Math.round(scrollY)), y, "pre-switch scroll at " + y + " before " + name);
       await select(name);
       const sample = await probe(name);
-      assert.equal(sample.scroll, y, name + " scroll at " + y);
-      assert.deepEqual(sample.slots.map(slot => slot.rect), reference, name + " rectShift at " + y);
+      assert.equal(sample.scroll, 0, name + " mid-card switch resets scroll from " + y);
+      assert.deepEqual(sample.slots.map(slot => slot.rect), topReference, name + " rectShift after reset from " + y);
     }
   }
+  // Below the fold (deep scroll), switching remembers and restores per-view scroll depth.
   await evaluate(() => scrollTo({ top: 2000, behavior: "instant" }));
   assert.equal((await probe("openai")).scroll, 2000);
   await select("overview");

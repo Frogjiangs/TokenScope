@@ -11,10 +11,12 @@ const fragment = new URLSearchParams(location.hash.replace(/^#/, ""));
 const view = query.get("view") || fragment.get("view") || "full";
 const token = fragment.get("token") || sessionStorage.getItem("tokenscope-token") || "";
 if (token) sessionStorage.setItem("tokenscope-token", token);
-if (location.hash || query.has("token")) {
+const hasAuthFragment = fragment.has("token") || fragment.has("view");
+if (hasAuthFragment || query.has("token")) {
   query.delete("token");
   const cleanQuery = query.toString();
-  history.replaceState(null, "", `${location.pathname}${cleanQuery ? `?${cleanQuery}` : ""}`);
+  const keepHash = hasAuthFragment ? "" : location.hash;
+  history.replaceState(null, "", `${location.pathname}${cleanQuery ? `?${cleanQuery}` : ""}${keepHash}`);
 }
 // Opening a newer instance's address in this tab only changes the fragment,
 // which does not reload the page; adopt its token and start over.
@@ -525,7 +527,7 @@ const layoutPresets = Object.freeze({
       "tools", "content", "diagnostics", "otel",
     ],
     cardSpans: {
-      "speed": 12, "usage-summary": 7, quota: 12, live: 4, runtime: 4, history: 6, processes: 12,
+      "speed": 12, "usage-summary": 7, quota: 12, live: 6, runtime: 6, history: 6, processes: 12,
       sessions: 12, tools: 4, content: 12,
       diagnostics: 12, otel: 12, "advanced-token-flow": 12,
       "runway-analytics": 5, "usage-reports": 12, "quota-history": 6,
@@ -558,10 +560,15 @@ const layoutPresets = Object.freeze({
     },
   },
 });
+// The stock layout until r51: the two cards left a third of their row empty.
+const narrowPairLayout = Object.freeze({
+  cardOrder: layoutPresets.balanced.cardOrder,
+  cardSpans: { ...layoutPresets.balanced.cardSpans, live: 4, runtime: 4 },
+});
 const forecastFirstLayout = Object.freeze({
   cardOrder: ["runway-analytics", "quota", "usage-summary", "usage-reports", "quota-history", "history",
     ...layoutPresets.balanced.cardOrder.slice(6)],
-  cardSpans: { ...layoutPresets.balanced.cardSpans, "runway-analytics": 12, "usage-summary": 12,
+  cardSpans: { ...narrowPairLayout.cardSpans, "runway-analytics": 12, "usage-summary": 12,
     "quota-history": 12, history: 12 },
 });
 const previousBalancedLayout = Object.freeze({
@@ -1244,12 +1251,12 @@ function sessionCoverageLabel(value) {
 
 function sessionSourceScopeLabel(value) {
   const labels = {
-    active: "原始记录正在活动",
+    active: "", // not archived, as every visible task is; whether it runs is the first column's
     archived: "原始记录已归档",
     missing: "原始记录已移出或缺失",
     unknown: "原始记录状态待确认",
   };
-  return labels[String(value || "").toLowerCase()] || labels.unknown;
+  return labels[String(value || "").toLowerCase()] ?? labels.unknown;
 }
 
 function sessionPromptPreview(item) {
@@ -1399,7 +1406,7 @@ function projectTrustLabel(project) {
   const confidence = nonBlank(project?.confidence)?.toLowerCase();
   if (!source || source === "unknown") return "未归属";
   if (confidence === "low" || source === "observed_cwd") {
-    return "工作区 · 低置信度";
+    return "按文件夹推测";
   }
   const sourceLabels = {
     git_worktree: "Git 仓库识别",
@@ -2712,11 +2719,13 @@ function quotaSourceLabel(source) {
   return quotaSourceLabels[source] || "来源未知";
 }
 
-function quotaWindowLabel(name) {
+// A limit is called by its length, as on every other page. Its place in the reply names it only when no length is known.
+function quotaWindowLabel(name, minutes) {
+  if (minutes > 0) return quotaDurationLabel(minutes) + "额度";
   const normalized = String(name || "").toLocaleLowerCase("en-US");
-  if (normalized === "primary") return "主窗口";
-  if (normalized === "secondary") return "次窗口";
-  return nonBlank(name) || "其他窗口";
+  if (normalized === "primary") return "当前额度";
+  if (normalized === "secondary") return "另一份额度";
+  return nonBlank(name) || "其他额度";
 }
 
 function validQuotaTimestamp(value) {
@@ -2803,7 +2812,7 @@ const figureSeen = value => new Date(value).toDateString() === new Date().toDate
   : new Date(value).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
 
 function quotaWindowRow(name, window, fromCache = false, summarized = false) {
-  const label = quotaWindowLabel(name);
+  const label = quotaWindowLabel(name, window?.windowMinutes);
   if (!window) {
     return `
       <div class="quota-window-row missing" data-quota-window="${escapeHtml(name)}">
@@ -2830,7 +2839,7 @@ function quotaWindowRow(name, window, fromCache = false, summarized = false) {
   if (figure) {
     const words = quotaWords(figure, figureSeen);
     return `<div class="quota-window-row ${words.ring === "live" ? "live" : figure.state === "conflict" ? "conflict" : "stale"}" data-quota-window="${escapeHtml(window.windowName)}">
-      <div><strong>${escapeHtml(label)}</strong><small>${escapeHtml(quotaDurationLabel(figure.minutes))}</small></div>
+      <div><strong>${escapeHtml(label)}</strong></div>
       <span>${escapeHtml(words.text)}${words.ring === "live" ? " 剩余" : ""}</span>
       <small>${escapeHtml([words.note, figure.resetsAt && "重置 " + resetLabel(figure.resetsAt), quotaSourceLabel(figure.source),
         words.ring === "live" && "观测 " + figureSeen(figure.readAt)].filter(Boolean).join(" · "))}</small>
@@ -2838,7 +2847,7 @@ function quotaWindowRow(name, window, fromCache = false, summarized = false) {
   }
   return `
     <div class="quota-window-row ${status.className}" data-quota-window="${escapeHtml(window.windowName)}">
-      <div><strong>${escapeHtml(label)}</strong><small>${escapeHtml(quotaDurationLabel(window.windowMinutes))} · ${escapeHtml(status.label)}</small></div>
+      <div><strong>${escapeHtml(label)}</strong><small>${escapeHtml(status.label)}</small></div>
       <span>${remainingPercent == null ? "未知" : over ? "已重置，等新读数" : `${remainingPercent.toFixed(1)}% 剩余`}</span>
       <small>${over ? `重置前余 ${remainingPercent.toFixed(1)}% · ` : ""}${escapeHtml(resetText)} · ${escapeHtml(quotaSourceLabel(window.source))} · 观测 ${escapeHtml(quotaObservedLabel(window))} · 抓取 ${escapeHtml(quotaFetchedLabel(window.fetchedAt))}</small>
     </div>`;
@@ -2932,7 +2941,7 @@ function renderUsageCapacityEstimate() {
     if (key === "quota-delta" && figure) {
       label = "本周期已用";
       value = used100.text;
-      detail = [quotaDurationLabel(figure.minutes) + "周期", used100.note || used100.ring === "live" && figureSeen(figure.readAt) + " 读数"].filter(Boolean).join(" · ");
+      detail = [quotaDurationLabel(figure.minutes) + "额度", used100.note || used100.ring === "live" && figureSeen(figure.readAt) + " 读数"].filter(Boolean).join(" · ");
       prior = used100.ring !== "live";
     }
     const tile = metric(key);
@@ -2980,13 +2989,13 @@ function renderUsageCapacityEstimate() {
   const completedCycles = (completed, remark, missing, why, prior = false) => {
     const hasHistory = completed?.cycles > 0 && Number.isFinite(completed.medianTokens);
     present("capacity", "近期满额用量", hasHistory ? formatCapacityTokens(completed.medianTokens) : missing,
-      hasHistory ? "近 " + completed.cycles + " 个触顶周期 · " + (remark || "入账中位数") : why, prior);
+      hasHistory ? "最近 " + completed.cycles + " 次用满一轮" + (remark ? " · " + remark : "，取中间值") : why, prior);
   };
   const failure = state.usageCapacityError ? "更新失败" : "";
   // An answer about this account that names no completed cycle is not the same as no answer yet.
   const currentUsage = (win, periodUsed, count, completed, answered) => {
     const shown = keepShownCycle(win, periodUsed, count, completed);
-    const period = shown.windowMinutes ? quotaDurationLabel(shown.windowMinutes) + "周期" : "官方周期";
+    const period = shown.windowMinutes ? quotaDurationLabel(shown.windowMinutes) + "额度" : "官方额度";
     const samples = shown.count > 0 ? " · " + formatInteger(shown.count) + " 个读数" : "";
     present("quota-delta", "本周期已用", shown.usedPercent.toFixed(1) + "%", period + samples);
     if (answered) completedCycles(shown.completed, "", "暂无", "暂无同户触顶记录");
@@ -3313,7 +3322,7 @@ function renderSpeed() {
     const width = chart.getBoundingClientRect?.().width || 900;
     const markup = chartTimeAxisMarkup(chartTimeTicks(geometry.start, geometry.end,
       width / (hours > 24 ? 70 : 86)));
-    if (xAxis.innerHTML !== markup) xAxis.innerHTML = markup;
+    if (xAxis.innerHTML !== markup && !globalThis.__tsI18n?.sameMarkup(xAxis, markup)) xAxis.innerHTML = markup;
   }
   setChartText($("#speed-meta"), state.speedError
     ? `${rangeLabel} · 刷新失败：${state.speedError}${snapshot ? " · 保留上次有效记录" : ""}`
@@ -3759,7 +3768,7 @@ function renderSessionCatalogControls(sessions) {
     title: "任务名称",
     project: "项目",
     model: "模型",
-    tokens: "真实监测增量",
+    tokens: "Token 用量",
     context: "上下文占用",
     lastEventAt: "最近活动",
     coverage: "数据完整性",
@@ -3866,7 +3875,7 @@ function renderSessions(sessions) {
         </small>
         ${repositoryLine}${worktreeLine}${canonicalLine}
       </td>
-      <td>${escapeHtml(item.model || "未知")}</td>
+      <td class="session-model">${escapeHtml(item.model || "未知")}</td>
       <td class="${exactDelta == null ? "not-covered" : "exact-delta"}">${escapeHtml(exactDeltaLabel)}</td>
       <td class="context-cell">${Number.isFinite(context) ? `${context.toFixed(0)}%` : "未知"}
         <div class="context-bar ${contextClass}"><i style="width:${Math.min(Math.max(context || 0, 0), 100)}%"></i></div>
@@ -3874,7 +3883,7 @@ function renderSessions(sessions) {
       <td>${formatRelative(item.lastEventAt)}</td>
       <td class="session-coverage-cell">
         <span class="source-badge ${item.coverage === "live_exact" || item.coverage === "full" ? "exact" : "partial"}">${escapeHtml(sessionCoverageLabel(item.coverage))}</span>
-        <small>${escapeHtml(sourceScopeLabel)}</small>
+        ${sourceScopeLabel ? `<small>${escapeHtml(sourceScopeLabel)}</small>` : ""}
       </td>
     </tr>`;
   }).join("");
@@ -4029,7 +4038,7 @@ function renderUsageAnalytics() {
     const dimensionExplanation = state.usageTab === "projects"
       ? "“项目”是任务实际工作的文件夹或 Git 仓库，不是任务名称"
       : "“模型”是该任务记录到的 Codex 模型标识";
-    note.textContent = `${stalePrefix}${dimensionExplanation}。${dataRangeLabel}真实监测增量按任务${
+    note.textContent = `${stalePrefix}${dimensionExplanation}。${dataRangeLabel} Token 用量按任务${
       state.usageTab === "projects" ? "项目" : "模型"
     }归因；子代理和分支活动的 Token 已归入所属任务；${
       data.lifetime ? "按全部历史精确 Token 排序；" : ""
@@ -4099,11 +4108,11 @@ function renderUsageAnalytics() {
         <div class="rank-row usage-rank-row${isTechnicalSummary ? " technical-summary" : ""}">
           <div class="usage-rank-title">
             <strong title="${escapeHtml(labelTooltip)}">${escapeHtml(label)}</strong>
-            <small>真实监测增量 · ${formatRelative(item.lastEventAt)}</small>
+            <small>Token 用量 · ${formatRelative(item.lastEventAt)}</small>
           </div>
           <span><b class="${hasExactDelta ? "exact-delta" : "not-covered"}">${
             hasExactDelta ? `${formatTokens(item.periodExactDeltaTokens)} Token` : "未覆盖"
-          }</b><small>${dataRangeLabel}真实监测增量 · ${attributionCounts}${
+          }</b><small>${dataRangeLabel} Token 用量 · ${attributionCounts}${
             item.activeSessionCount ? ` · ${integer.format(item.activeSessionCount)} 个活动任务` : ""
           }</small></span>
           <div class="rank-track"><i style="width:${score / max * 100}%"></i></div>
@@ -4344,14 +4353,48 @@ function renderChartValueAxis(container, scale, labels, {
     return `<span data-tick="${index}" style="top:${(y / height * 100).toFixed(3)}%">`
       + `${escapeHtml(labels[index] ?? "")}</span>`;
   }).join("");
-  if (container.innerHTML !== markup) container.innerHTML = markup;
+  if (container.innerHTML !== markup && !globalThis.__tsI18n?.sameMarkup(container, markup)) container.innerHTML = markup;
 }
 
 function setPlotReadout(readout, selected) {
-  // Only a collapsed caption shares the reading's slot. An explanation
-  // opened by the user stays available while checking individual points.
+  // Only a collapsed caption shares the reading's slot. Keep it in the DOM
+  // and focusable (without hidden or visibility:hidden) so hovering a chart
+  // never drops keyboard focus from its <summary>.
   const caption = readout.previousElementSibling;
-  if (caption) caption.hidden = selected && !caption.open;
+  const hideCaption = Boolean(caption && selected && !caption.open);
+  if (caption) {
+    caption.hidden = false;
+    const box = readout.parentElement;
+    const stacked = Boolean(box?.closest?.("#quota-trend"));
+    if (hideCaption) {
+      if (caption.style) {
+        // #realtime otherwise sets display:none, #quota-trend visibility:hidden.
+        caption.style.display = "block";
+        caption.style.visibility = "visible";
+        caption.style.opacity = "0";
+        caption.style.pointerEvents = "none";
+        if (!stacked) caption.style.gridArea = "1 / 1";
+      }
+      if (!stacked && box?.style) {
+        box.style.display = "grid";
+        box.style.gridTemplateColumns = "minmax(0, 1fr)";
+      }
+      if (!stacked && readout.style) readout.style.gridArea = "1 / 1";
+    } else {
+      if (caption.style) {
+        caption.style.display = "";
+        caption.style.visibility = "";
+        caption.style.opacity = "";
+        caption.style.pointerEvents = "";
+        caption.style.gridArea = "";
+      }
+      if (box?.style) {
+        box.style.display = "";
+        box.style.gridTemplateColumns = "";
+      }
+      if (readout.style) readout.style.gridArea = "";
+    }
+  }
   readout.hidden = !selected;
 }
 
@@ -4366,7 +4409,7 @@ function renderChartGridLines(group, scale, {
     const y = (bottom - (bottom - top) * value / scale.max).toFixed(2);
     return `<line${value === 0 ? ' class="baseline"' : ""} x1="${left}" y1="${y}" x2="${right}" y2="${y}"></line>`;
   }).join("");
-  if (group.innerHTML !== markup) group.innerHTML = markup;
+  if (group.innerHTML !== markup && !globalThis.__tsI18n?.sameMarkup(group, markup)) group.innerHTML = markup;
 }
 
 // Evenly spaced clock ticks aligned to local time; day steps start at local
@@ -4525,7 +4568,7 @@ function renderHistoryAxis(start, end, hours, max, quota = false) {
       { fraction: 1, label: formatHistoryTime(end, true) },
     ]);
   }
-  if (axis.innerHTML !== labels) axis.innerHTML = labels;
+  if (axis.innerHTML !== labels && !globalThis.__tsI18n?.sameMarkup(axis, labels)) axis.innerHTML = labels;
 }
 
 function tokenFlowTimeCoverageState(point) {
@@ -4553,6 +4596,13 @@ function tokenFlowHasRecordedValue(point) {
 function tokenFlowHasPartialValue(point) {
   return tokenFlowHasRecordedValue(point)
     && (tokenFlowBreaksContinuity(point) || ["partial", "pending"].includes(tokenFlowTimeCoverageState(point)));
+}
+
+// The bucket that was still running when the series was read. The server calls it "pending" only while it is empty and
+// "exact" from its first Token on, so it is told by its time. What it has so far is no fall in use.
+function tokenFlowRunningPoint(points, bucketMilliseconds, readAt) {
+  return points.find(point => point.time <= readAt && readAt < point.time + bucketMilliseconds
+    && !tokenFlowBreaksContinuity(point)) ?? null;
 }
 
 function softenedTokenFlowPath(points, precision = 1, tension = 0.18) {
@@ -4909,9 +4959,13 @@ function showHistoryHover(event) {
   const tooltip = $("#history-tooltip");
   const bucketEnd = point.time + plot.bucketMinutes * 60 * 1000;
   const coverageState = tokenFlowTimeCoverageState(point);
+  const running = plot.running === point.time;
+  const span = plot.bucketMinutes === 1 ? "这一分钟" : `这 ${plot.bucketLabel}`;
+  // A curve kept from before is read after its last bucket has ended.
+  const soFar = Date.now() < bucketEnd ? `${span}还没过完，目前` : `读取时${span}还没过完，当时`;
   tooltip.innerHTML = point.hasSamples
     ? `<strong>${escapeHtml(formatHistoryTime(point.time))}–${escapeHtml(formatHistoryTime(bucketEnd, false))}</strong>
-       <b>${formatInteger(point.totalTokens)} Token</b>
+       <b>${running ? soFar + " " : ""}${formatInteger(point.totalTokens)} Token</b>
        <span>输入 ${formatInteger(point.inputTokens)} · 缓存读 ${formatInteger(point.cachedInputTokens)} · 缓存写 ${formatInteger(point.cacheWriteInputTokens)} · 输出 ${formatInteger(point.outputTokens)} · 推理&nbsp;${formatInteger(point.reasoningOutputTokens)}</span>
        ${state.accountingMode === "inclusive" && point.hasEstimatedSamples
     ? `<small>含保守估算 ${formatInteger(point.estimatedTotalTokens)} Token；精确 ${formatInteger(point.exactTotalTokens)} Token</small>`
@@ -4922,7 +4976,7 @@ function showHistoryHover(event) {
          <b>0 Token</b><span>本地精确事件流在此桶未记录 Token 事件。</span>`
       : coverageState === "pending"
         ? `<strong>${escapeHtml(formatHistoryTime(point.time))}–${escapeHtml(formatHistoryTime(bucketEnd, false))}</strong>
-           <b>当前桶未结束</b><span>尚在收集该时段读数。</span>`
+           <b>${soFar}还没有记录</b>`
         : coverageState === "source_gap"
           ? `<strong>${escapeHtml(formatHistoryTime(point.time))}–${escapeHtml(formatHistoryTime(bucketEnd, false))}</strong>
              <b class="gap">来源链在此重建</b><span>检测到基线或重置证据，不能把该桶推算为 0。</span>`
@@ -5082,6 +5136,8 @@ function renderHistory(series) {
     $("#history-axis").innerHTML = "";
     $("#history-values").innerHTML = "";
     chart.querySelector(".history-singletons").innerHTML = "";
+    const runningLayer = chart.querySelector(".history-running");
+    if (runningLayer) runningLayer.innerHTML = "";
     meta.textContent = state.historySeriesError
       ? `${range.bucketMinutes} 分钟/点 · 暂不可用`
       : `${range.bucketMinutes} 分钟/点 · 正在加载`;
@@ -5186,7 +5242,9 @@ function renderHistory(series) {
   const bucketLabel = bucketMinutes >= 60 && bucketMinutes % 60 === 0
     ? `${integer.format(bucketMinutes / 60)} 小时/点`
     : `${integer.format(bucketMinutes)} 分钟/点`;
-  const digestText = [bucketLabel, `${integer.format(observed.length)} 个时间段有记录`,
+  const bucketMilliseconds = bucketMinutes * 60 * 1000;
+  const running = tokenFlowRunningPoint(points, bucketMilliseconds, Date.parse(series.generatedAt));
+  const digestText = [bucketLabel, `${integer.format(observed.length)} 个时间段有记录`, running && "最后一点还没过完",
     missed && `${integer.format(missed)} 段未观测`, gaps && `${integer.format(gaps)} 段有缺口`,
     points.some(tokenFlowHasPartialValue) && "部分覆盖"].filter(Boolean).join(" · ");
   if (digest) setChartText(digest,
@@ -5196,7 +5254,7 @@ function renderHistory(series) {
     + ` · ${integer.format(gapPresentation.noEventCount)} 个无事件桶`
     + ` · ${integer.format(missed)} 个无观测桶`
     + ` · ${integer.format(gaps)} 个来源缺口桶`
-    + (gapPresentation.pendingCount ? ` · ${integer.format(gapPresentation.pendingCount)} 个当前未结束桶` : "")
+    + (running ? " · 最后一点还没过完" : "")
     + (points.some(tokenFlowHasPartialValue) ? " · 部分覆盖的桶仅显示已记录量" : "");
   setChartText(meta, notice || counts);
 
@@ -5255,7 +5313,6 @@ function renderHistory(series) {
   if (!Number.isFinite(end)) end = points.at(-1)?.time ?? fallbackEnd;
   if (start === end) end = start + bucketMinutes * 60 * 1000;
   const basePlotWindow = tokenFlowPlotWindow(points, start, end);
-  const bucketMilliseconds = bucketMinutes * 60 * 1000;
   const trailingUnknown = tokenFlowTrailingUnknown(
     points,
     bucketMilliseconds,
@@ -5324,6 +5381,8 @@ function renderHistory(series) {
     viewHours,
     scale,
     bucketMinutes,
+    bucketLabel: bucketLabel.replace("/点", ""),
+    running: running?.time,
     accountingMode: state.accountingMode,
   };
 
@@ -5341,6 +5400,14 @@ function renderHistory(series) {
     else if (tokenFlowHasRecordedValue(point)) segments.push([point]);
   });
   if (segment.length) segments.push(segment);
+  // The solid curve ends with the last whole bucket. A dashed one leads on to the hollow point.
+  const last = running && segments.findLast(items => items.at(-1).time === running.time);
+  const unfinished = last?.pop();
+  if (last && !last.length) segments.splice(segments.indexOf(last), 1);
+  const runningLayer = chart.querySelector(".history-running");
+  if (runningLayer) runningLayer.innerHTML = !unfinished ? ""
+    : (last.length ? `<path d="${softenedTokenFlowPath([last.at(-1), unfinished])}"></path>` : "")
+      + `<circle cx="${unfinished.x.toFixed(1)}" cy="${unfinished.y.toFixed(1)}" r=".1"></circle>`.repeat(2);
   const linePath = segments
     .map(items => softenedTokenFlowPath(items))
     .join(" ");
@@ -5415,7 +5482,7 @@ function renderContentAnalytics() {
       : null;
   const captureEnabled = captureState === true;
   const refreshButton = $("#content-analytics-refresh");
-  if (refreshButton && refreshButton.textContent !== "刷新中…") {
+  if (refreshButton && (globalThis.__tsI18n?.sourceText(refreshButton) ?? refreshButton.textContent) !== "刷新中…") {
     refreshButton.disabled = !captureEnabled;
   }
   const contentGeneratedAt = usageAnalyticsSnapshotDate(snapshot);
@@ -6043,13 +6110,13 @@ function syncHistoryBackfillAction() {
   button.disabled = state.backfillRequestInFlight || !manualAvailable;
   button.setAttribute("aria-disabled", String(button.disabled));
   if (state.backfillRequestInFlight) {
-    button.textContent = "回填中…";
-    button.title = "正在执行一个有界历史回填批次";
+    button.textContent = "补读中…";
+    button.title = "正在补读一批旧记录";
   } else if (manualAvailable) {
-    button.textContent = "立即回填一批";
-    button.title = "运行一次有界快速回填；不会改写源会话文件";
+    button.textContent = "补读一批旧记录";
+    button.title = "补读一批还没读过的旧记录；不会改写源会话文件";
   } else {
-    button.textContent = "手动回填不可用";
+    button.textContent = "暂时不能补读";
     button.title = "当前宿主未提供历史回填执行器";
   }
 }
@@ -6697,12 +6764,12 @@ function renderOverlay(codex, sessions) {
   $("#overlay-quota").innerHTML = overlayWindows
     .map(([name, window]) => {
       const remainingPercent = quotaRemainingPercent(window);
-      const scope = escapeHtml(quotaWindowLabel(name));
+      const scope = escapeHtml(quotaWindowLabel(name, window?.windowMinutes));
       if (remainingPercent == null) return `<span>${scope} · 余量未知</span>`;
       const status = quotaWindowStatus(window, cached);
       const previous = status.className !== "live";
       const when = escapeHtml(quotaObservedLabel(window));
-      return `<span class="${status.className}">${scope} · ${quotaDurationLabel(window.windowMinutes)}
+      return `<span class="${status.className}">${scope}
         <b>${previous ? "上次剩余" : "剩余"} ${remainingPercent.toFixed(0)}%</b>
         <time>观测 ${when}</time>${previous ? " · " + status.label + "，当前待核" : ""}</span>`;
     })
@@ -6711,7 +6778,7 @@ function renderOverlay(codex, sessions) {
   $("#overlay-quota-detail").textContent = !lead
     ? "尚未收到额度窗口读数"
     : [
-      quotaWindowLabel(lead.windowName),
+      quotaWindowLabel(lead.windowName, lead.windowMinutes),
       quota.sourceLabels.join(" + "),
       lead.resetsAt ? `重置 ${resetLabel(lead.resetsAt)}` : "未报告重置时间",
       `抓取 ${quotaFetchedLabel(lead.fetchedAt)}`,
@@ -7285,7 +7352,7 @@ function installDashboardNavigation() {
   const alert = $("#reading-issues");
   const updateAlert = () => {
     const collector = $(".collector-link");
-    const status = forecastBadge.textContent.split(" · ")[0];
+    const status = (globalThis.__tsI18n?.sourceText(forecastBadge) ?? forecastBadge.textContent).split(" · ")[0];
     const pending = forecast.ariaBusy === "true" || status === "读取中" || status === "刷新中";
     if (pending && !collector.hidden) return;
     const issue = forecastBadge.classList.contains("partial");
@@ -7295,7 +7362,7 @@ function installDashboardNavigation() {
     const failed = status.includes("失败");
     const label = failed ? "容量读取失败" : status;
     alert.classList.toggle("failed", failed);
-    if (alert.textContent !== label || !alert.hasAttribute("aria-label")) {
+    if ((globalThis.__tsI18n?.sourceText(alert) ?? alert.textContent) !== label || !alert.hasAttribute("aria-label")) {
       // On a two-line phone header keep “官方窗口” and “重置时刻” intact.
       const split = label.match(/^(未读到|官读缺|等待|暂无|新窗)(.{2,4})$/u);
       if (split) alert.replaceChildren(split[1], document.createElement("wbr"), split[2]);
@@ -7442,7 +7509,7 @@ function presentationLayout(layout) {
     cardOrder: [...legacyBalancedLayout.cardOrder, "speed"],
     cardSpans: { ...legacyBalancedLayout.cardSpans, speed: 12 },
   };
-  const oldDefaults = [forecastFirstLayout, serverDefaultLayout, previousBalancedLayout, legacyBalancedLayout, normalizedLegacy];
+  const oldDefaults = [narrowPairLayout, forecastFirstLayout, serverDefaultLayout, previousBalancedLayout, legacyBalancedLayout, normalizedLegacy];
   return oldDefaults.some(preset => layoutExactlyMatches(layout, preset))
     ? layoutPresets.balanced
     : layout;
@@ -8495,6 +8562,18 @@ bindHistoryKeys($("#history-chart"), () => state.historyPlot?.points,
   { getSelectedTime: () => state.historySelection?.time, latest: latestReadablePoint });
 bindHistoryKeys($("#quota-history-chart"), () => state.quotaHistoryPlot, showQuotaHistoryPoint, clearQuotaHistoryHover,
   { getSelectedTime: () => state.quotaHistoryHover?.time });
+function bindChartDisclosureFocus(tooltip, clear) {
+  const caption = tooltip?.previousElementSibling;
+  if (!caption) return;
+  caption.querySelector?.("summary")?.addEventListener("focus", () => {
+    if (!tooltip.hidden) clear();
+  });
+  caption.addEventListener("toggle", () => {
+    if (!tooltip.hidden) setPlotReadout(tooltip, true);
+  });
+}
+bindChartDisclosureFocus($("#history-tooltip"), clearHistoryHover);
+bindChartDisclosureFocus($("#quota-history-tooltip"), clearQuotaHistoryHover);
 
 $(".usage-tabs").addEventListener("click", event => {
   const button = event.target.closest("[data-usage-tab]");
@@ -9556,7 +9635,7 @@ function advancedFlowReadingValue(entry) {
   if (entry.state === "source_gap") return "来源缺口 · 不补 0";
   if (entry.state === "unavailable" || !Number.isFinite(entry.value)) return "未观测 · 不补 0";
   if (entry.state === "no_event") return "0 Token · 已确认无事件";
-  if (entry.state === "pending") return `${formatInteger(entry.value)} Token · 当前桶未结束`;
+  if (entry.state === "pending") return `${formatInteger(entry.value)} Token · 这一格还没过完`;
   return `${formatInteger(entry.value)} Token`;
 }
 
@@ -9591,7 +9670,7 @@ function advancedFlowShowPoint(bucket, index) {
       + `<b>${escapeHtml(advancedFlowReadingValue(entry))}</b>`
       + `<em>${escapeHtml(entry.label)}</em></span>`).join("")
     + `<small>每桶 ${escapeHtml(advancedFlowBucketLabel(bucket.duration / 1000))} · 本地时间</small>`;
-  if (tooltip.innerHTML !== markup) tooltip.innerHTML = markup;
+  if (tooltip.innerHTML !== markup && !globalThis.__tsI18n?.sameMarkup(tooltip, markup)) tooltip.innerHTML = markup;
   tooltip.hidden = false;
   // Beside the crosshair, flipped or clamped so it never leaves the plot
   // (the chart frame no longer clips, so overflow would scroll the page).
@@ -9881,7 +9960,7 @@ function renderAdvancedTokenFlow() {
       plotWindow.end,
       plotWidth / (fine ? 104 : plotDuration > 24 * 60 * 60 * 1000 ? 118 : 86),
     ));
-    if (xAxis.innerHTML !== markup) xAxis.innerHTML = markup;
+    if (xAxis.innerHTML !== markup && !globalThis.__tsI18n?.sameMarkup(xAxis, markup)) xAxis.innerHTML = markup;
   }
 
   const coverage = snapshot.coverage || {};
@@ -9931,7 +10010,7 @@ function renderAdvancedTokenFlow() {
         <strong>${formatTokens(item.totalTokens)}</strong>
       </div>`).join("")
     : '<span class="empty-state compact">没有可展示的系列</span>';
-  if (legend.innerHTML !== legendMarkup) legend.innerHTML = legendMarkup;
+  if (legend.innerHTML !== legendMarkup && !globalThis.__tsI18n?.sameMarkup(legend, legendMarkup)) legend.innerHTML = legendMarkup;
   // Keep the bucket the user is reading through a refresh (UX35): the same
   // bucket start is shown again; when it has scrolled out of the window a
   // focused chart moves to the nearest bucket instead of losing the reading.
@@ -10011,7 +10090,7 @@ function syncRunwaySession(refresh = false) {
     ...labels];
   if (state.runwaySessionId && !labels.has(current)) choices.push([current,label(current)]);
   const options = choices.map(([id,text])=>`<option value="${escapeHtml(id)}">${escapeHtml(text)}</option>`).join("");
-  if (picker.innerHTML !== options) {
+  if (picker.innerHTML !== options && !globalThis.__tsI18n?.sameMarkup(picker, options)) {
     picker.innerHTML = options;
   }
   if (picker.value !== state.runwaySessionId) picker.value = state.runwaySessionId;
@@ -10477,10 +10556,10 @@ async function advancedAnalyticsDownloadCsv() {
 }
 
 function quotaHistoryWindowLabel(value) {
-  const normalized = String(value || "").toLowerCase();
-  if (normalized === "primary") return "主窗口";
-  if (normalized === "secondary") return "次窗口";
-  return nonBlank(value) || "其他窗口";
+  // The history names no length. The limit of the same name on the page does.
+  const name = String(value || "").toLowerCase();
+  const window = [...state.shownQuota?.rows ?? []].find(([key]) => String(key).toLowerCase() === name)?.[1];
+  return quotaWindowLabel(value, window?.windowMinutes);
 }
 
 function quotaHistoryRangeSelection() {
@@ -10864,6 +10943,37 @@ function showQuotaHistoryPoint(point) {
   setPlotReadout(tooltip, true);
 }
 
+function showQuotaHistoryGap(before, after, targetX) {
+  state.quotaHistoryHover = null;
+  const crosshair = $("#quota-history-chart .quota-history-crosshair");
+  crosshair?.removeAttribute("hidden");
+  crosshair?.setAttribute("x1", targetX.toFixed(2));
+  crosshair?.setAttribute("x2", targetX.toFixed(2));
+  const marker = $("#quota-history-chart .quota-history-point");
+  if (marker) marker.hidden = true;
+  const tooltip = $("#quota-history-tooltip");
+  if (!tooltip) return;
+  // The cursor lies strictly between these two x positions. Only the time
+  // follows it. The percentages below are the two actual observations.
+  const atTime = Math.round(before.time + (after.time - before.time) * (targetX - before.x) / (after.x - before.x));
+  const spanHours = (after.time - before.time) / 3600000;
+  const spanText = spanHours >= 24
+    ? `${(spanHours / 24).toFixed(1)} 天`
+    : spanHours >= 1
+      ? `${spanHours.toFixed(1)} 小时`
+      : `${Math.max(1, Math.round((after.time - before.time) / 60000))} 分钟`;
+  const beforeRem = Number(before.source.remainingPercent);
+  const afterRem = Number(after.source.remainingPercent);
+  const deltaText = Number.isFinite(beforeRem) && Number.isFinite(afterRem)
+    ? `（剩余 ${beforeRem.toFixed(1)}% → ${afterRem.toFixed(1)}%）`
+    : "";
+  tooltip.innerHTML = `<strong>${escapeHtml(formatChartInstant(atTime))} · 缺采断档</strong>`
+    + `<b>无观测读数</b>`
+    + `<span>断档区间 ${escapeHtml(formatChartInstant(before.time))} 至 ${escapeHtml(formatChartInstant(after.time))}（约 ${escapeHtml(spanText)}）${escapeHtml(deltaText)}</span>`
+    + `<small>期间无可用观测，不插值补点</small>`;
+  setPlotReadout(tooltip, true);
+}
+
 // Samples visit the sorted plot in order, so each event list is walked once.
 // An individual selection starts with its own cursor.
 function quotaReadingEvents(time, cursor = {}) {
@@ -10891,6 +11001,7 @@ function quotaHistoryReadout(point, { officialHere, nextOfficial, pendingHere, n
   const boundary = point.localBoundary;
   const local = point.source.source === "codex_jsonl";
   const legacy = !local && legacyQuotaWindow();
+  const unverifiedAccount = !local && !legacy && Boolean(point.unverifiedAccount);
   const usedPercent = Number(point.source.usedPercent);
   const facts = [];
   if (officialHere && !local) {
@@ -10898,6 +11009,7 @@ function quotaHistoryReadout(point, { officialHere, nextOfficial, pendingHere, n
     facts.push(`${reset} · 已用 ${Number(officialHere.beforeUsedPercent)}% → ${Number(officialHere.afterUsedPercent)}%`);
   }
   if (pendingHere && !local) facts.push("此处的重置记录归属待核实");
+  if (unverifiedAccount) facts.push("该读数无登录凭证，不计入账户确认重置");
   const reportedBy = officialHere ? "新窗" : "当时";
   facts.push(Number.isFinite(reportedReset)
     ? `${reportedBy}报告的重置目标：${instant(reportedReset)}`
@@ -10931,7 +11043,7 @@ function quotaHistoryReadout(point, { officialHere, nextOfficial, pendingHere, n
       ? `<span>本机换窗 · 已用 ${Number(boundary.beforeUsedPercent)}% → ${Number(boundary.afterUsedPercent)}%</span>`
       : "")
     + facts.map(fact => `<span>${escapeHtml(fact)}</span>`).join("")
-    + `<small>来源：${escapeHtml(quotaSourceLabel(point.source.source))}${local || legacy ? "（账户未核实）" : ""}</small>`;
+    + `<small>来源：${escapeHtml(quotaSourceLabel(point.source.source))}${local || legacy ? "（账户未核实）" : unverifiedAccount ? "（登录未核实）" : ""}</small>`;
 }
 
 // A hidden, inert copy of each distinct text layout shares the live readout's
@@ -10942,7 +11054,7 @@ function sizeQuotaHistoryReadout(points) {
   if (!tip?.parentElement) return;
   let size = tip.parentElement.querySelector(".quota-readout-size");
   const boundaries = state.quotaHistoryBoundaries;
-  if (!points.length || !(boundaries?.official.length || boundaries?.local.length || boundaries?.unverified?.length)) {
+  if (!points.length || !(boundaries?.official.length || boundaries?.local.length || boundaries?.unverified?.length || points.some(point => point.unverifiedAccount))) {
     size?.remove();
     return;
   }
@@ -10953,7 +11065,7 @@ function sizeQuotaHistoryReadout(points) {
     const { officialHere, nextOfficial, pendingHere, nextPending, nextLocal } = events;
     const reset = point.localBoundary || officialHere;
     const shape = [
-      point.source.source, !!point.source.resetsAt, !!officialHere, !!pendingHere,
+      point.source.source, !!point.source.resetsAt, !!point.unverifiedAccount, !!officialHere, !!pendingHere,
       !!nextOfficial, !!nextPending, nextPending?.time <= nextOfficial?.time,
       !!nextLocal, !!nextLocal?.previousObservedAt,
       reset && `${Number(reset.beforeUsedPercent)}/${Number(reset.afterUsedPercent)}`.replace(/\d/g, "0"),
@@ -10974,7 +11086,7 @@ function sizeQuotaHistoryReadout(points) {
     size.setAttribute("aria-hidden", "true");
     tip.after(size);
   }
-  if (size.innerHTML !== html) size.innerHTML = html;
+  if (size.innerHTML !== html && !globalThis.__tsI18n?.sameMarkup(size, html)) size.innerHTML = html;
 }
 
 function renderQuotaLocalLegend(readings) {
@@ -11000,6 +11112,7 @@ function renderQuotaHistory() {
   const path = chart?.querySelector(".quota-history-line");
   const singleSampleLayer = chart?.querySelector(".quota-history-single-sample");
   const grid = chart?.querySelector(".quota-history-grid");
+  const emptyState = chart?.querySelector(".empty-state");
   const resetsLayer = chart?.querySelector(".quota-reset-markers");
   const resetPointsLayer = chart?.querySelector(".quota-reset-points");
   if (
@@ -11047,6 +11160,7 @@ function renderQuotaHistory() {
     meta.textContent = state.quotaHistoryError ? `额度历史读取失败：${state.quotaHistoryError}`
       : state.quotaHistoryLoading ? range.error || `正在加载${range.label} · ${quotaHistoryWindowLabel(state.quotaHistoryWindow)}，完成后显示新范围。`
       : "纵轴显示剩余额度，重置时刻在曲线上标记。";
+    setChartText(emptyState, rangeError || (state.quotaHistoryError ? "额度历史没读到，原因在下面的详情里。" : "正在读额度历史…"));
     chart.classList.add("empty");
     path.setAttribute("d", "");
     for (const layer of [grid, singleSampleLayer, resetsLayer, resetPointsLayer,
@@ -11087,6 +11201,7 @@ function renderQuotaHistory() {
     badge.textContent = "日期无效";
     badge.className = "source-badge partial";
     meta.textContent = range.error;
+    setChartText(emptyState, range.error);
     chart.classList.add("empty");
     path.setAttribute("d", "");
     singleSampleLayer.innerHTML = "";
@@ -11197,14 +11312,36 @@ function renderQuotaHistory() {
   const displayStart = displayDomain.start;
   const displayEnd = displayDomain.end;
   renderHistoryAxis(displayStart, displayEnd, (displayEnd - displayStart) / 3600000, scale, true);
-  const plotPoint = (point, localBoundary) => ({
+  // Label unclaimed official readings in memory during render only so saved
+  // snapshots keep their wire rows intact while the UI clearly marks them.
+  const verifiedRuns = !local && !legacy && Array.isArray(snapshot.accountRuns)
+    ? snapshot.accountRuns
+      .filter(run => run?.accountKeySource === "codex_account_id" && run.accountKey
+        && String(run.windowName || "").toLowerCase() === state.quotaHistoryWindow.toLowerCase()
+        && nonBlank(run.seriesKey) === selectedSeriesKey)
+      .map(run => ({ from: Date.parse(run.from), through: Date.parse(run.through) }))
+      .filter(run => Number.isFinite(run.from) && Number.isFinite(run.through) && run.from <= run.through)
+      .sort((a, b) => a.from - b.from)
+    : [];
+  // Both lists are in time order, including when stored runs overlap.
+  let nextRun = 0, verifiedThrough = -Infinity;
+  const unclaimed = time => {
+    while (nextRun < verifiedRuns.length && verifiedRuns[nextRun].from <= time)
+      verifiedThrough = Math.max(verifiedThrough, verifiedRuns[nextRun++].through);
+    return verifiedRuns.length > 0 && time > verifiedThrough;
+  };
+  const plotPoint = (point, localBoundary, unverifiedAccount = false) => ({
     x: Math.max(0, Math.min(900, (point.time - displayStart) / (displayEnd - displayStart) * 900)),
     y: bottom - (point.remainingPercent - offset) / span * (bottom - top),
     time: point.time,
     source: point,
     localBoundary,
+    unverifiedAccount,
   });
-  const plottedMain = quotaHistoryBreakAtResets(points.map(point => plotPoint(point, boundaryAt.get(point.time))), resetEvents);
+  const plottedMain = quotaHistoryBreakAtResets(
+    points.map(point => plotPoint(point, boundaryAt.get(point.time), unclaimed(point.time))),
+    resetEvents,
+  );
   const localBoundaryAt = new Map(parallelLocalEvents.map(item => [item.time, item]));
   const plottedLocal = supplemental.map(point => plotPoint(point, localBoundaryAt.get(point.time)));
   const plotted = [...plottedMain, ...plottedLocal].sort((a, b) => a.time - b.time);
@@ -11317,11 +11454,13 @@ function renderQuotaHistory() {
   state.quotaHistoryPlotOf = snapshot;
   state.quotaHistoryDrawnRange = range;
   state.quotaHistoryDrawnWindow = state.quotaHistoryWindow;
+  setChartText(emptyState, "尚无可展示的额度历史；未知区间不会填成 100%。");
   chart.classList.toggle("empty", plotted.length === 0);
   sizeQuotaHistoryReadout(plotted);
   const hovered = state.quotaHistoryHover;
   if (hovered) showQuotaHistoryPoint(plotted.find(point =>
     point.time === hovered.time && quotaHistorySeriesIdentity(point) === quotaHistorySeriesIdentity(hovered)));
+  else if ($("#quota-history-tooltip")?.hidden === false) clearQuotaHistoryHover();
   const sources = [...new Set(points.map(point => quotaSourceLabel(point.source)))];
   // The snapshot already matches this range, so a background re-read keeps
   // the steady label instead of flashing "updating" every minute (UX35).
@@ -11335,6 +11474,8 @@ function renderQuotaHistory() {
   state.quotaHistoryWindowAccount = named ? currentQuotaWindowAccount() : null;
   const unverified = Array.isArray(snapshot.accountRuns) && !local
     && (!named || state.quotaHistoryWindowAccount !== named.accountKey);
+  const unverifiedOfficialCount = !local && named
+    ? plottedMain.filter(point => point.unverifiedAccount).length : 0;
   const refreshState = kept
     ? lastTimeLabel(state.quotaHistoryLastSuccess) + keptAccountRemark("quotaHistory")
       + (state.quotaHistoryError ? " · 刷新失败" : state.quotaHistoryLoading ? " · 更新中" : "")
@@ -11343,14 +11484,16 @@ function renderQuotaHistory() {
     : local ? "本机记录 · 账户未核实"
       : unverified ? (named ? "官方历史 · 非当前窗口" : "历史记录 · 账户未核实")
       : supplemental.length ? "官方读数 · 含本机缺口观测"
+      : unverifiedOfficialCount ? "官方读数"
         : plotted.length ? "当前官方连续系列" : "无历史样本";
-  setChartText(badge, refreshState);
+  setChartText(badge, refreshState + (unverifiedOfficialCount ? " · 含登录未核实旧读数" : ""));
   if (digest) setChartText(digest, [range.label, quotaHistoryWindowLabel(state.quotaHistoryWindow),
     resetCountLabel, pendingLabel,
+    unverifiedOfficialCount && `${integer.format(unverifiedOfficialCount)} 个登录未核实读数`,
     parallelLocalEvents.length && `${integer.format(parallelLocalEvents.length)} 次本机换窗`,
     supplemental.length && `${integer.format(supplemental.length)} 个补充观测`,
     span < 100 && `纵轴 ${offset}%–${offset + span}%`].filter(Boolean).join(" · "));
-  badge.className = `source-badge ${plotted.length && !local && !unverified && !supplemental.length && !state.quotaHistoryError && !kept ? "official" : "partial"}`;
+  badge.className = `source-badge ${plotted.length && !local && !unverified && !unverifiedOfficialCount && !supplemental.length && !state.quotaHistoryError && !kept ? "official" : "partial"}`;
   // The server already samples long ranges. A thinned browser copy may
   // also carry the number of readings it represented when it was saved.
   const savedCount = snapshot.readingCounts?.[state.quotaHistoryWindow.toLowerCase()];
@@ -11367,6 +11510,7 @@ function renderQuotaHistory() {
       ? ` · 另有 ${integer.format(parallelLocalEvents.length)} 次本机换窗（账户未核实，不计入重置）`
       : ""}`
     + ` · ${integer.format(plottedMain.length)} ${local ? "个观测点" : "个历史读数"}`
+    + (unverifiedOfficialCount ? ` · 其中 ${integer.format(unverifiedOfficialCount)} 个登录未核实（不计入账户重置）` : "")
     + (savedCount > plottedMain.length ? `（保存前 ${integer.format(savedCount)} 个）` : "")
     + ` · ${integer.format(displayPlotted.length)} 个展示点`
     + (supplemental.length ? ` · 缺口内另有 ${integer.format(supplemental.length)} 个本机观测点` : "")
@@ -11921,15 +12065,31 @@ function pickQuotaHistoryPoint(event) {
     if (marked) return showQuotaHistoryPoint(marked);
   }
   const bounds = event.currentTarget.getBoundingClientRect();
-  const targetX = (event.clientX - bounds.left) / Math.max(bounds.width, 1) * 900;
-  const nearest = state.quotaHistoryPlot.reduce(
-    (best, point) =>
-      !best || Math.abs(point.x - targetX) < Math.abs(best.x - targetX)
-        ? point
-        : best,
-    null,
-  );
-  showQuotaHistoryPoint(nearest);
+  const width = Math.max(bounds.width, 1);
+  const targetX = (event.clientX - bounds.left) / width * 900;
+  const snapX = 6 * 900 / width;
+  const plot = state.quotaHistoryPlot;
+  let lo = 0, hi = plot.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (plot[mid].x <= targetX) lo = mid + 1;
+    else hi = mid;
+  }
+  const before = plot[lo - 1], after = plot[lo];
+  if (before && after && targetX - before.x > snapX && after.x - targetX > snapX) {
+    const hasBoundary = (state.quotaHistoryBoundaries?.official ?? []).some(e => e.time > before.time && e.time <= after.time)
+      || (state.quotaHistoryBoundaries?.local ?? []).some(e => e.time > before.time && e.time <= after.time);
+    const isGap = quotaHistoryHasGap(before.time, after.time, after.source?.continuousSince)
+      || (after.source?.breakBefore === true && !hasBoundary);
+    if (isGap) {
+      showQuotaHistoryGap(before, after, targetX);
+      return;
+    }
+  }
+  // Preserve the first reading on a tie, also for simultaneous samples.
+  let nearest = !before || (after && after.x - targetX < targetX - before.x) ? lo : lo - 1;
+  while (nearest > 0 && plot[nearest - 1].x === plot[nearest].x) nearest--;
+  showQuotaHistoryPoint(plot[nearest]);
 }
 // Touch and pen taps keep the reading; a mouse leaving an unfocused chart
 // hides it.
@@ -12374,28 +12534,46 @@ const readSettled = async name => {
   while (state[name]) await new Promise(done => state.readWaiters.push(done));
 };
 
-// Asks for panels that nobody sees yet: from the top down, one after the other, and only for those whose last answer is
-// older than that. The cards' own read functions do it. A later call takes over from an earlier one.
-async function readUnseenPanels(cardIds, olderThan, goesOn) {
+// Each batch waits for the first screen and the preceding batch. A later call takes over from an earlier one.
+async function readUnseenPanels(batches, olderThan, goesOn) {
+  // A delayed prewarm or chart completion from the previous view must not supersede the active view.
+  if (!goesOn()) return;
   const run = ++state.unseenRun;
-  for (const id of cardIds) {
+  for (const batch of batches) {
     await readSettled("auxiliaryLoading");
     await readSettled("advancedAnalyticsLoading");
     await whenIdle();
     if (run !== state.unseenRun || !token || document.hidden || !goesOn()) return;
-    if ($(`[data-card-id="${id}"]`)?.classList.contains("layout-hidden") && id !== "runway-analytics") continue;
-    if (Date.now() - Number(panelAnsweredAt[id]()) < olderThan) continue;
-    state.wantedCards.add(id);
+    const group = Array.isArray(batch) ? batch : [batch];
+    const wanted = group.filter(id => {
+      if (id !== "runway-analytics" && $(`[data-card-id="${id}"]`)?.classList.contains("layout-hidden")) return false;
+      return Date.now() - Number(panelAnsweredAt[id]()) >= olderThan;
+    });
+    if (!wanted.length) continue;
+    for (const id of wanted) state.wantedCards.add(id);
     try {
-      await (id === "speed" ? refreshSpeed() : id === "sessions" || id === "usage-summary"
-        ? refreshAuxiliary({ includeHistory: false }) : refreshAdvancedAnalytics());
-    } finally { state.wantedCards.delete(id); }
+      const reads = [];
+      if (wanted.includes("sessions") || wanted.includes("usage-summary")) reads.push(refreshAuxiliary({ includeHistory: false }));
+      if (wanted.includes("speed")) reads.push(refreshSpeed());
+      if (wanted.includes("advanced-token-flow") || wanted.includes("runway-analytics")) reads.push(refreshAdvancedAnalytics());
+      await Promise.all(reads);
+    } finally {
+      for (const id of wanted) state.wantedCards.delete(id);
+    }
   }
 }
 
-// The opened page asks for all of its panels once, not when somebody scrolls to them.
-const readRestOfCodexPage = () => readUnseenPanels(["sessions", "speed", "advanced-token-flow", "runway-analytics"],
-  advancedAnalyticsRefreshMilliseconds.active, () => document.body.dataset.provider === "codex");
+function readRestOfCodexPage() {
+  // On reopen we already have a session to follow. Revalidate the kept analytics together with the catalog
+  // so getting a new context doesn't wait for a catalog scan and a separate flow request.
+  const { sessionCatalog, advancedFlow, runway } = state.cacheProvenance;
+  const catalog = ["sessions"], batches = [catalog, ["speed"]];
+  for (const [id, kept] of [["advanced-token-flow", advancedFlow], ["runway-analytics", runway]]) {
+    if (sessionCatalog && kept) catalog.push(id);
+    else batches.push([id]);
+  }
+  return readUnseenPanels(batches, advancedAnalyticsRefreshMilliseconds.active, () => document.body.dataset.provider === "codex");
+}
 
 // While the overview is shown: what takes the OpenAI page longest, so that it is there when that page is opened.
 async function readAheadForCodex() {
@@ -12403,8 +12581,9 @@ async function readAheadForCodex() {
   const age = auxiliarySliceRefreshMilliseconds.sessionCatalog;
   if (!ahead() || document.hidden) return;
   await whenIdle();
-  if (ahead() && !(Date.now() - state.quotaHistoryLastSuccess < age && !state.cacheProvenance.quotaHistory)) adoptCodexGlancePrewarm();
-  await readUnseenPanels(["usage-summary", "sessions", "speed", "advanced-token-flow", "runway-analytics"], age, ahead);
+  if (!ahead()) return;
+  if (!(Date.now() - state.quotaHistoryLastSuccess < age && !state.cacheProvenance.quotaHistory)) adoptCodexGlancePrewarm();
+  await readUnseenPanels([["usage-summary"], ["sessions"], ["speed"], ["advanced-token-flow"], ["runway-analytics"]], age, ahead);
 }
 
 window.addEventListener("tokenscope:glance-prewarm", event => {

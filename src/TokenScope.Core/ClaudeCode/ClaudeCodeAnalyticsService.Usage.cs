@@ -29,7 +29,7 @@ public sealed partial class ClaudeCodeAnalyticsService
                 ? ("partial", "原生转录还在扫描，只统计已入账的响应。")
             : !status.LogsRead
                 ? ("partial", "部分原生来源未读完，只统计已入账的响应。")
-            : IsNamedAccount(account) && unassigned is not null
+            : IsNamedAccount(account) && unassigned is { Messages: > 0 }
                 ? ("partial", $"另有 {unassigned.Messages} 条响应未归属，不计入本账户。")
             : totals is null
                 ? ("empty", "此范围内没有记录到原生响应。")

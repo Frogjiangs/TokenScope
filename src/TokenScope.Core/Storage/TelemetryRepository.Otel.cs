@@ -157,7 +157,8 @@ public sealed partial class TelemetryRepository
                 COALESCE(SUM(total_tokens), 0),
                 MAX(observed_at)
             FROM otel_events
-            WHERE $since IS NULL OR observed_at >= $since;
+            WHERE event_name GLOB 'codex.*'
+              AND ($since IS NULL OR observed_at >= $since);
             """;
         AddParameter(command, "$since", since?.UtcDateTime.ToString("O"));
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);

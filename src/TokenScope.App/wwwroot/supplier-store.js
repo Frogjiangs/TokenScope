@@ -274,7 +274,7 @@ export function createSupplierStore({ fetchJson, now = () => Date.now(), storage
   // A retained day can contain readings from several packets. Keep the original
   // record with each line, including its clock, independently of the live index.
   const dayRecords = new WeakMap();
-  let retainedDay, restoredChecks, dayChanged = false, lastLedger = [];
+  let retainedDay, restoredChecks, dayChanged = false, dayRead = false, lastLedger = [];
   const inflight = new Map();
   const latestRequest = new Map();
   const selections = new Map();
@@ -326,8 +326,8 @@ export function createSupplierStore({ fetchJson, now = () => Date.now(), storage
     const models = isPool && value?.models;
     const bottlenecks = entry.key.route === scheme && entry.key.poolScope === "usage" && value.bottlenecks;
     const live = (isPool || bottlenecks) && measured(value);
-    const reason = live && (disconnected ? "disconnected" : entry.validUntil === null ? "no_valid_until"
-      : now() >= Date.parse(entry.validUntil) ? "expired" : null);
+    const reason = live && (disconnected ? "disconnected"
+      : entry.validUntil !== null && now() >= Date.parse(entry.validUntil) ? "expired" : null);
     if (!reason) return entry.historicalReading && !live
       ? { ...entry, withdrawalReason: entry.historicalReason ?? "expired" } : entry;
     const withdraw = source => ({ ...source, ...Object.fromEntries(balanceFields.filter(k => k in source).map(k => [k, null])),
@@ -467,7 +467,7 @@ export function createSupplierStore({ fetchJson, now = () => Date.now(), storage
   function save() {
     // A range may already have answered against the restored generation
     // before the first store request completes. It updates only its day.
-    const current = server ?? (dayChanged && persistedFence);
+    const current = server ?? ((dayChanged || dayRead) && persistedFence);
     if (!storage || disposed || !current) return;
     const day = sameGeneration(retainedDay?.fence, current) && retainedDay;
     // An unread overview by itself must leave the old page intact. A checked
@@ -531,7 +531,7 @@ export function createSupplierStore({ fetchJson, now = () => Date.now(), storage
         // Reopened on the very same overview there is nothing to write but another time of saving.
         if (contentOf(text) !== contentOf(stored)) storage.setItem(cacheName, text);
         lastStored = { fence: current, contents };
-        dayChanged = false;
+        dayChanged = dayRead = false;
         return;
       } catch { /* private or full storage; the numbers alone may still fit */ }
     }
@@ -596,7 +596,7 @@ export function createSupplierStore({ fetchJson, now = () => Date.now(), storage
   function forget() {
     persistedFence = null;
     retainedDay = restoredChecks = null;
-    dayChanged = false;
+    dayChanged = dayRead = false;
     lastLedger = [];
     for (const [id, { entry }] of entries) if (entry.provenance === "persisted") remove(id);
   }
@@ -1069,7 +1069,7 @@ export function createSupplierStore({ fetchJson, now = () => Date.now(), storage
       if (packet) {
         const before = revision;
         indexDay(tz, packet);
-        if (!headers.has(bootstrap) && rows.some(line => dayRecords.get(line)?.revision > before)) dayChanged = true;
+        if (!headers.has(bootstrap) && rows.some(line => dayRecords.get(line)?.revision > before)) dayRead = true;
       }
       const fence = server ?? persistedFence;
       // The native check can advance the generation before a bootstrap exists.

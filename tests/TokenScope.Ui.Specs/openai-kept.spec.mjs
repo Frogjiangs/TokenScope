@@ -35,6 +35,7 @@ function storage(stored = new Map(), now = noon, accountKey = "A") {
     + between("function advancedAnalyticsParseLocalDate(", "function advancedAnalyticsReportPath(")
     + between("function lastSuccessLabel(", "function usageAnalyticsSnapshotDate(") + between("function setPlotReadout(", "function formatHistoryTime(")
     + between("function pickQuotaHistoryPoint(", '$("#runway-session").addEventListener("change"')
+    + between("function quotaWindowLabel(", "function quotaFetchedLabel(")
     + between("function quotaHistoryWindowLabel(", "function quotaHistoryReadIsCurrent(") + between("function keptAccountRemark(", "const panelAnsweredAt =")
     + between("let codexGlanceBridge;", "function codexGlanceReads(")
     + between("function confirmQuotaHistoryAccount(", "function redrawQuotaHistoryIfResized(")
@@ -1112,21 +1113,72 @@ function reader({ provider = "codex", hidden = [], answered = {} } = {}) {
   const state = { wantedCards: new Set(), unseenRun: 0, readWaiters: [], auxiliaryLoading: false, advancedAnalyticsLoading: false, cacheProvenance: { usageCapacity: true, speed: true, advancedFlow: true, runway: true, ...answered.provenance },
     auxiliarySliceLastSuccess: { sessionCatalog: 0, usageCapacity: 0 }, ...answered.state };
   const document = { hidden: false, body: { dataset: { provider } } };
-  const read = () => new Promise(done => { asked.push([...state.wantedCards].join()); waiting.push(done); });
+  const read = (...ids) => () => new Promise(done => {
+    asked.push(ids.filter(id => state.wantedCards.has(id)).join());
+    waiting.push(done);
+  });
   const context = { state, document, token: "t", view: "full", Date: class extends Date { static now() { return now; } }, whenIdle: async () => {},
     advancedAnalyticsRefreshMilliseconds: { active: 30000 }, auxiliarySliceRefreshMilliseconds: { sessionCatalog: 600000 }, adoptCodexGlancePrewarm() {},
-    $: name => ({ classList: { contains: () => hidden.some(id => name.includes(id)) } }), refreshSpeed: read, refreshAuxiliary: read, refreshAdvancedAnalytics: read };
+    $: name => ({ classList: { contains: () => hidden.some(id => name.includes(id)) } }),
+    refreshSpeed: read("speed"), refreshAuxiliary: read("usage-summary", "sessions"),
+    refreshAdvancedAnalytics: read("advanced-token-flow", "runway-analytics") };
   const reads = runInNewContext(between("const panelAnsweredAt = Object.freeze({", 'window.addEventListener("tokenscope:glance-prewarm"') + "\n({ readRestOfCodexPage, readAheadForCodex })", context);
   const settle = async () => { for (let i = 0; i < 5; i++) await new Promise(setImmediate); };
-  return { ...reads, state, document, asked, settle, async answer() { waiting.shift()(); await settle(); } };
+  return { ...reads, state, document, asked, settle, async answer(index = 0) { waiting.splice(index, 1)[0](); await settle(); } };
 }
 const panels = ["sessions", "speed", "advanced-token-flow", "runway-analytics"];
 
-test("the opened page asks for its panels one after the other, from the top down, and leaves none marked", async () => {
+test("a cold page asks for its panels one after the other, from the top down, and leaves none marked", async () => {
   const page = reader();
   void page.readRestOfCodexPage();
   await page.settle();
   for (let i = 0; i < panels.length; i++) { assert.deepEqual(page.asked, panels.slice(0, i + 1)); await page.answer(); }
+  assert.equal(page.state.wantedCards.size, 0);
+});
+
+test("reopening refreshes the kept flow, burn and session context in one analytics pass alongside the catalog", async () => {
+  const page = reader({ answered: { provenance: { sessionCatalog: true, speed: false },
+    state: { auxiliaryLoading: true, speedLastSuccess: new Date(noon) } } });
+  const finished = page.readRestOfCodexPage();
+  await page.settle();
+  assert.deepEqual(page.asked, [], "summary and capacity still have priority");
+  page.state.auxiliaryLoading = false;
+  for (const done of page.state.readWaiters.splice(0)) done();
+  await page.settle();
+  assert.deepEqual(page.asked, ["sessions", "advanced-token-flow,runway-analytics"], "both reads start before either answers");
+  await page.answer(1);
+  assert.ok(page.state.wantedCards.has("runway-analytics"), "the catalog can still change the selected session");
+  await page.answer();
+  await finished;
+  assert.equal(page.state.wantedCards.size, 0);
+  assert.equal(page.asked.length, 2, "no duplicate reads");
+});
+
+test("reopening skips a hidden flow and keeps speed in its own pass", async () => {
+  const page = reader({ hidden: ["advanced-token-flow"], answered: { provenance: { sessionCatalog: true } } });
+  const finished = page.readRestOfCodexPage();
+  await page.settle();
+  assert.deepEqual(page.asked, ["sessions", "runway-analytics"]);
+  await page.answer();
+  assert.equal(page.asked.length, 2);
+  await page.answer();
+  assert.deepEqual(page.asked, ["sessions", "runway-analytics", "speed"]);
+  await page.answer();
+  await finished;
+  assert.equal(page.state.wantedCards.size, 0);
+});
+
+test("a pending overview idle callback cannot cancel the page that opened in the meantime", async () => {
+  const page = reader({ provider: "overview", answered: { provenance: { sessionCatalog: true, speed: false },
+    state: { speedLastSuccess: new Date(noon) } } });
+  const ahead = page.readAheadForCodex();
+  page.document.body.dataset.provider = "codex";
+  const opened = page.readRestOfCodexPage();
+  await page.settle();
+  assert.deepEqual(page.asked, ["sessions", "advanced-token-flow,runway-analytics"]);
+  await page.answer();
+  await page.answer();
+  await Promise.all([ahead, opened]);
   assert.equal(page.state.wantedCards.size, 0);
 });
 

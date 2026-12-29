@@ -744,6 +744,7 @@ internal static class AntigravityHeroCalibrationSpecs
             CREATE TABLE cc_messages (message_key TEXT PRIMARY KEY, observed_at TEXT, model TEXT, input_tokens INTEGER,
                 output_tokens INTEGER, cache_write_5m_tokens INTEGER, cache_write_1h_tokens INTEGER, cache_read_tokens INTEGER, speed TEXT);
             CREATE TABLE cc_message_attribution (message_key TEXT PRIMARY KEY, account TEXT);
+            CREATE TABLE cc_attribution_decisions (decision_id INTEGER PRIMARY KEY AUTOINCREMENT, message_key TEXT, account TEXT);
             INSERT INTO cc_messages VALUES
                 ('aa',$recent,'claude-opus-5-5',100,1,0,0,0,NULL),
                 ('ab',$recent,'claude-opus-5-5',0,0,10,5,100,NULL),
@@ -758,23 +759,31 @@ internal static class AntigravityHeroCalibrationSpecs
                 ('aa','aaaaaaaaaa001122'),('ab','AAAAAAAAAA001122'),('a6','aaaaaaaaaa001122'),('ba','bbbbbbbbbb001122'),
                 ('bc','bbbbbbbbbb001122'),('ca','cccccccccc001122'),('cc','cccccccccc001122'),
                 ('dd','dddddddddd001122'),('xx',NULL);
+            -- A hundred of each, so that every model stands on its own calls.
+            WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 99)
+            INSERT INTO cc_messages SELECT m.message_key || i, m.observed_at, m.model, m.input_tokens, m.output_tokens,
+                m.cache_write_5m_tokens, m.cache_write_1h_tokens, m.cache_read_tokens, m.speed FROM cc_messages m, n;
+            WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 99)
+            INSERT INTO cc_message_attribution SELECT a.message_key || i, a.account FROM cc_message_attribution a, n;
             """;
         q.Parameters.AddWithValue("$recent", TokenScope.Core.ClaudeCode.ClaudeCodeStore.Format(Base.AddDays(-5)));
         q.Parameters.AddWithValue("$older", TokenScope.Core.ClaudeCode.ClaudeCodeStore.Format(Base.AddDays(-60)));
         await q.ExecuteNonQueryAsync();
         const string a = "aaaaaaaaaa", b = "bbbbbbbbbb", c = "cccccccccc", absent = "eeeeeeeeee";
+        static bool Costs(decimal usdPerToken, decimal usd, decimal tokens) =>
+            Math.Abs(usdPerToken * 1_000_000m - usd / tokens) < 0.000001m;
         OverviewHeroEstimates.ForgetKeptClaudeFigures();
         try
         {
             var rows = await OverviewHeroEstimates.ReadAccountModelRatesKeptAsync(db, [a, b, a], Base, default);
             Require(rows.Count == 2 && rows[a].Count == 2 && rows[b].Count == 1, "Only requested accounts are returned.");
-            Require(rows[a]["claude-opus-5-6"] == (100L, 4m / 1_000_000m) && !rows[b].ContainsKey("claude-opus-5-6"),
+            Require(Costs(rows[a]["claude-opus-5-6"], 400m, 100m) && !rows[b].ContainsKey("claude-opus-5-6"),
                 "Opus 5.6 borrowed a different account or 5.5 token mix.");
-            Require(rows[a][Opus] == (216L, 530m / 1_000_000m / 216m), "Opus input, output and cache TTLs must stay separate.");
-            Require(rows[b][Opus] == (100L, 20m / 1_000_000m), "Recent messages take precedence within each account.");
+            Require(Costs(rows[a][Opus], 530m, 216m), "Opus input, output and cache TTLs must stay separate.");
+            Require(Costs(rows[b][Opus], 2000m, 100m), "Recent messages take precedence within each account.");
             var mixed = await OverviewHeroEstimates.ReadAccountModelRatesKeptAsync(db, [a, c, absent], Base, default);
             Require(mixed[a][Opus] == rows[a][Opus] && mixed[c].Single().Key == "claude-fable-5-2"
-                && mixed[c]["claude-fable-5-2"] == (40L, 8m / 1_000_000m) && mixed[absent].Count == 0,
+                && Costs(mixed[c]["claude-fable-5-2"], 320m, 40m) && mixed[absent].Count == 0,
                 "A warm account must not block a cold account's 90-day fallback or lend its rates to an empty one.");
             q.CommandText = "DROP TABLE cc_messages;";
             await q.ExecuteNonQueryAsync();

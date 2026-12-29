@@ -121,6 +121,8 @@ public sealed class ClaudeQuotaSignalCollector
     private const string CursorMetaPrefix = "quota_signals.t3_log_cursors:";
     private const int LogChunkBytes = 64 * 1024;
     private const int MaximumEventLineBytes = 64 * 1024;
+    // The end of a turn carries the whole answer beside its counters.
+    private const int MaximumResultLineBytes = 1024 * 1024;
     private const int HeadBytes = 256;
     private readonly ClaudeQuotaIdentities _identities = new();
     private readonly Dictionary<string, (DateTimeOffset At, DateTime WriteTime, string? Account)> _desktopContexts = [];
@@ -681,6 +683,7 @@ public sealed class ClaudeQuotaSignalCollector
         public long BytesRead;
         public int ParsedCount;
         public bool CaughtUp = true;
+        public readonly List<ClaudeTurnResult> Results = [];
     }
 
     private readonly record struct LogFileStep(DateTime LastWriteUtc, bool Unfinished, bool BudgetExhausted);
@@ -779,9 +782,9 @@ public sealed class ClaudeQuotaSignalCollector
 
         var cursorJson = JsonSerializer.Serialize(cursors);
         long added = 0;
-        if (batch.Count != 0 || lastCursor != cursorJson)
+        if (batch.Count != 0 || scan.Results.Count != 0 || lastCursor != cursorJson)
         {
-            var published = await _store.InsertBatchAsync(batch, cursorKey, cursorJson, cancellationToken);
+            var published = await _store.InsertBatchAsync(batch, cursorKey, cursorJson, cancellationToken, scan.Results);
             Count(ClaudeQuotaSources.T3ProviderLog, published.Observations);
             added = published.Observations;
         }
@@ -853,7 +856,7 @@ public sealed class ClaudeQuotaSignalCollector
         try
         {
             next = ReadEventLines(CheckedSource(path), start, Math.Min(state.Budget, length - start),
-                events, out var reachedEnd, _identities, state.Buffer ??= new byte[LogChunkBytes]);
+                events, out var reachedEnd, _identities, state.Buffer ??= new byte[LogChunkBytes], state.Results);
             state.CaughtUp &= reachedEnd || next >= length;
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
@@ -886,9 +889,9 @@ public sealed class ClaudeQuotaSignalCollector
 
     /// <summary>
     /// Reads complete lines from <paramref name="start"/> and parses the ones
-    /// that mention a rate_limit_event. Returns the offset after the last
+    /// that mention a rate_limit_event or the end of a turn. Returns the offset after the last
     /// complete line read; a line still being written is left for later.
-    /// Lines longer than any event are skipped without being decoded.
+    /// Lines longer than any of the two are skipped without being decoded.
     /// </summary>
     internal static long ReadEventLines(
         string path,
@@ -897,7 +900,8 @@ public sealed class ClaudeQuotaSignalCollector
         List<ClaudeRateLimitEvent> events,
         out bool reachedEnd,
         ClaudeQuotaIdentities identities,
-        byte[]? scanBuffer = null)
+        byte[]? scanBuffer = null,
+        List<ClaudeTurnResult>? results = null)
     {
         using var stream = new FileStream(
             path,
@@ -932,7 +936,7 @@ public sealed class ClaudeQuotaSignalCollector
                     if (!discarding)
                     {
                         pending.Write(span[position..]);
-                        if (pending.Length > MaximumEventLineBytes)
+                        if (pending.Length > MaximumResultLineBytes)
                         {
                             discarding = true;
                             pending.SetLength(0);
@@ -945,22 +949,28 @@ public sealed class ClaudeQuotaSignalCollector
                 var piece = span.Slice(position, newline);
                 if (!discarding)
                 {
-                    ReadOnlySpan<byte> line;
+                    ReadOnlyMemory<byte> line;
                     if (pending.Length > 0)
                     {
                         pending.Write(piece);
-                        line = pending.GetBuffer().AsSpan(0, (int)pending.Length);
+                        line = pending.GetBuffer().AsMemory(0, (int)pending.Length);
                     }
                     else
                     {
-                        line = piece;
+                        line = buffer.AsMemory(position, newline);
                     }
 
                     if (line.Length <= MaximumEventLineBytes
-                        && ClaudeQuotaSignalParsers.MayContainRateLimitEvent(line)
-                        && ClaudeQuotaSignalParsers.ParseT3LogLine(Encoding.UTF8.GetString(line), identities) is { } parsed)
+                        && ClaudeQuotaSignalParsers.MayContainRateLimitEvent(line.Span)
+                        && ClaudeQuotaSignalParsers.ParseT3LogLine(Encoding.UTF8.GetString(line.Span), identities) is { } parsed)
                     {
                         events.Add(parsed);
+                    }
+                    else if (results is not null && line.Length <= MaximumResultLineBytes
+                        && ClaudeQuotaSignalParsers.MayContainTurnResult(line.Span)
+                        && ClaudeQuotaSignalParsers.ParseT3TurnResult(line) is { } result)
+                    {
+                        results.Add(result);
                     }
                 }
 

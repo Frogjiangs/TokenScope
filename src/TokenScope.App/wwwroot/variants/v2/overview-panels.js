@@ -62,7 +62,7 @@ function reading(row, dates, fallback) {
   if (withdrawn) {
     const history = row.historicalReading, prior = history?.value;
     const at = dates.stamp(prior?.observedAt ?? history?.asOf);
-    const last = at && percent(prior?.remainingPercent) ? ` · ${at} 末报 ${prior.remainingPercent}%` : "";
+    const last = at && percent(prior?.remainingPercent) ? ` · ${at} 最近读数 ${prior.remainingPercent}%` : "";
     const why = expired && withdrawn !== "disconnected" ? "已过重置时间" : reasons.get(withdrawn) ?? "读数失效";
     return { state: "withdrawn", note: why + last };
   }

@@ -18,7 +18,7 @@ internal static class OpenAiMeterRoundSpecs
     private const long Point = 2_000_000;
     private static readonly DateTimeOffset Base = new(2026, 12, 14, 0, 0, 0, TimeSpan.Zero);
     private static readonly DateTimeOffset Reset = Base.AddDays(5);
-    private const string FromEarlier = "这一轮的数据还不够，用的是上一轮的";
+    private const string FromEarlier = "沿用上一轮数据";
 
     private static DateTimeOffset T(int tick, double minute = 0) => Base.AddMinutes(10 * tick + minute);
     private static ForecastReading Read(int tick, double used, DateTimeOffset? reset = null) =>

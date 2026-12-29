@@ -242,6 +242,51 @@
 #overview-dashboard .ov-table td { color: var(--ov-muted); overflow-wrap: anywhere; }
 #ov-breakdown td:not(:last-child) { white-space: nowrap; }
 #ov-compare h3 { margin-block: 16px 4px; }
+#ov-compare .ov-forecasts {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+  & h4, & p { margin: 0; }
+  & .uf-caption, & .uf-exact, & .uf-reason, & .uf-detail-row {
+    color: var(--ov-muted);
+    font-size: var(--fs-caption);
+  }
+  & .uf-window { padding-block: 12px; border-block-end: 1px solid var(--ov-border); }
+  & .uf-window:has(> :target) { outline: 2px solid var(--accent); outline-offset: -2px; }
+  & .uf-models {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 19rem), 1fr));
+    gap: 10px;
+    margin-block-start: 8px;
+  }
+  & .uf-model-summary {
+    min-inline-size: 0;
+    padding: 10px 12px;
+    border: 1px solid var(--ov-border);
+    border-radius: 8px;
+  }
+  & :is(.uf-header, .uf-metric, .uf-detail-row, .uf-official-reading) {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 2px 8px;
+    align-items: baseline;
+    justify-content: space-between;
+  }
+  & .uf-model-id, & .uf-tier { font-weight: 650; }
+  & .uf-metric, & .uf-details, & .uf-detail-row { margin-block-start: 6px; }
+  & .uf-exact { flex-basis: 100%; text-align: end; }
+  & .uf-interval strong { display: block; }
+  & .uf-details summary { cursor: pointer; padding-block: 5px; border-block-start: 1px solid var(--ov-border); }
+  & .uf-details summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  & .uf-more { color: var(--accent-2); font-size: var(--fs-caption); }
+  /* The notice above these windows applies to all their rows. */
+  & .uf-notice, & .uf-official-reading { display: none; }
+}
 .ov-basis { display: grid; gap: 3px; padding: 8px; }
 .ov-basis:target { outline: 2px solid var(--accent); outline-offset: -2px; }
 .ov-basis span { color: var(--ov-muted); overflow-wrap: anywhere; }
+
+/* The models and the usage strip share the first screen of a wide window: today's total stands there once. */
+@container v4-hero (width >= 920px) {
+  #ov-r1a .v4-today { display: none; }
+}

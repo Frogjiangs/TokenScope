@@ -8,8 +8,12 @@ public sealed partial class TelemetryRepository
     // One read snapshot for all three scopes. The per-file path lookup is
     // ordinal, just like SQLite's default BINARY comparison. Never retain this
     // snapshot across sweeps. Publish still checks the boundary in its transaction.
-    internal async Task<Dictionary<(string Scope, string Path), SourceContinuityMarker>>
-        GetQuotaHistoryMarkersAsync(IReadOnlySet<string> paths, CancellationToken cancellationToken = default)
+    internal Task<Dictionary<(string Scope, string Path), SourceContinuityMarker>>
+        GetQuotaHistoryMarkersAsync(IReadOnlySet<string> paths, CancellationToken cancellationToken = default) =>
+        ReadPositionsAsync(() => QueryQuotaHistoryMarkersAsync(paths, cancellationToken));
+
+    private async Task<Dictionary<(string Scope, string Path), SourceContinuityMarker>>
+        QueryQuotaHistoryMarkersAsync(IReadOnlySet<string> paths, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var result = new Dictionary<(string Scope, string Path), SourceContinuityMarker>();
@@ -36,8 +40,8 @@ public sealed partial class TelemetryRepository
             var path = reader.GetString(1);
             if (!exact.Contains(path)) continue;
             var scope = reader.GetString(0);
-            result.Add((scope, path), new SourceContinuityMarker(scope, path,
-                reader.GetInt64(2), reader.GetString(3), DateTimeOffset.Parse(reader.GetString(4))));
+            result.Add((scope, path), WithWaiting(new SourceContinuityMarker(scope, path,
+                reader.GetInt64(2), reader.GetString(3), DateTimeOffset.Parse(reader.GetString(4))), scope, path)!);
         }
         return result;
     }
@@ -57,23 +61,26 @@ public sealed partial class TelemetryRepository
         await using var connection = await OpenAsync(cancellationToken);
         if (identity is not null) ActiveWriteConnectionOpened?.Invoke(connection);
         await using var transaction = connection.BeginTransaction(deferred: false);
+        await WaitForProgressAnnouncementAsync(cancellationToken);
+        SourceContinuityMarker? knownIdentity = null;
         if (identity is not null)
         {
             await VerifyActiveSourceAsync(connection, transaction, marker.SourcePath, false, cancellationToken);
-            await VerifyActiveIdentityAsync(connection, transaction, marker, expectedMarker, identity, cancellationToken);
+            knownIdentity = await VerifyActiveIdentityAsync(connection, transaction, marker, expectedMarker, identity, cancellationToken);
         }
         var actual = await ReadSourceContinuityMarkerAsync(connection, transaction,
             marker.Scope, marker.SourcePath, cancellationToken);
         if (actual != expectedMarker && identity is not null) throw new HistoryCandidateChangedException();
         if (actual != expectedMarker)
             throw new InvalidOperationException("The quota history boundary changed before publication.");
+        if (identity is null)
+            await StoreWaitingPositionsAsync(connection, transaction, marker.SourcePath, cancellationToken);
         var inserted = 0;
         foreach (var sample in samples.DistinctBy(static sample => sample.EventKey))
         {
             if (await InsertQuotaSampleCoreAsync(connection, transaction, sample, cancellationToken))
                 inserted++;
         }
-        await UpsertSourceContinuityMarkerCoreAsync(connection, transaction, marker, cancellationToken);
         var discardScope = discardingOversizedLine
             ? discardingNonTokenOversizedLine ? CodexQuotaHistoryBackfill.NonTokenDiscardScope : CodexQuotaHistoryBackfill.DiscardScope
             : string.Empty;
@@ -87,9 +94,21 @@ public sealed partial class TelemetryRepository
         AddParameter(clear, "$non_token", CodexQuotaHistoryBackfill.NonTokenDiscardScope);
         AddParameter(clear, "$keep", discardScope);
         AddParameter(clear, "$path", marker.SourcePath);
-        await clear.ExecuteNonQueryAsync(cancellationToken);
+        // A half-read oversized line is resumed from its own marker, which must match the stored position.
+        var positionWaits = await clear.ExecuteNonQueryAsync(cancellationToken) == 0
+            && knownIdentity is not null && !discardingOversizedLine && MayWait(expectedMarker, marker);
+        var identityMarker = marker with { Scope = marker.Scope + "-active-identity", Fingerprint = identity ?? string.Empty };
+        if (!positionWaits)
+        {
+            if (identity is not null)
+                await UpsertSourceContinuityMarkerCoreAsync(connection, transaction, identityMarker, cancellationToken);
+            await UpsertSourceContinuityMarkerCoreAsync(connection, transaction, marker, cancellationToken);
+        }
         verify?.Invoke();
-        await transaction.CommitAsync(cancellationToken);
+        await CommitWithPositionAsync(() => transaction.CommitAsync(cancellationToken),
+            identity is null ? null : SourceProgressBuffer.Quota, marker.SourcePath, positionWaits
+                ? [(marker.Scope, expectedMarker!, marker), (identityMarker.Scope, knownIdentity!, identityMarker)]
+                : []);
         if (actual != marker || inserted > 0) MarkHistoryCommitted(inserted > 0);
         return inserted;
     }

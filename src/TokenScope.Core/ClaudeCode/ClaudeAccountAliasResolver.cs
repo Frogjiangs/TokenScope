@@ -55,7 +55,7 @@ internal sealed class ClaudeAccountAliasResolver
 
     private static string? Slot(string text) => text.Trim().ToLowerInvariant() switch
     {
-        "school" or "学校" => "school",
+        "school" or "机构" => "school",
         "personal" or "个人" => "personal",
         _ => null
     };

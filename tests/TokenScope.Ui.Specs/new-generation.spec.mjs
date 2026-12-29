@@ -172,7 +172,7 @@ test("Google's count of the last 48 hours stays in the head of its column until 
 test("the model card of the Claude page follows the newest reading of its limit while the conversions of the new run are missing", async () => {
   const { service, page } = await opened();
   await page.look("anthropic");
-  const school = () => parts.anthropic(page).filter(claim => claim.slot === "school"), card = () => school().find(claim => claim.place.startsWith("学校页卡"));
+  const school = () => parts.anthropic(page).filter(claim => claim.slot === "school"), card = () => school().find(claim => claim.place.startsWith("机构页卡"));
   assert.ok(card().tokens);
   for (const kind of ["use", "reset"]) {
     await wait(minute);

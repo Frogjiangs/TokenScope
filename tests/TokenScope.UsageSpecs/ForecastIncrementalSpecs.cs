@@ -271,7 +271,7 @@ internal static class ForecastIncrementalSpecs
             static string Text((QuotaForecastV2 Snapshot, OpenAiPerModelCalibration? Fit) answer) =>
                 answer.Snapshot.Capacity?.Models.FirstOrDefault(m => m.ModelId == "gpt-6.2-sol")?.Metered is { } sol
                     ? $"{sol.FullTokens / 1_000_000d:F0}M, ${sol.ApiRefRoundUsd}, {sol.Note}" : "nothing";
-            string first = Text(await AskAsync(ledger.Service, ledger.Now)), before = first.Replace("上一轮", "更早一轮");
+            string first = Text(await AskAsync(ledger.Service, ledger.Now)), before = first.Replace("上一轮", "较早一轮");
             Check(first.Contains("上一轮"), "The first round has no figure for Sol: " + first);
             int hours = 0, kept = 0;
             async Task Hour(bool sol, Func<string, bool> right, string expected)

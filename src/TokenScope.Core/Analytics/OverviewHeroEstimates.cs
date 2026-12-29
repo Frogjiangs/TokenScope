@@ -5,10 +5,11 @@ using TokenScope.Core.Accounting;
 using TokenScope.Core.Analytics.Joint;
 using TokenScope.Core.ClaudeCode;
 using TokenScope.Core.Domain;
+using TokenScope.Core.Forecast;
 using TokenScope.Core.Hosting;
 using TokenScope.Core.Storage;
 using TokenScope.Core.T3Code;
-using ModelRates = System.Collections.Generic.Dictionary<string, (long Tokens, decimal UsdPerToken)>;
+using ModelRates = System.Collections.Generic.Dictionary<string, decimal>; // USD per Token
 
 namespace TokenScope.Core.Analytics;
 
@@ -67,6 +68,18 @@ internal sealed record HeroAnthropicAccount(
 {
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public HeroLastObservation? LastObservation { get; init; }
+
+    /// <summary>The answer of the last run, with the percentage and the time it was made from. A newer one is on its way.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public bool Saved { get; init; }
+
+    /// <summary>The published offer that holds for this account now. The figures already count with it.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public HeroOffer? Offer { get; init; }
+
+    /// <summary>What was used after the reading, and what that leaves.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public HeroSince? Since { get; init; }
 }
 
 internal sealed record HeroAnthropicColumn(HeroAnthropicAccount[] Accounts);
@@ -81,7 +94,12 @@ internal sealed record HeroObservedWindow(
     long? LeftTokens,
     long? RoundTokens,
     decimal? ApiRefLeftUsd,
-    decimal? ApiRefRoundUsd);
+    decimal? ApiRefRoundUsd)
+{
+    /// <summary>What was used after the reading, and what that leaves.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public HeroSince? Since { get; init; }
+}
 
 internal sealed record HeroObservedColumn(HeroObservedWindow[] Windows);
 
@@ -94,6 +112,12 @@ internal sealed record HeroEstimatesResponse(
     // A figure in this answer has aged and its successor is being read right now: ask again soon.
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
     public bool Refreshing { get; init; }
+
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<string>? ForecastProviders { get; init; }
+
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<UnifiedForecastWireResponse>? Forecasts { get; init; }
 }
 
 internal readonly record struct AgCalibrationSample(DateTimeOffset CheckedAt, double UsedPercent, DateTimeOffset? ResetAt);
@@ -106,7 +130,8 @@ internal readonly record struct AgWindowEstimate(
     long? LeftTokens,
     double? RemainingPercent,
     decimal? ApiRefLeftUsd = null,
-    decimal? ApiRefRoundUsd = null);
+    decimal? ApiRefRoundUsd = null,
+    HeroSince? Since = null);
 
 // The meter spends plan units. The same calls may have a different API
 // schedule, so only the model's own observed mix converts its unit budget.
@@ -148,6 +173,10 @@ internal readonly record struct OpenAiPerModelCalibration(
     internal DateTimeOffset? SolEnd { get; init; }
     // Astra's whole round in dollars over Sol's, both measured in the round that Sol's figures are from.
     internal decimal? SolWeight { get; init; }
+    // The published offers that hold for the account. The figures are of the time without any.
+    internal OfficialOffer[]? Offers { get; init; }
+    internal OpenAiPerModelCalibration InForce(DateTimeOffset at) => OfficialOffers.Factor(Offers, at) is var factor && factor == 1m ? this
+        : this with { Astra63RoundUsd = Astra63RoundUsd * factor, Sol62RoundUsd = Sol62RoundUsd * factor, OtherRoundUsd = OtherRoundUsd * factor };
     internal bool Ambiguous(string id) => id switch
     {
         CodexRateLedger.Astra63 => AstraAmbiguous,
@@ -157,8 +186,8 @@ internal readonly record struct OpenAiPerModelCalibration(
     internal string? Note(string id) => (id == CodexRateLedger.Astra63 ? AstraBack : id == "gpt-6.2-sol" ? SolBack : 0) switch
     {
         0 => null,
-        1 => "这一轮的数据还不够，用的是上一轮的",
-        _ => "这一轮的数据还不够，用的是更早一轮的"
+        1 => "沿用上一轮数据",
+        _ => "沿用较早一轮数据"
     };
 }
 
@@ -185,6 +214,8 @@ internal static partial class OverviewHeroEstimates
         public string? GoogleScope { get; set; }
         public Dictionary<string, string> AnthropicScopes { get; set; } = new(StringComparer.Ordinal);
         public Dictionary<string, HeroAnthropicAccount> AnthropicBySlot { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+        // When its figures were worked out: an offer that has begun or ended since changes what they are worth.
+        public Dictionary<string, DateTimeOffset> AnthropicMadeAt { get; set; } = new(StringComparer.OrdinalIgnoreCase);
         public Dictionary<string, HeroObservedWindow> GoogleByKind { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     }
 
@@ -261,18 +292,28 @@ internal static partial class OverviewHeroEstimates
         CancellationToken token,
         IReadOnlyList<AntigravityStepUsage>? agSteps = null,
         OpenAiPerModelCalibration? openAiFit = null,
-        DateTimeOffset? googleThrough = null)
+        DateTimeOffset? googleThrough = null,
+        UnifiedHeroColumns? unified = null)
     {
-        var cache = LoadCache(dataDir);
+        var cache = unified?.Policy.IsAllEnabled == true ? new PersistedHeroCache() : LoadCache(dataDir);
         bool dirty = false;
         var agedBefore = Interlocked.Read(ref AgedFiguresServed);
-        var openAi = BuildOpenAi(openAiForecast, fallbackOpenAiWindow, fallbackOpenAiCapacity, openAiLead, openAiFit, at, cache, ref dirty);
-        var (anthropic, anDirty) = await BuildAnthropicAsync(at, claudeStore, claudeStatus, claudeSignals, cache, token);
+        var openAi = unified?.Policy.IsEnabled("openai") == true ? unified.OpenAi()
+            : BuildOpenAi(openAiForecast, fallbackOpenAiWindow, fallbackOpenAiCapacity, openAiLead, openAiFit, at, cache, ref dirty);
+        var (anthropic, anDirty) = unified?.Policy.IsEnabled("claude") == true ? (unified.Anthropic(), false)
+            : await BuildAnthropicAsync(at, claudeStore, claudeStatus, claudeSignals, cache, token);
         dirty |= anDirty;
-        var observed = BuildObservedColumn(at, agStore, revisions, t3Turns, agSteps, googleThrough, cache, ref dirty, token);
+        var observed = unified?.Policy.IsEnabled("google") == true ? unified.Google()
+            : BuildObservedColumn(at, agStore, revisions, t3Turns, agSteps, googleThrough, cache, ref dirty, token);
         if (dirty) SaveCache(dataDir, cache);
         // Another request counting at the same moment only makes this one ask once more.
-        return new(at, openAi, anthropic, observed) { Refreshing = Interlocked.Read(ref AgedFiguresServed) != agedBefore };
+        return new(at, openAi, anthropic, observed)
+        {
+            Refreshing = Interlocked.Read(ref AgedFiguresServed) != agedBefore
+                || unified is not null && (unified.Refreshing || unified.Responses.Count < unified.Policy.EnabledProviders.Count),
+            ForecastProviders = unified?.Policy.OrderedEnabledProviders,
+            Forecasts = unified?.Responses
+        };
     }
 
     private static HeroOpenAiColumn BuildOpenAi(
@@ -285,6 +326,7 @@ internal static partial class OverviewHeroEstimates
         PersistedHeroCache cache,
         ref bool dirty)
     {
+        openAiFit = openAiFit?.InForce(at);
         // Only a live reading can supply the percentage. The saved cache
         // contains conversion factors, never authority to identify today's user.
         if (lead is null || lead.HasConflict || lead.ObservedAt > at || lead.UsedPercent is not (>= 0 and <= 100))
@@ -295,7 +337,13 @@ internal static partial class OverviewHeroEstimates
         var resetsAt = lead.ResetsAt;
         var weeklyPrimary = IsWeeklyPrimary(lead.WindowMinutes, lead.WindowName);
         var plan = KnownOpenAiPlan(lead.PlanType) ?? KnownOpenAiPlan(matched?.Window.Plan);
-        var account = string.IsNullOrWhiteSpace(lead.AccountKey) ? null : lead.AccountKey;
+        // A reading that has only become old is worth what it was when it was read, until its round is over. One that a
+        // newer reading puts in doubt is not.
+        var aged = lead.IsLastGood || lead.IsStale || at - lead.ObservedAt >= TimeSpan.FromMinutes(15);
+        // A verified peer says whose an unnamed one is, also when it has become old before the one that repeats it.
+        // Nothing is saved under that name.
+        var owner = lead.AccountKey ?? lead.VerifiedPeer?.Account;
+        var account = string.IsNullOrWhiteSpace(owner) ? null : owner;
         var scopeKey = account is not null && plan is not null
             ? ClaudeQuotaSignalKeys.Digest(JsonSerializer.Serialize(new {
                 account, plan, lead.WindowName, lead.WindowMinutes, tariff = CodexRateLedger.CardVersion,
@@ -312,13 +360,12 @@ internal static partial class OverviewHeroEstimates
             && SameOpenAiReset(fallbackWindow.ResetsAt, resetsAt)
             && !(fallbackWindow is { ObservedAt: { } read, ResetsAt: { } named, RemainingPercent: < 100, WindowMinutes: { } length }
                 && resetsAt is { } newest && BeganAfter(read, named, newest, length));
-        if (lead.IsLastGood || lead.IsStale || at - lead.ObservedAt >= TimeSpan.FromMinutes(15)
-            || resetsAt is not { } liveReset || liveReset <= at)
-            return new(winLabel, null, null, null, "historical", null, null, [])
-            {
-                LastObservation = sameWindow || cachedOpenAi is not null && fallbackWindow is null
-                    ? new(lead.ObservedAt, remPct.Value, ResetsAt: resetsAt) : null
-            };
+        HeroOpenAiColumn Historical() => new(winLabel, null, null, null, "historical", null, null, [])
+        {
+            LastObservation = lead.AccountKey is not null && (sameWindow || cachedOpenAi is not null && fallbackWindow is null)
+                ? new(observedAt, remPct.Value, ResetsAt: resetsAt) : null
+        };
+        if (lead.Waiting is not null || resetsAt is not { } liveReset || liveReset <= at) return Historical();
 
         // A verified peer can support a matched preview, not a persistent account mapping.
         // The per-model fit travels with its forecast; never look up a second, plan-wide ledger.
@@ -336,7 +383,8 @@ internal static partial class OverviewHeroEstimates
         bool CurrentRound(HeroOpenAiColumn? saved) =>
             saved is { ObservedAt: { } savedAt, ResetsAt: { } savedReset }
             && savedAt <= at && savedReset > at && SameOpenAiReset(savedReset, liveReset)
-            && !(saved.RemainingPercent < 100 && BeganAfter(savedAt, savedReset, liveReset, lead.WindowMinutes ?? 0));
+            && !(saved.RemainingPercent < 100 && BeganAfter(savedAt, savedReset, liveReset, lead.WindowMinutes ?? 0))
+            && !OfficialOffers.Between("openai", lead.WindowMinutes ?? 0, savedAt, at);
         var roundCache = CurrentRound(cachedOpenAi) ? cachedOpenAi : null;
         var models = new List<HeroModelQuote>();
 
@@ -389,6 +437,8 @@ internal static partial class OverviewHeroEstimates
             }
         }
 
+        if (aged && models.Count == 0) return Historical();
+
         // Weight = how many times faster a model drains the shared pool per API-equivalent dollar than gpt-6.3-astra.
         // Both sides are of one round, also where the two rows are not. Saved rows bring it with them.
         int astraIdx = models.FindIndex(q => string.Equals(q.ModelId, OpenAiAstra63, StringComparison.OrdinalIgnoreCase));
@@ -415,7 +465,7 @@ internal static partial class OverviewHeroEstimates
         };
         // Only a cold read may borrow a same-round result. A completed
         // forecast also supersedes old prices when it returns no quotes.
-        if (scopeKey is not null && hasForecast && (models.Count > 0 || roundCache is { Models.Length: > 0 }))
+        if (!aged && lead.AccountKey is not null && scopeKey is not null && hasForecast && (models.Count > 0 || roundCache is { Models.Length: > 0 }))
         {
             lock (CacheGate)
             {
@@ -747,6 +797,7 @@ internal static partial class OverviewHeroEstimates
             Phase: "active" or "credits" or "exhausted", RemainingPercent: >= 0 and <= 100, ObservedAt: { } observed,
             ResetsAt: { } reset } || observed > at || at - observed >= QuotaForecastV2Service.ReadingLifetime
             || reset <= at || window.AccountKey == "local" || string.IsNullOrWhiteSpace(window.AccountKey)) return capacity;
+        fit = fit.InForce(at);
         var remaining = OpenAiTenths(window.RemainingPercent.Value);
         var notes = new List<string>();
         CodexCapacityModel Project(CodexCapacityModel model)
@@ -820,6 +871,7 @@ internal static partial class OverviewHeroEstimates
         if (!inOrder) calls.Sort((a, b) => a.At.CompareTo(b.At));
         gaps.Sort();
 
+        var offers = OpenAiOffers(cycles, calls, gaps, readings, plan, at);
         // The round on screen, or none if no reading of its window can be used yet. Then only earlier ones can speak.
         int last = -1;
         for (int i = cycles.Count - 1; i >= 0; i--)
@@ -830,7 +882,7 @@ internal static partial class OverviewHeroEstimates
         OpenAiPerModelCalibration result = default, earlier = default;
         if (own)
         {
-            result = MeasureOpenAiRound(cycles, First(last), last, calls, gaps, readings, plan, at, known: null);
+            result = MeasureOpenAiRound(cycles, First(last), last, calls, gaps, readings, plan, at, known: null, offers.Metered);
             last = First(last) - 1;
         }
         var before = last >= 0 ? cycles[last].MaxReset : (DateTimeOffset?)null;
@@ -839,15 +891,17 @@ internal static partial class OverviewHeroEstimates
         {
             var have = from is null ? earlier : OrEarlier(result, earlier, back: 0);
             if (have is { Astra63RoundUsd: not null, Sol62RoundUsd: not null } || !Whole(First(last))) break;
-            var alone = MeasureOpenAiRound(cycles, First(last), last, calls, gaps, readings, plan, at, have);
+            var alone = MeasureOpenAiRound(cycles, First(last), last, calls, gaps, readings, plan, at, have, offers.Metered);
             earlier = OrEarlier(earlier, alone with { AstraAmbiguous = false, SolAmbiguous = false,
                 AstraEnd = cycles[last].MaxReset, SolEnd = cycles[last].MaxReset }, back);
             last = First(last) - 1;
         }
-        if (from is not null && known?.GetValueOrDefault(rounds) is { } past)
+        // What was measured before an offer was known to hold is of another measure.
+        if (from is not null && known?.GetValueOrDefault(rounds) is { } past && (past.Offers ?? []).SequenceEqual(offers.Stated))
             earlier = OrEarlier(earlier, past with { AstraBack = Back(past.AstraEnd, past.AstraBack), SolBack = Back(past.SolEnd, past.SolBack) }, back: 0);
-        if (known is not null) known[rounds] = earlier;
-        return cycles.Count == 0 && earlier == default ? null : OrEarlier(result, earlier, back: 0);
+        if (known is not null) known[rounds] = offers.Stated.Length == 0 ? earlier : earlier with { Offers = offers.Stated };
+        return cycles.Count == 0 && earlier == default ? null
+            : offers.Stated.Length == 0 ? OrEarlier(result, earlier, back: 0) : OrEarlier(result, earlier, back: 0) with { Offers = offers.Stated };
 
         int First(int index)
         {
@@ -879,7 +933,7 @@ internal static partial class OverviewHeroEstimates
     // An earlier round is asked for the models that are not known yet, if it had enough of them.
     private static OpenAiPerModelCalibration MeasureOpenAiRound(List<OpenAiQuotaCycle> cycles, int first, int last,
         List<ForecastCall> calls, List<DateTimeOffset> gaps, ForecastReading[] readings, string plan, DateTimeOffset at,
-        OpenAiPerModelCalibration? known)
+        OpenAiPerModelCalibration? known, IReadOnlyList<OfficialOffer>? offers = null, List<OpenAiQuotaJump>? seen = null)
     {
         var opened = cycles[first].MinReset.AddDays(-7);
         if (cycles[first].FirstAt < opened) opened = cycles[first].FirstAt;
@@ -908,12 +962,18 @@ internal static partial class OverviewHeroEstimates
                     if (Take(calls[next]) is { } taken) interval[taken.Bucket] += taken.Units;
                     else whole = false;
                 while (gap < gaps.Count && gaps[gap] <= fromAt) gap++;
-                if (!whole || !(fromUsed > 0) || gap < gaps.Count && gaps[gap] <= toAt || interval[0] + interval[1] + interval[2] <= 0m) continue;
+                if (!whole || !(fromUsed > 0) || gap < gaps.Count && gaps[gap] <= toAt || interval[0] + interval[1] + interval[2] <= 0m
+                    || offers?.Any(o => OfficialOffers.Unsettled(o, fromAt, toAt)) == true) continue;
                 jumps.Add(new(toUsed - fromUsed, interval[0], interval[1], interval[2],
                     toAt, fromAt, Math.Max(Resolution(fromAt), Resolution(toAt))));
             }
         }
         for (; next < calls.Count && calls[next].At < until; next++) Take(calls[next]);
+        if (seen is not null)
+        {
+            seen.AddRange(jumps);
+            return default;
+        }
         return FitOpenAiRound(jumps, mix[0], mix[1], mix[2]);
 
         bool Enough(string model)
@@ -939,7 +999,7 @@ internal static partial class OverviewHeroEstimates
             int bucket = string.Equals(c.Model, OpenAiAstra63, StringComparison.OrdinalIgnoreCase) ? 0
                 : string.Equals(c.Model, OpenAiSol62, StringComparison.OrdinalIgnoreCase) ? 1 : 2;
             if (c.At < full) mix[bucket] = mix[bucket].Add(units, usd, c.Tokens);
-            return (bucket, units);
+            return (bucket, units / OfficialOffers.Factor(offers, c.At));
         }
 
         bool Names(DateTimeOffset reset)
@@ -998,18 +1058,25 @@ internal static partial class OverviewHeroEstimates
             DataSource = store.DatabasePath, Mode = SqliteOpenMode.ReadOnly, Pooling = false
         }.ToString());
         await db.OpenAsync(token);
-        await SqliteSession.ConfigureAsync(db, token);
+        await SqliteSession.ConfigureReadOnlyAsync(db, token);
 
+        var saved = new List<(string Key, string Account, string Scope, string Window, double Percent)>();
         foreach (var account in view.Accounts)
         {
             if (string.IsNullOrWhiteSpace(account.AccountKey) || string.IsNullOrWhiteSpace(account.ScopeKey))
                 continue;
             var acct10 = AccountPrefix(account.AccountKey);
             HeroAnthropicAccount? cachedAcct;
+            DateTimeOffset cachedAt;
             lock (CacheGate)
+            {
                 cachedAcct = cache.AnthropicScopes.GetValueOrDefault(account.Slot) == account.ScopeKey
                     ? cache.AnthropicBySlot.GetValueOrDefault(account.Slot) : null;
-            var activePool = SelectClaudeWindow(account.Pools, at);
+                // An older file does not say it. Then it was not before the reading.
+                cachedAt = cache.AnthropicMadeAt.TryGetValue(account.Slot, out var made) ? made : cachedAcct?.ObservedAt ?? at;
+            }
+            // An old reading is worth what it was when it was read, until its round is over.
+            var activePool = SelectClaudeWindow(account.Pools, at) ?? SelectClaudeWindow(account.Pools, at, old: true);
             if (activePool is null)
             {
                 // A reset says nothing about post-reset usage. Retain the
@@ -1025,19 +1092,20 @@ internal static partial class OverviewHeroEstimates
                 }
                 last = LatestClaudeObservation(account.Pools, at, last);
                 result.Add(new HeroAnthropicAccount(account.Slot, "", "", null, null, null, null, null, [])
-                    { LastObservation = last });
+                    { LastObservation = last, Offer = ClaudeOfferNow(db.DataSource, account.ScopeKey, at) });
                 continue;
             }
             var scope = activePool.Scope;
             var obsAt = activePool.ObservedAt;
             var resetAt = activePool.ResetAt;
             var winLabel = scope == "five_hour" ? "5 小时" : "7 天周窗";
-            var pctVal = activePool.RemainingPercent!.Value;
+            var pctVal = activePool.RemainingPercent ?? (double)(100m - (decimal)activePool.UsedPercent!.Value);
             // An explicit idle percentage does not establish a charge window.
             // Never borrow a price, reset or token count from a previous round.
             if (resetAt is null)
             {
-                result.Add(new(account.Slot, scope, winLabel, pctVal, obsAt, null, null, null, []));
+                result.Add(new(account.Slot, scope, winLabel, pctVal, obsAt, null, null, null, [])
+                    { Offer = ClaudeOfferNow(db.DataSource, account.ScopeKey, at) });
                 continue;
             }
             lock (CacheGate)
@@ -1046,7 +1114,16 @@ internal static partial class OverviewHeroEstimates
                     || obsAt >= recent.Last.ObservedAt)
                     cache.ClaudeLatest[account.Slot] = (account.ScopeKey, new(obsAt, pctVal, scope, resetAt));
             }
-            var cal = await CalibrateClaudePoolUsdKeptAsync(db, acct10, account.ScopeKey, scope, pctVal, token);
+            // Nothing of an answer that may be of another measure is used, no single model of it either.
+            if (OfficialOffers.Between("claude", ClaudeMinutes(scope), cachedAt, at)) cachedAcct = null;
+            if (cachedAcct?.WindowScope == scope && SameClaudeReset(cachedAcct.ResetsAt, resetAt)
+                && AnswersFirst(db.DataSource, acct10, account.ScopeKey, cachedAcct))
+            {
+                result.Add(await WithClaudeUseSinceAsync(db, acct10, cachedAcct with { Saved = true }, obsAt, pctVal, null, at, token));
+                saved.Add((KeptKey(db.DataSource, account.ScopeKey, scope), acct10, account.ScopeKey, scope, pctVal));
+                continue;
+            }
+            var cal = (await CalibrateClaudePoolUsdKeptAsync(db, acct10, account.ScopeKey, scope, pctVal, token, at)).InForce(at);
             // A saved account-wide USD amount from an older app can describe
             // Opus 5.5. Only an exact model quote in this same account window
             // may fill a temporarily missing model conversion.
@@ -1054,7 +1131,7 @@ internal static partial class OverviewHeroEstimates
             {
                 var opus = cal.StandardRoundUsd ?? SavedRound(cachedAcct, ClaudeModelPricing.CurrentOpus);
                 var fable = cal.FableRoundUsd ?? SavedRound(cachedAcct, "claude-fable-5-2");
-                cal = AtPercent(new(opus, null, fable, null, Ratio(opus, fable)), pctVal);
+                cal = AtPercent(new(opus, null, fable, null, Ratio(opus, fable)) { Offers = cal.Offers }, pctVal);
             }
 
             rates ??= await ReadAccountModelRatesKeptAsync(db,
@@ -1066,9 +1143,9 @@ internal static partial class OverviewHeroEstimates
             foreach (var (modelId, label) in new[] { (ClaudeModelPricing.CurrentOpus, "Opus 5.6"), ("claude-fable-5-2", "Fable 5.2") })
             {
                 decimal usdPerTok;
-                if (perModelMix.TryGetValue(modelId, out var rate) && rate.Tokens > 0 && rate.UsdPerToken > 0m)
+                if (perModelMix.TryGetValue(modelId, out var rate) && rate > 0m)
                 {
-                    usdPerTok = rate.UsdPerToken;
+                    usdPerTok = rate;
                 }
                 else if (cachedAcct?.Models.FirstOrDefault(m => string.Equals(m.ModelId, modelId, StringComparison.OrdinalIgnoreCase)) is { UsdPerMillion: > 0m } prevM)
                 {
@@ -1089,8 +1166,8 @@ internal static partial class OverviewHeroEstimates
             }
 
             var builtAcct = new HeroAnthropicAccount(account.Slot, scope, winLabel, pctVal, obsAt, resetAt,
-                cal.StandardLeftUsd, cal.StandardRoundUsd, [.. models]);
-            if (models.Any(m => m.ApiRefRoundUsd > 0))
+                cal.StandardLeftUsd, cal.StandardRoundUsd, [.. models]) { Offer = OfficialOffers.Running(cal.Offers, at) };
+            if (activePool.State == "active" && models.Any(m => m.ApiRefRoundUsd > 0))
             {
                 lock (CacheGate)
                 {
@@ -1105,13 +1182,28 @@ internal static partial class OverviewHeroEstimates
                     {
                         cache.AnthropicScopes[account.Slot] = account.ScopeKey;
                         cache.AnthropicBySlot[account.Slot] = builtAcct;
+                        cache.AnthropicMadeAt[account.Slot] = at;
                         dirty = true;
                     }
                 }
             }
-            result.Add(builtAcct);
+            // Never saved: the next answer counts it anew.
+            result.Add(await WithClaudeUseSinceAsync(db, acct10, builtAcct, obsAt, pctVal, cal.Offers, at, token));
         }
 
+        // One pass for all of them, after the loop: what an account without a saved answer has just read is not read twice.
+        if (saved.Count > 0)
+        {
+            var accounts = view.Accounts.Where(a => !string.IsNullOrWhiteSpace(a.AccountKey))
+                .Select(a => AccountPrefix(a.AccountKey!)).ToArray();
+            AnswerAged("saved\u001f" + db.DataSource, new(Environment.TickCount64, db.ConnectionString, () => null,
+                _ => Task.FromResult(false), async own =>
+                {
+                    foreach (var one in saved)
+                        await CalibrateClaudePoolUsdKeptAsync(own, one.Account, one.Scope, one.Window, one.Percent, CancellationToken.None, at);
+                    await ReadAccountModelRatesKeptAsync(own, accounts, at, CancellationToken.None);
+                }, () => { foreach (var one in saved) ClaudeSavedSpent.Add(one.Key); }));
+        }
         return (new([.. result]), dirty);
     }
 
@@ -1149,7 +1241,8 @@ internal static partial class OverviewHeroEstimates
     private static bool HasSharedWeek(ClaudeSchemeBPool[] pools) =>
         pools.Any(p => p.Scope == "weekly_all" && p.State != "inactive");
 
-    internal static ClaudeSchemeBPool? SelectClaudeWindow(ClaudeSchemeBPool[] pools, DateTimeOffset at)
+    /// <param name="old">Also a reading that has only become old. A newer one that is still being checked puts it in doubt.</param>
+    internal static ClaudeSchemeBPool? SelectClaudeWindow(ClaudeSchemeBPool[] pools, DateTimeOffset at, bool old = false)
     {
         ClaudeSchemeBPool? Single(string scope)
         {
@@ -1160,6 +1253,9 @@ internal static partial class OverviewHeroEstimates
                 if (found is not null) return null;
                 found = p;
             }
+            if (old && found is { State: "stale", UsedPercent: >= 0 and <= 100 } && found.ResetAt > at
+                && !found.ConversionReasons.Any(r => r is ClaudeQuotaSignalReader.ResetUnconfirmed or ClaudeQuotaSignalReader.ResetUnexplained))
+                return found;
             return found is { State: "active", RemainingPercent: >= 0 and <= 100 }
                 && found.ObservedAt <= at && at - found.ObservedAt < TimeSpan.FromMinutes(15)
                 && (found.ResetAt > at || found is { ResetAt: null, Source: ClaudeQuotaSources.ClaudeConfigCache,
@@ -1179,7 +1275,15 @@ internal static partial class OverviewHeroEstimates
         decimal? StandardLeftUsd,
         decimal? FableRoundUsd,
         decimal? FableLeftUsd,
-        decimal? FableWeightRatio);
+        decimal? FableWeightRatio)
+    {
+        /// <summary>The published offers that hold for the account. The figures are of the time without any.</summary>
+        internal OfficialOffer[]? Offers { get; init; }
+
+        internal ClaudePoolCalibration InForce(DateTimeOffset at) => OfficialOffers.Factor(Offers, at) is var factor && factor == 1m ? this
+            : this with { StandardRoundUsd = StandardRoundUsd * factor, StandardLeftUsd = StandardLeftUsd * factor,
+                FableRoundUsd = FableRoundUsd * factor, FableLeftUsd = FableLeftUsd * factor };
+    }
 
     // The same reset can have fractional seconds in a snapshot and whole
     // seconds in the log. Never let a missing reset match a saved quote.
@@ -1201,16 +1305,16 @@ internal static partial class OverviewHeroEstimates
     }
 
     // The page asks for these rows every time it is brought to the front, and a glance lasts seconds.
-    // The calibration walks an account's whole reading history and sums usage for every segment, and
-    // the model rates sum thirty days of messages: seconds of work whose result moves only as weeks of
-    // history accumulate. Both are kept for a few minutes. The percentage, the reset time and the
+    // The calibration walks an account's whole reading history and sums usage for every segment: seconds of
+    // work whose result moves only as weeks of history accumulate. The model rates go through two or three
+    // days of messages one by one. Both are kept for a few minutes. The percentage, the reset time and the
     // remaining share are never kept: they are taken from the live reading on every request.
     private static readonly long ClaudeKeptMilliseconds = (long)TimeSpan.FromMinutes(5).TotalMilliseconds;
-    // At: when the figure was last known to be current. ReadAt: when it was worked out. Through: the
-    // newest settled reading of the account at that moment.
-    private readonly record struct KeptCalibration(long At, long ReadAt, string? Through, ClaudePoolCalibration Round);
+    // At: when the figure was last known to be current. ReadAt: when it was worked out, and Made: the same by the clock.
+    // Through: the newest settled reading of the account at that moment.
+    private readonly record struct KeptCalibration(DateTimeOffset Made, long At, long ReadAt, string? Through, ClaudePoolCalibration Round);
     private static readonly Dictionary<string, KeptCalibration> ClaudeCalibrationsKept = new(StringComparer.Ordinal);
-    private static readonly Dictionary<string, (long At, ModelRates Rates)>
+    private static readonly Dictionary<string, (long At, EarlierClaudeUse Earlier, ModelRates Rates)>
         ClaudeModelRatesKept = new(StringComparer.Ordinal);
 
     internal static void ForgetKeptClaudeFigures()
@@ -1220,7 +1324,24 @@ internal static partial class OverviewHeroEstimates
             ClaudeCalibrationsKept.Clear();
             ClaudeModelRatesKept.Clear();
             ClaudeFigureReaders.Clear();
+            ClaudeSavedSpent.Clear();
+            ClaudeEarlierUseKept.Clear();
         }
+    }
+
+    // Right after a start nothing is kept yet, and walking weeks of history from a cold disk takes seconds: the
+    // whole overview waited for it, although the answer of the last run is on the disk. It is given as it was made, with
+    // its own percentage and time, only within the same round, and only until the background pass has read the ledger.
+    // If that pass fails, the next request reads the ledger itself and reports what is wrong.
+    private static readonly HashSet<string> ClaudeSavedSpent = new(StringComparer.Ordinal);
+    private static string KeptKey(string source, string scopeKey, string scope) => source + "\u001f" + scopeKey + "\u001f" + scope;
+    internal static bool AnswersFirst(string source, string acct10, string scopeKey, HeroAnthropicAccount saved)
+    {
+        if (!saved.Models.Any(m => m is { ApiRefRoundUsd: > 0m, RoundTokens: > 0 })) return false;
+        var key = KeptKey(source, scopeKey, saved.WindowScope);
+        lock (CacheGate)
+            return !ClaudeSavedSpent.Contains(key)
+                && !(ClaudeCalibrationsKept.ContainsKey(key) && ClaudeModelRatesKept.ContainsKey(source + "\u001f" + acct10));
     }
 
     // Specs only: makes every kept figure look this much older.
@@ -1231,8 +1352,11 @@ internal static partial class OverviewHeroEstimates
         {
             foreach (var (key, kept) in ClaudeCalibrationsKept.ToArray())
                 ClaudeCalibrationsKept[key] = kept with { At = kept.At - milliseconds, ReadAt = kept.ReadAt - milliseconds };
+            foreach (var (key, kept) in ClaudeEarlierUseKept.ToArray())
+                ClaudeEarlierUseKept[key] = kept with { At = kept.At - milliseconds };
             foreach (var (key, kept) in ClaudeModelRatesKept.ToArray())
-                ClaudeModelRatesKept[key] = (kept.At - milliseconds, kept.Rates);
+                ClaudeModelRatesKept[key] = (kept.At - milliseconds,
+                    kept.Earlier with { ReadAt = kept.Earlier.ReadAt - milliseconds }, kept.Rates);
             foreach (var (key, reader) in ClaudeFigureReaders.ToArray())
                 ClaudeFigureReaders[key] = reader with { AskedAt = reader.AskedAt - milliseconds };
         }
@@ -1255,7 +1379,6 @@ internal static partial class OverviewHeroEstimates
     // Looked after a little before a glance would call the figure aged.
     private static readonly long ClaudeCheckedMilliseconds = ClaudeKeptMilliseconds - 90_000;
     private static readonly long ClaudeWalkedMilliseconds = (long)TimeSpan.FromMinutes(15).TotalMilliseconds;
-    private static readonly long ClaudeRatesRenewedMilliseconds = (long)TimeSpan.FromMinutes(30).TotalMilliseconds;
 
     private static async Task RefreshKeptFigureAsync(string key, FigureReader reader,
         Monitoring.RuntimeOperationMetrics? metrics = null)
@@ -1342,13 +1465,19 @@ internal static partial class OverviewHeroEstimates
         round.StandardRoundUsd is { } standard ? Math.Round(standard * (decimal)remPct / 100m, 2) : null,
         round.FableRoundUsd,
         round.FableRoundUsd is { } fable ? Math.Round(fable * (decimal)remPct / 100m, 2) : null,
-        round.FableWeightRatio);
+        round.FableWeightRatio) { Offers = round.Offers };
 
+    // The figures are kept without any offer, together with those that hold: when one begins or ends, the next answer is
+    // right without a new walk. Whether one holds that only the meter can show is asked again after its beginning.
     internal static async Task<ClaudePoolCalibration> CalibrateClaudePoolUsdKeptAsync(
-        SqliteConnection db, string acct10, string scopeKey, string scope, double remPct, CancellationToken token)
+        SqliteConnection db, string acct10, string scopeKey, string scope, double remPct, CancellationToken token,
+        DateTimeOffset? at = null)
     {
-        var key = db.DataSource + "\u001f" + scopeKey + "\u001f" + scope;
+        var key = KeptKey(db.DataSource, scopeKey, scope);
         var now = Environment.TickCount64;
+        var asked = at ?? DateTimeOffset.UtcNow;
+        bool Crossed(KeptCalibration kept, long tick) =>
+            OfficialOffers.Between("claude", ClaudeMinutes(scope), kept.Made, asked.AddMilliseconds(tick - now));
         var reader = new FigureReader(now, db.ConnectionString,
             () => ClaudeCalibrationsKept.TryGetValue(key, out var kept) ? kept.At + ClaudeCheckedMilliseconds : null,
             StillCurrentAsync, own => ReadAsync(own, CancellationToken.None), () => ClaudeCalibrationsKept.Remove(key));
@@ -1357,7 +1486,7 @@ internal static partial class OverviewHeroEstimates
             ClaudeFigureReaders[key] = reader;
             if (ClaudeCalibrationsKept.TryGetValue(key, out var kept))
             {
-                if (!StillKept(kept.At, now)) AnswerAged(key, reader);
+                if (!StillKept(kept.At, now) || Crossed(kept, now)) AnswerAged(key, reader);
                 return AtPercent(kept.Round, remPct);
             }
         }
@@ -1368,7 +1497,7 @@ internal static partial class OverviewHeroEstimates
             var started = Environment.TickCount64;
             var through = await LatestSettledReadingAsync(own, acct10, scope, cancel);
             var round = await CalibrateClaudePoolUsdAsync(own, acct10, scope, remPct, cancel);
-            lock (CacheGate) ClaudeCalibrationsKept[key] = new(started, started, through, round);
+            lock (CacheGate) ClaudeCalibrationsKept[key] = new(asked.AddMilliseconds(started - now), started, started, through, round);
             return round;
         }
 
@@ -1381,7 +1510,7 @@ internal static partial class OverviewHeroEstimates
             lock (CacheGate)
             {
                 var at = Environment.TickCount64;
-                if (!ClaudeCalibrationsKept.TryGetValue(key, out var kept) || kept.Through != through
+                if (!ClaudeCalibrationsKept.TryGetValue(key, out var kept) || kept.Through != through || Crossed(kept, at)
                     || at - kept.ReadAt >= ClaudeWalkedMilliseconds) return false;
                 ClaudeCalibrationsKept[key] = kept with { At = at };
                 return true;
@@ -1418,8 +1547,8 @@ internal static partial class OverviewHeroEstimates
         var connectionString = db.ConnectionString;
         FigureReader Reader(List<string> ids) => new(now, connectionString,
             () => ids.Min(id => ClaudeModelRatesKept.TryGetValue(Key(id), out var kept)
-                ? kept.At + ClaudeRatesRenewedMilliseconds : (long?)null),
-            // A sum over thirty days: every new response changes it a little.
+                ? kept.At + ClaudeWalkedMilliseconds : (long?)null),
+            // Every new response changes them a little.
             _ => Task.FromResult(false),
             own => ReadAndKeepAsync(own, ids, CancellationToken.None),
             () => ids.ForEach(id => ClaudeModelRatesKept.Remove(Key(id))));
@@ -1436,16 +1565,29 @@ internal static partial class OverviewHeroEstimates
         {
             var started = Environment.TickCount64;
             var today = at.AddMilliseconds(started - now);
-            var read = await ReadAccountModelRatesAsync(connection, ids, today.AddDays(-30), cancel);
-            var older = ids.Where(id => read[id].Count == 0).ToArray();
-            if (older.Length > 0)
-            {
-                var fallback = await ReadAccountModelRatesAsync(connection, older, today.AddDays(-90), cancel);
-                foreach (var id in older) read[id] = fallback[id];
-            }
+            var earlier = new Dictionary<string, EarlierClaudeUse>(StringComparer.OrdinalIgnoreCase);
             lock (CacheGate)
             {
-                foreach (var id in ids) ClaudeModelRatesKept[Key(id)] = (started, read[id]);
+                foreach (var id in ids)
+                    if (ClaudeModelRatesKept.TryGetValue(Key(id), out var kept)
+                        && started - kept.Earlier.ReadAt < (long)AdaptiveWorkloadMeter.Look.TotalMilliseconds)
+                        earlier[id] = kept.Earlier;
+            }
+            var decided = await LastClaudeOwnerDecisionAsync(connection, cancel);
+            foreach (var (id, use) in earlier.ToArray())
+            {
+                if (await OwnerDecidedBeforeAsync(connection, use, decided, cancel)) earlier.Remove(id);
+                else earlier[id] = use with { Decided = decided };
+            }
+            var unknown = ids.Where(id => !earlier.ContainsKey(id)).ToArray();
+            if (unknown.Length > 0)
+            {
+                foreach (var (id, use) in await ReadEarlierClaudeUseAsync(connection, unknown, today, started, decided, cancel)) earlier[id] = use;
+            }
+            var read = await ReadAccountModelRatesAsync(connection, earlier, cancel);
+            lock (CacheGate)
+            {
+                foreach (var id in ids) ClaudeModelRatesKept[Key(id)] = (started, earlier[id], read[id]);
             }
             return read;
         }
@@ -1454,6 +1596,7 @@ internal static partial class OverviewHeroEstimates
     // Joint mixed-interval set-membership LP (A-9 / Appendix C):
     // solves feasible (a, b) with |a * x_standard + b * x_fable - delta_pct| <= eps across all
     // observed same-reset sub-segments, avoiding pooled-family bias when Fable has a higher burn rate.
+    // The figures are of the time without an offer. InForce makes them those of a moment.
     internal static async Task<ClaudePoolCalibration> CalibrateClaudePoolUsdAsync(
         SqliteConnection db, string acct10, string scope, double remPct, CancellationToken token)
     {
@@ -1500,6 +1643,12 @@ internal static partial class OverviewHeroEstimates
             else cycles[^1].Add(pts[i]);
         }
 
+        // Side calls (WebSearch, compact, fork, keep-warm) attributed to this account, once across all cycles. A segment
+        // is skipped for those whose usage is not known. The others are added to the messages.
+        var highCostSideCalls = await ReadAccountHighCostSideCallsAsync(
+            db, acct10, pts[0].At, pts[^1].At, token);
+        var offers = await ClaudeOffersAsync(db, acct10, scope, cycles, [.. highCostSideCalls.Select(x => x.At).Order()], token);
+
         // Use a model's latest observed cycle, with all models from its mixed
         // intervals. An earlier model's charge is a separate unknown even if
         // Anthropic publishes the same price per million tokens for both.
@@ -1512,21 +1661,123 @@ internal static partial class OverviewHeroEstimates
             var cycle = cycles[w];
             if (cycle.Count < 2 || !cycle[0].Reset.HasValue) continue;
             if (fableEvidence.Confirmed && cycle[^1].At < ClaudeModelPricing.Opus56EffectiveAt) break;
+            var side = await ClaudeSideUse.ReadAsync(db, acct10, cycle[0].At, cycle[^1].At, highCostSideCalls, token);
             var segments = new List<ClaudeDebitSegment>();
             var first = cycle[0];
             foreach (var last in cycle.Skip(1))
             {
                 var dp = (double)((decimal)last.Used - (decimal)first.Used);
                 if (dp < 0.8 && !(last == cycle[^1] && dp >= 0.5)) continue;
-                var usage = await ReadSegmentUsdAsync(db, acct10, first.At, last.At, token);
-                if (usage.Count > 0) segments.Add(new(usage, dp));
+                if (!HasTimestampInRange(side.Unknown, first.At, last.At) && !offers.Unsettled(first.At, last.At))
+                {
+                    var usage = await ReadMeteredUsdAsync(db, acct10, offers.Metered, first.At, last.At, token);
+                    if (usage.Count > 0 && side.TryAdd(usage, first.At, last.At, dp, offers.Metered)) segments.Add(new(usage, dp));
+                }
                 first = last;
             }
             opusEvidence.Observe(segments);
             fableEvidence.Observe(segments);
         }
         return AtPercent(new(opusEvidence.Round, null, fableEvidence.Round, null,
-            Ratio(opusEvidence.Round, fableEvidence.Round)), remPct);
+            Ratio(opusEvidence.Round, fableEvidence.Round)) { Offers = offers.Stated }, remPct);
+    }
+
+    internal static bool IsHighCostClaudeSideCall(string? source, string? plugin) =>
+        string.Equals(source, "WebSearch", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(source, "compact", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(source, "fork", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(plugin, "cache-keepwarm", StringComparison.OrdinalIgnoreCase);
+
+    // The resolution of the quota meter in points.
+    private const double ClaudeMeterPoint = 0.1;
+
+    /// <param name="Unknown">When the account made high-cost side calls nobody knows the usage of, in order.</param>
+    private sealed record ClaudeSideUse(DateTimeOffset[] Unknown, ClaudeSideUsage[] Known)
+    {
+        internal static async Task<ClaudeSideUse> ReadAsync(SqliteConnection db, string acct10, DateTimeOffset from,
+            DateTimeOffset to, List<(DateTimeOffset At, string Key)> calls, CancellationToken token)
+        {
+            var book = await ClaudeSideBook.ReadAsync(db, null, from, to, DateTimeOffset.MaxValue, token);
+            return new(
+                [.. calls.Where(x => !book.Settled.Contains(x.Key)).Select(x => x.At)
+                    .Concat(book.Open.Where(x => x.Account == acct10).Select(x => x.At)).Order()],
+                [.. book.Usage.Where(x => x.Account == acct10
+                    && (x.Source == "unrecorded" || IsHighCostClaudeSideCall(x.Source, x.Plugin)))]);
+        }
+
+        /// <summary>
+        /// Adds what the account used beside its messages. False when a turn was only partly in the segment, nobody knows on
+        /// which side the calls were, and by the segment's own rate they move the meter.
+        /// </summary>
+        internal bool TryAdd(Dictionary<string, decimal> usage, DateTimeOffset from, DateTimeOffset to, double points, OfficialOffer[] offers)
+        {
+            var astride = 0m;
+            foreach (var x in Known)
+            {
+                if (x.At <= from || (x.From < x.At ? x.From >= to : x.At > to)) continue;
+                var usd = x.Tokens.Usd / OfficialOffers.Factor(offers, x.At);
+                if (x.At <= to && (x.From == x.At || x.From >= from)) usage[x.Model] = usage.GetValueOrDefault(x.Model) + usd;
+                else astride += usd;
+            }
+            return astride == 0m || (double)(astride / usage.Values.Sum()) * points < ClaudeMeterPoint;
+        }
+    }
+
+    private static async Task<List<(DateTimeOffset At, string Key)>> ReadAccountHighCostSideCallsAsync(
+        SqliteConnection db, string acct10, DateTimeOffset from, DateTimeOffset to, CancellationToken token)
+    {
+        await using (var check = db.CreateCommand())
+        {
+            check.CommandText = """
+                SELECT COUNT(*) FROM sqlite_master
+                WHERE type = 'table' AND name IN ('cc_side_calls', 'claude_signal_decisions');
+                """;
+            if (Convert.ToInt64(await check.ExecuteScalarAsync(token)) < 2)
+                return [];
+        }
+
+        await using var cmd = db.CreateCommand();
+        cmd.CommandText = $"""
+            SELECT s.observed_at, s.source, s.plugin, s.call_key
+            FROM cc_side_calls s
+            JOIN claude_signal_decisions d ON d.id = (
+                SELECT id FROM claude_signal_decisions
+                WHERE event_key = s.call_key
+                ORDER BY id DESC LIMIT 1)
+            WHERE s.observed_at > $from AND s.observed_at <= $to
+              AND d.reason IS NULL
+              AND d.account_key LIKE $acctPrefix
+              AND {TokenScope.Core.Analytics.DeepSeekUsage.ClaudeOnly("s.model")}
+            ORDER BY s.observed_at;
+            """;
+        cmd.Parameters.AddWithValue("$from", ClaudeCodeStore.Format(from));
+        cmd.Parameters.AddWithValue("$to", ClaudeCodeStore.Format(to));
+        cmd.Parameters.AddWithValue("$acctPrefix", acct10 + "%");
+
+        var calls = new List<(DateTimeOffset, string)>();
+        await using var r = await cmd.ExecuteReaderAsync(token);
+        while (await r.ReadAsync(token))
+        {
+            var source = r.IsDBNull(1) ? null : r.GetString(1);
+            var plugin = r.IsDBNull(2) ? null : r.GetString(2);
+            if (!IsHighCostClaudeSideCall(source, plugin)) continue;
+            if (DateTimeOffset.TryParse(r.GetString(0), out var obs))
+                calls.Add((obs, r.GetString(3)));
+        }
+        return calls;
+    }
+
+    private static bool HasTimestampInRange(DateTimeOffset[] sorted, DateTimeOffset fromExclusive, DateTimeOffset toInclusive)
+    {
+        if (sorted.Length == 0 || toInclusive <= fromExclusive) return false;
+        int lo = 0, hi = sorted.Length;
+        while (lo < hi)
+        {
+            int mid = lo + (hi - lo) / 2;
+            if (sorted[mid] <= fromExclusive) lo = mid + 1;
+            else hi = mid;
+        }
+        return lo < sorted.Length && sorted[lo] <= toInclusive;
     }
 
     // Prefer the latest identifiable cycle with more than one independently
@@ -1581,7 +1832,7 @@ internal static partial class OverviewHeroEstimates
         var rows = segments.Select(s => (
             Terms: s.Usd.ToDictionary(k => Array.IndexOf(names, k.Key), k => Q.From((double)k.Value)),
             Points: Q.From(s.Points))).ToArray();
-        var precision = Q.From(0.1);
+        var precision = Q.From(ClaudeMeterPoint);
         Region Constraints(Q slack, bool minimize)
         {
             var r = new Region(names.Length + (minimize ? 1 : 0));
@@ -1645,47 +1896,126 @@ internal static partial class OverviewHeroEstimates
         return totals;
     }
 
-    private static async Task<Dictionary<string, ModelRates>> ReadAccountModelRatesAsync(
-        SqliteConnection db, IReadOnlyList<string> accounts, DateTimeOffset since, CancellationToken token)
+    // What a million Tokens costs comes from the last day a model was used, by the rule of the unified forecast and for
+    // every account alone: an average of thirty days notices a new way of working only weeks later.
+    // What was used a day ago or earlier changes its price only by being used again, so weeks of messages are gone through
+    // once a day, and at the next renewal when a message from before `Until` has been given to an account since: it was
+    // stored late, or it has moved. Every renewal reads what came after `Until` and the day before it.
+    // Decided: the last such decision that has been looked at. Calls: the last hundred of every model that are older than
+    // that day. Settled: the models that had a hundred, whose price needs nothing else.
+    private sealed record EarlierClaudeUse(
+        long ReadAt, long Decided, DateTimeOffset Until, List<PricedUnifiedCall> Calls, ModelRates Rates, HashSet<string> Settled)
     {
-        var byAccount = accounts.ToDictionary(id => id,
-            _ => new Dictionary<string, (long Tokens, decimal Usd)>(StringComparer.OrdinalIgnoreCase),
-            StringComparer.OrdinalIgnoreCase);
+        public DateTimeOffset ReadAgainFrom => Until - AdaptiveWorkloadMeter.Look;
+    }
+
+    // Whose a message is gets a row of its own when it is stored, and another one whenever that changes.
+    private static async Task<long> LastClaudeOwnerDecisionAsync(SqliteConnection db, CancellationToken token)
+    {
+        await using var cmd = db.CreateCommand();
+        cmd.CommandText = "SELECT COALESCE(MAX(decision_id), 0) FROM cc_attribution_decisions;";
+        return (long)(await cmd.ExecuteScalarAsync(token))!;
+    }
+
+    // Goes through the decisions made since the last renewal, never through the messages.
+    private static async Task<bool> OwnerDecidedBeforeAsync(SqliteConnection db, EarlierClaudeUse use, long decided, CancellationToken token)
+    {
+        await using var cmd = db.CreateCommand();
+        cmd.CommandText = """
+            SELECT EXISTS (SELECT 1 FROM cc_attribution_decisions d CROSS JOIN cc_messages m ON m.message_key = d.message_key
+                           WHERE d.decision_id > $seen AND d.decision_id <= $decided AND m.observed_at <= $until);
+            """;
+        cmd.Parameters.AddWithValue("$seen", use.Decided);
+        cmd.Parameters.AddWithValue("$decided", decided);
+        cmd.Parameters.AddWithValue("$until", ClaudeCodeStore.Format(use.Until));
+        return (long)(await cmd.ExecuteScalarAsync(token))! != 0;
+    }
+
+    private static async Task<Dictionary<string, EarlierClaudeUse>> ReadEarlierClaudeUseAsync(
+        SqliteConnection db, IReadOnlyList<string> accounts, DateTimeOffset at, long readAt, long decided, CancellationToken token)
+    {
+        var until = at - AdaptiveWorkloadMeter.Look;
+        var calls = await ReadClaudeCallsAsync(db, accounts, at.AddDays(-30), until, token);
+        var idle = accounts.Where(id => calls[id].Count == 0).ToArray();
+        if (idle.Length > 0)
+        {
+            foreach (var (id, own) in await ReadClaudeCallsAsync(db, idle, at.AddDays(-90), at.AddDays(-30), token)) calls[id] = own;
+        }
+        return calls.ToDictionary(account => account.Key, account =>
+        {
+            var models = account.Value.GroupBy(call => call.NormalizedModel, StringComparer.Ordinal).ToArray();
+            return new EarlierClaudeUse(readAt, decided, until,
+                [.. models.SelectMany(own => own.TakeLast(AdaptiveWorkloadMeter.MinCalls))
+                    .Where(call => call.Call.At <= until - AdaptiveWorkloadMeter.Look).OrderBy(call => call.Call.At)],
+                ClaudeRatesOf(account.Value),
+                models.Where(own => own.Count() >= AdaptiveWorkloadMeter.MinCalls).Select(own => own.Key).ToHashSet(StringComparer.Ordinal));
+        }, StringComparer.OrdinalIgnoreCase);
+    }
+
+    private static async Task<Dictionary<string, ModelRates>> ReadAccountModelRatesAsync(
+        SqliteConnection db, IReadOnlyDictionary<string, EarlierClaudeUse> accounts, CancellationToken token)
+    {
+        var recent = await ReadClaudeCallsAsync(db, [.. accounts.Keys], accounts.Values.Min(use => use.ReadAgainFrom), null, token);
+        return accounts.ToDictionary(account => account.Key, account =>
+        {
+            var earlier = account.Value;
+            var used = recent[account.Key].Where(call => call.Call.At > earlier.Until)
+                .Select(call => call.NormalizedModel).ToHashSet(StringComparer.Ordinal);
+            if (used.Count == 0) return earlier.Rates;
+            var rates = ClaudeRatesOf([.. earlier.Calls, .. recent[account.Key].Where(call => call.Call.At > earlier.ReadAgainFrom)]);
+            foreach (var model in earlier.Settled)
+                if (!used.Contains(model) && earlier.Rates.TryGetValue(model, out var rate)) rates[model] = rate;
+            return rates;
+        }, StringComparer.OrdinalIgnoreCase);
+    }
+
+    private static ModelRates ClaudeRatesOf(List<PricedUnifiedCall> calls) => AdaptiveWorkloadMeter.Compute(calls)
+        .UsdPerMillionByModel.ToDictionary(rate => rate.Key, rate => rate.Value / 1_000_000m, StringComparer.OrdinalIgnoreCase);
+
+    // Oldest first, and no more than the meter looks at: the last day of every model and of the account, or a hundred calls.
+    private static async Task<Dictionary<string, List<PricedUnifiedCall>>> ReadClaudeCallsAsync(
+        SqliteConnection db, IReadOnlyList<string> accounts, DateTimeOffset after, DateTimeOffset? until, CancellationToken token)
+    {
+        var parameters = accounts.Select((_, i) => "$id" + i).ToArray();
         await using var cmd = db.CreateCommand();
         // Prefixes are the same ten hex digits used in the quota ledger.
         // Bind values as parameters, including when only one slot is cold.
-        var parameters = accounts.Select((_, i) => "$id" + i).ToArray();
         cmd.CommandText = $"""
-            SELECT substr(a.account, 1, 10) COLLATE NOCASE AS owner, m.model,
-                   SUM(m.input_tokens), SUM(m.output_tokens),
-                   SUM(m.cache_write_5m_tokens), SUM(m.cache_write_1h_tokens), SUM(m.cache_read_tokens), m.speed
+            SELECT substr(a.account, 1, 10) COLLATE NOCASE AS owner, m.model, m.speed, m.observed_at, m.input_tokens,
+                   m.cache_read_tokens, m.cache_write_5m_tokens, m.cache_write_1h_tokens, m.output_tokens
             FROM cc_messages m
             JOIN cc_message_attribution a ON a.message_key = m.message_key
-            WHERE m.observed_at >= $since AND substr(a.account, 1, 10) COLLATE NOCASE IN ({string.Join(",", parameters)})
+            WHERE m.observed_at > $after AND m.observed_at <= $until
+              AND substr(a.account, 1, 10) COLLATE NOCASE IN ({string.Join(",", parameters)})
               AND {TokenScope.Core.Analytics.DeepSeekUsage.ClaudeOnly("m.model")}
-            GROUP BY owner, m.model, m.speed;
+            ORDER BY m.observed_at DESC;
             """;
         for (var i = 0; i < accounts.Count; i++) cmd.Parameters.AddWithValue(parameters[i], accounts[i]);
-        cmd.Parameters.AddWithValue("$since", ClaudeCodeStore.Format(since));
+        cmd.Parameters.AddWithValue("$after", ClaudeCodeStore.Format(after));
+        cmd.Parameters.AddWithValue("$until", until is { } end ? ClaudeCodeStore.Format(end) : "9999");
+        var result = accounts.ToDictionary(id => id, _ => (Calls: new List<PricedUnifiedCall>(),
+            Models: new Dictionary<string, (DateTimeOffset From, int Calls)>(StringComparer.Ordinal)), StringComparer.OrdinalIgnoreCase);
         await using var r = await cmd.ExecuteReaderAsync(token);
         while (await r.ReadAsync(token))
         {
-            var norm = ClaudeModelPricing.NormalizeModel(r.IsDBNull(1) ? null : r.GetString(1));
-            if (string.IsNullOrEmpty(norm)) continue;
-            long inp = r.GetInt64(2), outp = r.GetInt64(3), cw5 = r.GetInt64(4), cw1 = r.GetInt64(5), cr = r.GetInt64(6);
-            long tok = inp + outp + cw5 + cw1 + cr;
-            if (tok <= 0) continue;
-            var speed = r.IsDBNull(7) ? null : r.GetString(7);
-            var usd = ClaudeModelPricing.Estimate(norm, inp, outp, cw5, cw1, cr, speed) ?? 0m;
-            if (string.Equals(speed, "fast", StringComparison.OrdinalIgnoreCase)) norm += ":fast";
-            if (usd <= 0m) continue;
-            var totals = byAccount[r.GetString(0)];
-            var prev = totals.GetValueOrDefault(norm);
-            totals[norm] = (prev.Tokens + tok, prev.Usd + usd);
+            var model = ClaudeModelPricing.NormalizeModel(r.IsDBNull(1) ? null : r.GetString(1));
+            if (string.IsNullOrEmpty(model) || !DateTimeOffset.TryParse(r.GetString(3), out var observed)) continue;
+            var speed = r.IsDBNull(2) ? "standard" : r.GetString(2);
+            if (string.Equals(speed, "fast", StringComparison.OrdinalIgnoreCase)) model += ":fast";
+            var (calls, models) = result[r.GetString(0)];
+            var known = models.GetValueOrDefault(model, (From: observed - AdaptiveWorkloadMeter.Look, Calls: 0));
+            var inUse = calls.Count == 0 || observed > calls[0].Call.At - AdaptiveWorkloadMeter.Look;
+            if (!inUse && observed <= known.From && known.Calls >= AdaptiveWorkloadMeter.MinCalls) continue;
+            var call = new UnifiedCall(observed, "claude", r.GetString(1), speed,
+                r.GetInt64(4), r.GetInt64(5), r.GetInt64(6), r.GetInt64(7), r.GetInt64(8));
+            if (call.TotalTokens <= 0) continue;
+            models[model] = known with { Calls = known.Calls + 1 };
+            var quote = UnifiedRateCardRegistry.Default.Price(call);
+            // A model without a list price has none here either. Its calls still belong to the account's mix.
+            calls.Add(new(call, model, quote.Tier == ForecastPriceTier.ExactOfficial ? quote : quote with { ApiUsd = 0m }));
         }
-        return byAccount.ToDictionary(group => group.Key, group => group.Value.ToDictionary(
-            item => item.Key, item => (item.Value.Tokens, item.Value.Usd / item.Value.Tokens),
-            StringComparer.OrdinalIgnoreCase), StringComparer.OrdinalIgnoreCase);
+        foreach (var (calls, _) in result.Values) calls.Reverse();
+        return result.ToDictionary(account => account.Key, account => account.Value.Calls, StringComparer.OrdinalIgnoreCase);
     }
 
     // ── Antigravity Gemini whole-cycle calibration ──────────────────────────────────────────
@@ -1715,29 +2045,70 @@ internal static partial class OverviewHeroEstimates
             + t.CachedInput!.Value * AgGeminiCachedUsdPerMillion
             + t.OutputTokens!.Value * AgGeminiOutputUsdPerMillion) / 1_000_000m;
 
+    private static bool IsTransientRollbackGlitch(AgCalibrationSample[] sorted, int index, double prevUsed)
+    {
+        var curr = sorted[index];
+        for (int j = index + 1; j < sorted.Length; j++)
+        {
+            var next = sorted[j];
+            if (next.CheckedAt - curr.CheckedAt > TimeSpan.FromMinutes(15))
+                break;
+            bool sameReset = curr.ResetAt is { } ra && next.ResetAt is { } rb
+                && (rb - ra).Duration() < TimeSpan.FromMinutes(10);
+            if (sameReset && next.UsedPercent >= prevUsed - 1.0)
+                return true;
+        }
+        return false;
+    }
+
     private static List<(AgCycle Cycle, AgCalibrationSample[] Samples, double[] Settled)> SplitSettledCycles(
         IReadOnlyList<AgCalibrationSample> history)
     {
         var sorted = history.OrderBy(h => h.CheckedAt).ToArray();
         var result = new List<(AgCycle, AgCalibrationSample[], double[])>();
-        int start = 0;
-        for (int i = 1; i <= sorted.Length; i++)
+        var current = new List<AgCalibrationSample>();
+
+        void Flush()
         {
-            bool sameCycle = i < sorted.Length
-                && sorted[i - 1].ResetAt is { } ra && sorted[i].ResetAt is { } rb
-                && (rb - ra).Duration() < TimeSpan.FromMinutes(10);
-            if (sameCycle) continue;
-            if (i > start)
-            {
-                var cycle = sorted[start..i];
-                var settled = new double[cycle.Length];
-                settled[^1] = cycle[^1].UsedPercent;
-                for (int k = cycle.Length - 2; k >= 0; k--)
-                    settled[k] = Math.Min(cycle[k].UsedPercent, settled[k + 1]);
-                result.Add((new AgCycle(cycle[0].CheckedAt, cycle[^1].CheckedAt, settled[0], settled[^1]), cycle, settled));
-            }
-            start = i;
+            if (current.Count == 0) return;
+            var cycle = current.ToArray();
+            var settled = new double[cycle.Length];
+            settled[^1] = cycle[^1].UsedPercent;
+            for (int k = cycle.Length - 2; k >= 0; k--)
+                settled[k] = Math.Min(cycle[k].UsedPercent, settled[k + 1]);
+            result.Add((new AgCycle(cycle[0].CheckedAt, cycle[^1].CheckedAt, settled[0], settled[^1]), cycle, settled));
+            current.Clear();
         }
+
+        for (int i = 0; i < sorted.Length; i++)
+        {
+            var sample = sorted[i];
+            if (current.Count > 0)
+            {
+                var prev = current[^1];
+                bool sameReset = prev.ResetAt is { } ra && sample.ResetAt is { } rb
+                    && (rb - ra).Duration() < TimeSpan.FromMinutes(10);
+                // Detect real mid-cycle quota rollbacks (full reset to 0%, missed-zero rollback,
+                // or partial rollback > 2.9 points) when ResetAt stays unchanged, while ignoring
+                // transient dip polls that rebound within 15 minutes.
+                double drop = prev.UsedPercent - sample.UsedPercent;
+                bool midCycleRollback = sameReset && (
+                    drop > 2.9
+                    || (sample.UsedPercent <= 0.01 && prev.UsedPercent >= 2.0));
+                if (midCycleRollback)
+                {
+                    if (IsTransientRollbackGlitch(sorted, i, prev.UsedPercent))
+                        continue;
+                    Flush();
+                }
+                else if (!sameReset)
+                {
+                    Flush();
+                }
+            }
+            current.Add(sample);
+        }
+        Flush();
         return result;
     }
 
@@ -1751,7 +2122,9 @@ internal static partial class OverviewHeroEstimates
         long? cachedFiveHourRound = null,
         long? cachedWeeklyRound = null,
         decimal? cachedFiveHourRoundUsd = null,
-        decimal? cachedWeeklyRoundUsd = null)
+        decimal? cachedWeeklyRoundUsd = null,
+        DateTimeOffset? fiveHourReadAt = null,
+        DateTimeOffset? weeklyReadAt = null)
     {
         fiveHourHistory ??= [];
         weeklyHistory ??= [];
@@ -1814,15 +2187,19 @@ internal static partial class OverviewHeroEstimates
         var cycles5 = SplitSettledCycles(fiveHourHistory);
         var cyclesW = SplitSettledCycles(weeklyHistory);
 
-        long? CalibrateWindow(List<(AgCycle Cycle, AgCalibrationSample[] Samples, double[] Settled)> cycles)
+        var offers5 = GoogleOffers(300, cycles5, (from, to) => RangeSum(from, to).Equiv);
+        var offersW = GoogleOffers(10080, cyclesW, (from, to) => RangeSum(from, to).Equiv);
+
+        long? CalibrateWindow(List<(AgCycle Cycle, AgCalibrationSample[] Samples, double[] Settled)> cycles, HeldOffers offers)
         {
             var valid = new List<(double Dp, decimal Equiv, decimal Implied)>();
-            foreach (var (c, _, _) in cycles)
+            foreach (var (c, _, _) in CutAtEdges(cycles, offers))
             {
                 double dp = c.SettledEnd - c.SettledStart;
                 if (dp < 0.5) continue;
                 var (cycleEquiv, cycleTok) = RangeSum(c.Start, c.End);
                 if (cycleEquiv <= 0m || cycleTok <= 0m) continue;
+                cycleEquiv /= OfficialOffers.Factor(offers.Metered, c.End);
                 decimal implied = cycleEquiv / (decimal)dp * 100m / avgEquivPerTok;
                 valid.Add((dp, cycleEquiv, implied));
             }
@@ -1841,11 +2218,11 @@ internal static partial class OverviewHeroEstimates
             decimal sumEquiv = valid.Sum(v => v.Equiv);
             double sumDp = valid.Sum(v => v.Dp);
             if (sumDp <= 0) return null;
-            return SafeLong(sumEquiv / (decimal)sumDp * 100m / avgEquivPerTok);
+            return SafeLong(sumEquiv / (decimal)sumDp * 100m / avgEquivPerTok * OfficialOffers.Factor(offers.Stated, at));
         }
 
-        long? direct5h = CalibrateWindow(cycles5);
-        long? directWeekly = CalibrateWindow(cyclesW);
+        long? direct5h = CalibrateWindow(cycles5, offers5);
+        long? directWeekly = CalibrateWindow(cyclesW, offersW);
 
         // 5. Observed 5h→Weekly physical ratio from simultaneous same-reset cycles.
         var wTimes = new List<DateTimeOffset>();
@@ -1879,8 +2256,11 @@ internal static partial class OverviewHeroEstimates
         }
         double sumD5 = 0, sumDw = 0;
         int pairs = 0;
+        // Two offers that do not cover the same days change the ratio itself: then only cycles under today's rates count.
+        var uneven = !offers5.Stated.Select(o => (o.From, o.Until, o.Factor)).SequenceEqual(offersW.Stated.Select(o => (o.From, o.Until, o.Factor)));
         foreach (var (c, _, _) in cycles5)
         {
+            if (uneven && offers5.Stated.Concat(offersW.Stated).Any(o => c.Start < o.From && o.From <= at || c.Start < o.Until && o.Until <= at)) continue;
             double d5 = c.SettledEnd - c.SettledStart;
             if (d5 < 1.0) continue;
             int ws = NearestWeekly(c.Start), we = NearestWeekly(c.End);
@@ -1891,12 +2271,17 @@ internal static partial class OverviewHeroEstimates
             sumDw += dw;
             pairs++;
         }
-        double observedRatio = pairs >= 1 && sumDw > 0 ? Math.Clamp(sumD5 / sumDw, 2.0, 8.0) : 4.0;
+        bool hasObservedRatio = pairs >= 1 && sumDw > 0;
+        double observedRatio = hasObservedRatio ? Math.Clamp(sumD5 / sumDw, 2.0, 8.0) : 4.0;
 
+        bool usedCachedWeekly = !directWeekly.HasValue && !hasObservedRatio && cachedWeeklyRound.HasValue;
         long? fiveHourRound = direct5h ?? cachedFiveHourRound;
         long? weeklyRound = directWeekly
-            ?? (fiveHourRound.HasValue ? SafeLong(fiveHourRound.Value * (decimal)observedRatio) : cachedWeeklyRound);
-        if (fiveHourRound.HasValue && weeklyRound.HasValue
+            ?? (hasObservedRatio && fiveHourRound.HasValue
+                ? SafeLong(fiveHourRound.Value * (decimal)observedRatio)
+                : cachedWeeklyRound
+                    ?? (fiveHourRound.HasValue ? SafeLong(fiveHourRound.Value * (decimal)observedRatio) : null));
+        if (!usedCachedWeekly && fiveHourRound.HasValue && weeklyRound.HasValue
             && SafeLong(fiveHourRound.Value * 1.5m) is { } floor && weeklyRound.Value < floor)
         {
             weeklyRound = SafeLong(fiveHourRound.Value * (decimal)observedRatio);
@@ -1929,8 +2314,28 @@ internal static partial class OverviewHeroEstimates
         var weeklyRem = ResolveRemaining(weeklyCurrentRemaining, weeklyHistory);
         var (fiveHourLeftUsd, fiveHourRoundUsd) = ApiUsd(fiveHourRound, fiveHourRem, cachedFiveHourRoundUsd);
         var (weeklyLeftUsd, weeklyRoundUsd) = ApiUsd(weeklyRound, weeklyRem, cachedWeeklyRoundUsd);
-        return (new AgWindowEstimate(fiveHourRound, Left(fiveHourRound, fiveHourRem), fiveHourRem, fiveHourLeftUsd, fiveHourRoundUsd),
-                new AgWindowEstimate(weeklyRound, Left(weeklyRound, weeklyRem), weeklyRem, weeklyLeftUsd, weeklyRoundUsd));
+
+        // 8. What came after the reading, in the unit that the round was measured in.
+        HeroSince? Since(DateTimeOffset? read, double? rem, long? round, decimal? usd, HeldOffers offers)
+        {
+            if (read is not { } from || from >= at || rem is not { } left || round is not > 0) return null;
+            decimal used = 0m, tokens = 0m;
+            // The round is that of now. What was used under another offer took another part of it.
+            foreach (var to in offers.Stated.SelectMany(o => new[] { o.From, o.Until }).Where(edge => edge > from && edge < at).Append(at).Order().ToArray())
+            {
+                // An offer begins with the moment of its edge.
+                var last = to.AddTicks(-1);
+                var (equiv, tok) = RangeSum(from.AddTicks(1), last);
+                used += equiv * OfficialOffers.Factor(offers.Stated, at) / OfficialOffers.Factor(offers.Stated, last);
+                tokens += tok;
+                from = last;
+            }
+            return HeroSince.Of(read.Value, left, SafeLong(tokens) ?? 0, used / avgEquivPerTok / round.Value, round, usd);
+        }
+        return (new AgWindowEstimate(fiveHourRound, Left(fiveHourRound, fiveHourRem), fiveHourRem, fiveHourLeftUsd, fiveHourRoundUsd,
+                    Since(fiveHourReadAt, fiveHourRem, fiveHourRound, fiveHourRoundUsd, offers5)),
+                new AgWindowEstimate(weeklyRound, Left(weeklyRound, weeklyRem), weeklyRem, weeklyLeftUsd, weeklyRoundUsd,
+                    Since(weeklyReadAt, weeklyRem, weeklyRound, weeklyRoundUsd, offersW)));
     }
 
     private static HeroObservedColumn BuildObservedColumn(
@@ -1990,16 +2395,21 @@ internal static partial class OverviewHeroEstimates
             var gemini = inst.Pools.Where(p => string.Equals(p.GroupName ?? p.PoolName, "Gemini Models",
                 StringComparison.OrdinalIgnoreCase) || p.GroupName is null &&
                 p.PoolName.StartsWith("Gemini ", StringComparison.OrdinalIgnoreCase)).ToArray();
-            AgPool? Live(int seconds)
+            // A reading that has only become old, or that nothing could be read after, is worth what it was when it was
+            // read, until its round is over. Whatever a later reading leaves out or names otherwise is withdrawn.
+            var newest = inst.Pools.Max(p => p.Last?.CheckedAt);
+            AgPoint? Reading(AgPool? p) => p?.Current ?? (p?.Last?.ResetAt > at && p.Last.CheckedAt == newest
+                && !p.Reasons.Contains("conflict") ? p.Last : null);
+            AgPool? Latest(int seconds)
             {
-                var active = gemini.Where(p => p.WindowSeconds == seconds && p.Current?.RemainingPercent is not null)
-                    .OrderByDescending(p => p.Current!.CheckedAt).ToArray();
-                if (active.Length > 1 && active[0].Current!.CheckedAt == active[1].Current!.CheckedAt)
+                var read = gemini.Where(p => p.WindowSeconds == seconds && Reading(p)?.RemainingPercent is not null)
+                    .OrderByDescending(p => Reading(p)!.CheckedAt).ToArray();
+                if (read.Length > 1 && Reading(read[0])!.CheckedAt == Reading(read[1])!.CheckedAt)
                     return null;
-                return active.FirstOrDefault();
+                return read.FirstOrDefault();
             }
-            var pool5 = Live(18000);
-            var poolW = Live(604800);
+            var pool5 = Latest(18000);
+            var poolW = Latest(604800);
             if (pool5 is null && poolW is null) continue;
 
             // A percentage read after the last known call would be priced with calls that are not there.
@@ -2010,7 +2420,7 @@ internal static partial class OverviewHeroEstimates
                 if (current.MappingSource == "t3_cache_window_id")
                 {
                     var oldName = current.WindowSeconds == 18000 ? "Gemini Models · 5-hour" : "Gemini Models · Weekly";
-                    var first = current.History.Min(p => (DateTimeOffset?)p.CheckedAt) ?? current.Current!.CheckedAt;
+                    var first = current.History.Min(p => (DateTimeOffset?)p.CheckedAt) ?? Reading(current)!.CheckedAt;
                     history = history.Concat(pools.Where(p => p.PoolName == oldName && p.WindowSeconds == current.WindowSeconds)
                         .SelectMany(p => p.History).Where(h => h.CheckedAt < first));
                 }
@@ -2019,39 +2429,46 @@ internal static partial class OverviewHeroEstimates
             }
             var hist5 = Samples(gemini, pool5);
             var histW = Samples(gemini, poolW);
+            // InstanceKey embeds BootId and changes on every restart; Owner is the stable
+            // cross-restart identity for persisted hero calibration scope.
+            var googleScope = inst.Owner ?? inst.InstanceKey;
             HeroObservedWindow? cached5h, cachedWk;
             lock (CacheGate)
             {
-                var sameInstance = view.Instances.Length == 1 && cache.GoogleScope == inst.InstanceKey;
-                cached5h = sameInstance ? cache.GoogleByKind.GetValueOrDefault("5h") : null;
-                cachedWk = sameInstance ? cache.GoogleByKind.GetValueOrDefault("weekly") : null;
+                var sameInstance = view.Instances.Length == 1
+                    && !string.IsNullOrWhiteSpace(googleScope)
+                    && cache.GoogleScope == googleScope;
+                HeroObservedWindow? Kept(string kind, int minutes) => sameInstance && cache.GoogleByKind.GetValueOrDefault(kind) is { } kept
+                    && !OfficialOffers.Between("google", minutes, kept.ObservedAt ?? at, at) ? kept : null;
+                (cached5h, cachedWk) = (Kept("5h", 300), Kept("weekly", 10080));
             }
 
             // A combined usage stream is not proof of spending on any
             // particular instance. Keep native readings on the detail page.
             var (est5, estW) = CalibrateAntigravityWindows(
-                hist5, pool5?.Current?.RemainingPercent,
-                histW, poolW?.Current?.RemainingPercent,
+                hist5, Reading(pool5)?.RemainingPercent,
+                histW, Reading(poolW)?.RemainingPercent,
                 view.Instances.Length == 1 ? agTurns : [], at,
                 cached5h?.RoundTokens, cachedWk?.RoundTokens,
-                cached5h?.ApiRefRoundUsd, cachedWk?.ApiRefRoundUsd);
+                cached5h?.ApiRefRoundUsd, cachedWk?.ApiRefRoundUsd,
+                Reading(pool5)?.CheckedAt, Reading(poolW)?.CheckedAt);
 
             foreach (var (kind, pool, est) in new[] { ("5h", pool5, est5), ("weekly", poolW, estW) })
             {
-                if (pool?.Current?.RemainingPercent is null || !est.RemainingPercent.HasValue) continue;
-                var label = pool.GroupName ?? pool.PoolName;
-                var obsAt = pool.Current.CheckedAt;
-                var resetAt = pool.Current.ResetAt;
+                if (Reading(pool) is not { RemainingPercent: not null } reading || !est.RemainingPercent.HasValue) continue;
+                var label = pool!.GroupName ?? pool.PoolName;
+                var obsAt = reading.CheckedAt;
+                var resetAt = reading.ResetAt;
                 var winLabel = kind == "5h" ? "5 小时" : "7 天周窗";
                 var builtWin = new HeroObservedWindow(kind, winLabel, label, est.RemainingPercent.Value, obsAt, resetAt,
                     est.LeftTokens, est.RoundTokens, est.ApiRefLeftUsd, est.ApiRefRoundUsd);
-                if (est.RoundTokens.HasValue && view.Instances.Length == 1)
+                if (pool.Current is not null && est.RoundTokens.HasValue && view.Instances.Length == 1 && !string.IsNullOrWhiteSpace(googleScope))
                 {
                     lock (CacheGate)
                     {
-                        if (cache.GoogleScope != inst.InstanceKey)
+                        if (cache.GoogleScope != googleScope)
                         {
-                            cache.GoogleScope = inst.InstanceKey;
+                            cache.GoogleScope = googleScope;
                             cache.GoogleByKind.Clear();
                         }
                         if (!cache.GoogleByKind.TryGetValue(kind, out var old)
@@ -2064,7 +2481,8 @@ internal static partial class OverviewHeroEstimates
                         }
                     }
                 }
-                windows.Add(builtWin);
+                // Never saved: the next answer counts it anew.
+                windows.Add(builtWin with { Since = est.Since });
             }
         }
 

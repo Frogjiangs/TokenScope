@@ -126,7 +126,7 @@ test("Scheme B paints two native cards and only the selected account's three low
     assert.match(cards,/data-slot-account="school" aria-pressed="true"[\s\S]+data-slot-account="personal" aria-pressed="false"/);
     assert.match(cards,/data-ring="live:81"/);
     assert.match(cards,/data-ring="live:24"/);
-    assert.match(cards,/Opus 5\.6 81% · 限制池 A、B · A · 5小时 · 重置 .*B · 周池 · 重置/);
+    assert.match(cards,/Opus 5\.6 81% · 限制池 A、B · A · 5 小时额度 · 重置 .*B · 7 天额度 · 重置/);
     assert.equal(cards.match(/未换算 · 阶段 A/g)?.length,1);
     assert.match(cards,/缺订阅扣量权重；同池闭合跳变未证实/);
     assert.doesNotMatch(cards,/· Min|未分 TTL/);
@@ -204,7 +204,7 @@ test("Google reads W3 windowSeconds directly, preserves observations on refresh 
   try {
     await h.deliver(observations,observationBody,stamp(900));
     const windows = h.body("gg-r1a");
-    assert.match(windows,/实际原生组[\s\S]*5 小时[\s\S]*每周[\s\S]*未给时长/);
+    assert.match(windows,/实际原生组[\s\S]*5 小时[\s\S]*7 天[\s\S]*未给时长/);
     assert.match(windows,/data-ring="live:0"/);
     assert.doesNotMatch(windows,/opaque-id|Gemini 不用作窗口/);
     assert.match(h.read("gg-r2a","Home"),/余 45\.0%/);
@@ -272,7 +272,7 @@ test("Native meter references survive reordering; the footer lists only real lim
       {...week,poolKey:"opus",scope:"weekly_opus"},short];
     await h.deliver(scheme,schemeBody(a,personal),stamp(600));
     const cards = h.body("an-r1a"), left = cards.split("</button>")[0];
-    assert.match(left,/A · 5小时.*\n[\s\S]*B · 周池[\s\S]*C · Opus周池/);
+    assert.match(left,/A · 5 小时额度.*\n[\s\S]*B · 7 天额度[\s\S]*C · Opus 7 天额度/);
     assert.match(left,/未换算 · 阶段 A · 存在未分 TTL 的缓存写入/);
     assert.doesNotMatch(left,/缺订阅扣量权重|Cowork|<a /);
     assert.match(cards,/<\/button><\/div>\s*<a href="#claude-pools">另有 1 个池/);

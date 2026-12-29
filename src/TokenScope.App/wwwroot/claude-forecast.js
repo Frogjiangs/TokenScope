@@ -2,8 +2,8 @@
 // only verified short handles, never a name-based or prefix-based fallback.
 import { idleClaudeSnapshot, known, number, createSupplierPlot, glanceAmount, glanceEntries, glancePercent,
   glanceReason, glanceRouteGap, supplierFlow, writeGlanceSlot, waitSteps, waitNote, firstNote, failNote,
-  figureReset, figureSeen } from "./t3-dashboard.js";
-import { claudeFigureId, figureFor, leftText, quotaWords } from "./quota-figures.js";
+  figureReset, figureSeen, claudeAccountName } from "./t3-dashboard.js";
+import { claudeFigureId, clockTolerance, figureFor, leftText, listedClaudeScope, quotaWords } from "./quota-figures.js";
 
 const method = "claude.capacity.v1";
 const ttl = 60000;
@@ -15,11 +15,28 @@ const text = v => String(v ?? "").replaceAll("&","&amp;").replaceAll("<","&lt;")
   .replaceAll('"',"&quot;").replaceAll("'","&#39;");
 const dateFormat = new Intl.DateTimeFormat("zh-CN", { month:"2-digit", day:"2-digit", hour:"2-digit", minute:"2-digit", second:"2-digit", hourCycle:"h23" });
 const time = value => known(stamp(value)) ? dateFormat.format(stamp(value)) : "未报告时刻";
-const percent = value => known(value) ? number(value) + "%" : "未报告";
+const percent = value => {
+  if (!known(value)) return "未报告";
+  return leftText(value) ?? Math.round(value * 10) / 10 + "%";
+};
+const formatQuotaPair = (left, { exact = false } = {}) => {
+  if (!known(left) || left < 0 || left > 100) return { left: null, used: null };
+  const n = exact ? left : Math.round(left * 1e9) / 1e9;
+  if (left > 0 && n < 0.1) return { left: "<0.1%", used: ">99.9%" };
+  if (left < 100 && n > 99.9) return { left: ">99.9%", used: "<0.1%" };
+  const leftTenths = Math.round(n * 10);
+  return { left: leftTenths / 10 + "%", used: (1000 - leftTenths) / 10 + "%" };
+};
+const validPercent = value => known(value) && value >= 0 && value <= 100;
+const poolUsage = p => p.percent ?? p.usedPercent;
+const poolHasUsage = p => {
+  const used = poolUsage(p);
+  return validPercent(used) && used > 0;
+};
 const sources = { t3_provider_log:"T3 事件", t3_seed_csv:"T3 存档", claude_config_cache:"Claude 快照",
   desktop_plan_history:"Desktop", transcript_limit_event:"触顶记录" };
-const names = { five_hour:"5 小时池", weekly_all:"共享周池", weekly_opus:"Opus 周池",
-  weekly_sonnet:"Sonnet 周池", weekly_oauth_apps:"应用周池", weekly_cowork:"Cowork 周池" };
+const names = { five_hour:"5 小时额度", weekly_all:"7 天额度", weekly_opus:"Opus 7 天额度",
+  weekly_sonnet:"Sonnet 7 天额度", weekly_oauth_apps:"应用 7 天额度", weekly_cowork:"Cowork 7 天额度" };
 
 function accountsFor(overview) {
   if (["unavailable","unassigned"].includes(overview.accountScope)) return [];
@@ -68,11 +85,11 @@ function checkAccount(doc,row,envelope,now) {
       continue;
     }
     const at = stamp(p.observedAt), reset = stamp(p.resetsAt);
-    if (!doc.account.plan || !doc.account.tier || p.isActive === false || p.fullPercent !== 100 ||
+    if (!doc.account.plan || !doc.account.tier || (p.isActive === false && !poolHasUsage(p)) || p.fullPercent !== 100 ||
         !known(p.usedPercent) || p.percent !== p.usedPercent || p.usedPercent < 0 || p.usedPercent > 100 ||
         !known(p.remainingPercent) || Math.abs(100 - p.usedPercent - p.remainingPercent) > 1e-9 ||
-        !known(at) || at > stamp(doc.generatedAt) ||
-        (!idleClaudeSnapshot(p) && (!known(reset) || reset <= stamp(doc.generatedAt))))
+        !known(at) || at > stamp(doc.generatedAt) + clockTolerance ||
+        (!idleClaudeSnapshot(p) && (!known(reset) || reset <= at || reset <= stamp(doc.generatedAt))))
       return "未核实本轮额度读数";
   }
   return "";
@@ -82,9 +99,13 @@ const clockFormat = new Intl.DateTimeFormat("zh-CN", { hour:"2-digit", minute:"2
 const minute = value => known(stamp(value)) ? clockFormat.format(stamp(value)) : "未报告时刻";
 const agedNotes = { disconnected:"连接中断", conflict:"来源不一致", unverified:"待核对" };
 // A reading that is still to be matched with the login belongs to its account all the same.
-const leftOf = p => known(p?.remainingPercent) ? p.remainingPercent
-  : known(p?.lastObservedRemainingPercent) ? p.lastObservedRemainingPercent
-  : p?.capacityState === "unverified" && p.usedPercent >= 0 && p.usedPercent <= 100 ? 100 - p.usedPercent : null;
+function leftOf(p) {
+  if (validPercent(p?.remainingPercent)) return p.remainingPercent;
+  if (validPercent(p?.lastObservedRemainingPercent)) return p.lastObservedRemainingPercent;
+  if (p?.capacityState !== "unverified" && !(p?.capacityState === "inactive" && poolHasUsage(p))) return null;
+  const used = poolUsage(p);
+  return validPercent(used) ? 100 - used : null;
+}
 
 // A percentage stays on its card until a newer one takes its place. What has changed is said beside it: the
 // reading is the last one ("aged"), or its period has ended and it is only what was left before ("over").
@@ -108,10 +129,10 @@ function settlePools(memory,pools,answeredAt,now,lost="") {
     const before = memory.get(p.windowKey);
     if (leftOf(p) !== null) {
       memory.set(p.windowKey,p);
-      return p.capacityState === "unverified"
+      return p.capacityState === "unverified" || (p.capacityState === "inactive" && poolHasUsage(p))
         ? {...p,lastObservedRemainingPercent:leftOf(p),capacityState:"stale",aged:"unverified"} : p;
     }
-    if (p.capacityState === "inactive" || !before) return p;
+    if ((p.capacityState === "inactive" && !poolHasUsage(p)) || !before) return p;
     if (p.capacityState !== "reset_pending" && samePeriod(p.resetsAt ?? before.resetsAt,before.resetsAt))
       return {...before,remainingPercent:null,lastObservedRemainingPercent:leftOf(before),capacityState:"stale",
         aged:p.capacityState === "conflict" ? "conflict" : "expired"};
@@ -154,35 +175,59 @@ function withFigures(row,pools) {
 }
 
 function figureCard(p,name) {
-  const {figure} = p, {shown,ring,text:words,note} = quotaWords(figure,figureSeen), live = ring==="live";
-  const phase = live ? "active" : ring==="aged" ? "stale" : figure.state==="reset" ? "reset_pending" : figure.state;
+  const raw = p.figure;
+  const figure = raw.state === "off" && known(raw.left) && raw.left >= 0 && raw.left < 100
+    ? { ...raw, state: "last", hold: "unconfirmed" } : raw;
+  const {shown: rawShown, ring: rawRing, text: words, note} = quotaWords(figure,figureSeen);
+  const pair = formatQuotaPair(figure.left, { exact: true });
+  const shown = rawShown && pair.left !== null && pair.used !== null && Boolean(words);
+  const live = shown && rawRing === "live";
+  const phase = live ? "active" : shown && rawRing === "aged" ? "stale"
+    : figure.state === "reset" ? "reset_pending" : rawShown ? "none" : (figure.state || "none");
+  const headline = shown ? (live ? "剩余 " : "") + words : (!rawShown && words) || "暂无读数";
+  const subline = shown ? "整轮 100% · 已用 " + pair.used : rawShown ? "已用未报告" : (note || "");
   const reset = shown && note ? note : figure.resetsAt ? (figure.state==="reset" ? "原定重置 " : "重置 ")+figureReset(figure.resetsAt) : "重置未报告";
   return `<section class="cf-pool" data-phase="${text(phase)}">
     <h4>${text(name)}</h4>
-    <b>${text((live ? "剩余 " : "")+words)}</b>
-    <span>${text(shown ? "整轮 100% · 已用 "+leftText(100-figure.left) : note)}</span>
+    <b>${text(headline)}</b>
+    <span>${text(subline)}</span>
     <small>${text((sources[p.source] || "原生读数")+(live ? " · "+figureSeen(figure.readAt) : ""))}</small><small>${text(reset)}</small>
   </section>`;
 }
 
 function poolCard(p) {
   const suffix = p.windowKey.match(/#\d+$/)?.[0];
-  const name = (names[p.limitScope] || (p.scopeModel || "专属") + " 周池") + (suffix ? " " + suffix : "");
+  const name = (names[p.limitScope] || (p.scopeModel || "专属") + " 7 天额度") + (suffix ? " " + suffix : "");
   if (p.figure) return figureCard(p,name);
-  const live = p.capacityState === "active", reset = p.capacityState === "reset_pending", over = p.over;
-  const last = p.capacityState === "stale" ? leftOf(p) : null;
-  const used = over ? "重置前余 " + percent(over.remainingPercent) : known(p.usedPercent) ?
-    (live || last !== null ? "已用 " : "原报已用 ") + percent(p.usedPercent) : "已用未报告";
+  const hasUsage = poolHasUsage(p);
+  const rawLive = p.capacityState === "active", reset = p.capacityState === "reset_pending", over = p.over;
+  const rawLast = p.capacityState === "stale" || (p.capacityState === "inactive" && hasUsage) ? leftOf(p) : null;
+  const livePair = rawLive ? formatQuotaPair(p.remainingPercent) : null;
+  const lastPair = !rawLive && rawLast !== null ? formatQuotaPair(rawLast) : null;
+  const live = Boolean(livePair?.left && livePair?.used);
+  const last = lastPair?.left && lastPair?.used ? rawLast : null;
+  const pair = live ? livePair : last !== null ? lastPair : null;
+  const reported = poolUsage(p);
+  const usedValue = pair && (!known(reported) || Math.abs(100 - (live ? p.remainingPercent : last) - reported) <= 1e-6)
+    ? pair.used : validPercent(reported) ? percent(reported) : null;
+  const overLeft = over && validPercent(over.remainingPercent) ? percent(over.remainingPercent) : null;
+  const used = over ? (overLeft !== null ? "重置前余 " + overLeft : "重置前余量未报告")
+    : usedValue !== null ? (live || last !== null ? "已用 " : "原报已用 ") + usedValue : "已用未报告";
   const seen = over ? over.observedAt : p.observedAt;
   const source = (sources[p.source] || "原生读数") + " · " + time(seen)
     + (last !== null ? " 读数 · " + (agedNotes[p.aged] || "等新读数") : "");
   const resets = p.resetsAt ? (reset && stamp(p.resetsAt) <= Date.now() ? "原定重置 " : "重置 ") + time(p.resetsAt) : "重置未报告";
   const full = known(p.fullPercent) ? "整轮 " + percent(p.fullPercent) : "";
-  return `<section class="cf-pool" data-phase="${text(p.capacityState)}">
+  const fallbackDetail = rawLive || p.capacityState === "stale" ? "未报告" : "额度待核对";
+  const detail = hasUsage && /未生效/.test(p.capacityDetail || "") ? fallbackDetail : (p.capacityDetail || fallbackDetail);
+  const headline = live ? "剩余 " + pair.left : last !== null ? "上次剩余 " + pair.left
+    : reset ? "已重置，等新读数" : detail;
+  const phase = live ? "active" : last !== null ? "stale" : reset ? "reset_pending"
+    : rawLive || p.capacityState === "stale" ? "unavailable" : (p.capacityState || "unavailable");
+  return `<section class="cf-pool" data-phase="${text(phase)}">
     <h4>${text(name)}</h4>
-    <b>${live ? "剩余 " + percent(p.remainingPercent) : last !== null ? "上次剩余 " + percent(last)
-      : reset ? "已重置，等新读数" : text(p.capacityDetail || "额度待核对")}</b>
-    <span>${[full,used].filter(Boolean).join(" · ")}</span>
+    <b>${text(headline)}</b>
+    <span>${text([full,used].filter(Boolean).join(" · "))}</span>
     <small>${source}</small><small>${resets}</small>
   </section>`;
 }
@@ -196,37 +241,43 @@ function recordedUsage(row,overview,earlier) {
   const facts = now || earlier;
   if (!facts)
     return '<p class="cf-note">近 24 小时保活、Credits 和分模型计价：缺少同账户与组织的完整计量证据。</p>';
-  const usd = value => known(value) ? "$" + value.toLocaleString("en-US",{maximumFractionDigits:8}) : "缺少同会话用量或费率";
+  const usd = value => {
+    if (!known(value)) return "缺少同会话用量或费率";
+    const exact = "$" + value.toLocaleString("en-US",{maximumFractionDigits:8});
+    const shown = "$" + value.toLocaleString("en-US",Math.abs(value) >= 1 ? {minimumFractionDigits:2,maximumFractionDigits:2} : {maximumSignificantDigits:2});
+    return shown === exact ? exact : `<span title="${exact}">${shown}</span>`;
+  };
   const paid = known(facts.verifiedCreditsTokens) ? number(facts.verifiedCreditsTokens)+" Token" : "缺少逐笔付费去向";
   const models = (facts.models || []).map(m => text(m.model)+" · "+number(m.tokens)+" Token · "+
     (known(m.equivalentUsd) ? usd(m.equivalentUsd) : number(m.unpricedTokens)+" Token 缺少适用费率")).join("；");
   const shares = (facts.weeklyScopedShares || []).map(s => text(s.scope.replace(/^model:/,""))+" #"+number(s.limitIndex)+
-    " · 占共享周额 "+percent(s.allowancePercentOfWeekly)+" · 已用共享周额 "+percent(s.usedPercentOfWeekly)+
+    " · 占 7 天额度 "+text(percent(s.allowancePercentOfWeekly))+" · 已用掉 7 天额度的 "+text(percent(s.usedPercentOfWeekly))+
     " · 观测 "+time(s.observedAt)).join("；");
   const deltas = (facts.poolDeltas || []).map(d => (names[d.limitScope] || text(d.limitScope))+" · "+
     text(d.source)+" · "+time(d.from)+" 至 "+time(d.to)+" · 官方变化 "+number(d.points)+" 个百分点 · "+
     (known(d.confirmedPlanTokens) ? "已核同池 "+number(d.confirmedPlanTokens)+" Token" : "缺逐笔归池和结算时刻")).join("<br>");
   return `<div class="cf-note"><b>近 24 小时 · 已核记录${now ? "" : " · 截至 " + minute(facts.to)}</b>　保活 ${number(facts.keepWarmCalls)} 次 · API 等价估算 ${usd(facts.keepWarmEstimatedUsd)}
     <br>Credits 已核用量：${paid}${facts.unverifiedRouteTokens ? " · 另有 "+number(facts.unverifiedRouteTokens)+" Token 计费去向待核" : ""}
-    <br>分模型 API 等价费：${models || "未取得同账户与组织的响应"}
-    <br>专属池占共享周额：${shares || "未取得带原生索引的周份额"}
+    <br>分模型 API 等价费（不含后台调用）：${models || "未取得同账户与组织的响应"}
+    <br>单个模型的额度占 7 天额度：${shares || "未取得带原生索引的份额"}
     <br>同池读数：${deltas || "缺同来源、同一轮的两次有效读数"}</div>`;
 }
 
 export function renderForecastAccounts(overview,results) {
   const links = results.length > 1 ? `<div class="cf-targets">分账户查看：${results.map(({row},i) =>
-    `<a href="#cf-account-${i}">${text(row.label)}</a>`).join("")}</div>` : "";
+    `<a href="#cf-account-${i}">${text(claudeAccountName(row))}</a>`).join("")}</div>` : "";
   const basis = results.find(item => item.doc)?.doc.basisText;
   return links + (basis ? `<p class="cf-note">${text(basis)} 各池分开生效，百分比不可相加。</p>` : "")
     + results.map(({row,doc,error,facts},i) => {
       const detail = error || doc?.detail;
       const plan = [doc?.account.plan,doc?.account.tier].filter(Boolean).join(" · ");
+      const pools = (doc?.pools ?? []).filter(p => listedClaudeScope(row.slot,p.limitScope));
       return `<article class="cf-account">
-        <header class="cf-heading"><h3 id="cf-account-${i}" tabindex="-1">${text(row.label || "本机账户")}</h3>
+        <header class="cf-heading"><h3 id="cf-account-${i}" tabindex="-1">${text(claudeAccountName(row) || "本机账户")}</h3>
           <span>${text(plan)}</span></header>
         ${detail ? `<p class="cf-note">${text(detail)}</p>` : ""}
-        ${doc?.pools.length ? `<div class="cf-pools">${doc.pools.map(poolCard).join("")}</div>` : ""}
-        ${recordedUsage(row,overview,facts)}
+        ${pools.length ? `<div class="cf-pools">${pools.map(poolCard).join("")}</div>` : ""}
+        <details class="cf-note" data-cf-trace="${i}"><summary>排查用</summary>${recordedUsage(row,overview,facts)}</details>
       </article>`;
     }).join("");
 }
@@ -255,7 +306,10 @@ export function createClaudeForecast(root,request,active,lastReplies=null) {
     painted=html;
     const focused = body.ownerDocument?.activeElement;
     const jump = focused && body.contains(focused) ? focused.getAttribute("href") : null;
+    const traces = () => [...body.querySelectorAll?.("[data-cf-trace]") ?? []];
+    const open = traces().filter(row => row.open).map(row => row.dataset.cfTrace);
     body.innerHTML=html;
+    for (const row of traces()) if (open.includes(row.dataset.cfTrace)) row.open=true;
     if (jump) body.querySelector(`a[href="${jump}"]`)?.focus({preventScroll:true});
   }
   const skeleton = message => write(`<p class="cf-note cf-skeleton">${text(message || "等待已核账户额度")}</p>`);
@@ -412,11 +466,11 @@ export function createClaudeForecast(root,request,active,lastReplies=null) {
 const schemePath = "/api/v1/claude/scheme-b";
 const slotPreference = "tokenscope-anthropic-slot-v1";
 const accountSlots = ["school", "personal"];
-const accountLabels = Object.freeze({school:"学校",personal:"个人"});
+const accountLabels = Object.freeze({school:"机构",personal:"个人"});
 const accountFamilies = {school:[["opus","Opus 5.6"]],personal:[["opus","Opus 5.6"],["fable","Fable 5.2"]]};
 const scopeLabels = new Map([
-  ["five_hour","5小时"], ["weekly_all","周池"], ["weekly_opus","Opus周池"], ["weekly_sonnet","Sonnet周池"],
-  ["weekly_scoped","专属周池"], ["weekly_oauth_apps","OAuth周池"], ["weekly_cowork","Cowork周池"],
+  ["five_hour","5 小时额度"], ["weekly_all","7 天额度"], ["weekly_opus","Opus 7 天额度"], ["weekly_sonnet","Sonnet 7 天额度"],
+  ["weekly_scoped","专属 7 天额度"], ["weekly_oauth_apps","应用 7 天额度"], ["weekly_cowork","Cowork 7 天额度"],
 ]);
 const scopeOrder = [...scopeLabels.keys()];
 const poolTitle = pool => scopeLabels.get(pool.scope) || "未识别池";
@@ -609,7 +663,7 @@ export function createAnthropicView(root, {store, shell, format = {}}) {
     const to = Date.parse(usageEntry?.asOf);
     const identity = slot + ":" + (account?.scopeKey ?? "missing");
     historyPlot.draw({series, start:to - 86400000, end:to, units:"%", entries:histories, identity,
-      labels:series.length ? `${series.length} 条观测序列 · 5h 实线、周池虚线、专属池点线` : "",
+      labels:series.length ? `${series.length} 条观测序列 · 5 小时额度实线、7 天额度虚线、单个模型的额度点线` : "",
       summary:`${labels[slot]} · ${series.length ? (account.historyTruncated ? "历史截断（取最新 2,000 条）" :
         "近 24 小时原生剩余比例 · 重置切段") : accountReady(account) ? glanceReason("no_history") : reason(selected)}`});
     const flow = bucket.find(entry => entry.key.poolScope === "flow" && entry.key.timeRange === "1h" &&

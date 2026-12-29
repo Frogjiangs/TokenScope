@@ -519,10 +519,8 @@ internal sealed partial class ClaudeCodeAnalyticsService
         }
         else
         {
-            var rollingTicks = TimeSpan.FromMinutes(bucketMinutes).Ticks;
-            alignedStart = new DateTimeOffset(
-                now.AddHours(-hours).UtcTicks / rollingTicks * rollingTicks,
-                TimeSpan.Zero);
+            // As the page counts since r54: exactly the hours that are asked for.
+            alignedStart = now.AddHours(-hours).ToUniversalTime();
             rangeEnd = now;
         }
 

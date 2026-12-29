@@ -46,7 +46,7 @@ const count = value => Number.isSafeInteger(value) && value >= 0;
 const sameEpoch = (a, b) => a?.bootId === b?.bootId && a?.scopeEpoch === b?.scopeEpoch;
 const samePacket = (a, b) => sameEpoch(a, b) && a.snapshotSeq === b.snapshotSeq
   && revisions.every(key => a.inputRevisions?.[key] === b.inputRevisions?.[key]);
-const accountName = (ctx, slot) => ctx.accountLabels?.[slot] ?? ({ school: "学校", personal: "个人" })[slot];
+const accountName = (ctx, slot) => ctx.accountLabels?.[slot] ?? ({ school: "机构", personal: "个人" })[slot];
 const selectedAccount = ctx => ctx.schemeB?.accounts.find(a => a.slot === ctx.schemeB.activeAccount);
 const reasonsText = codes => [...new Set(codes)].map(reasonLabel).join("、");
 const color = provider => provider === "deepseek" ? "var(--series-deepseek, #5186f8)" : "var(--series-" + provider + ")";

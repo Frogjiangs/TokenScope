@@ -31,6 +31,7 @@ internal static class HeroKeptFiguresSpecs
                     CREATE TABLE cc_messages (message_key TEXT PRIMARY KEY, observed_at TEXT, model TEXT, input_tokens INTEGER,
                         output_tokens INTEGER, cache_write_5m_tokens INTEGER, cache_write_1h_tokens INTEGER, cache_read_tokens INTEGER, speed TEXT);
                     CREATE TABLE cc_message_attribution (message_key TEXT PRIMARY KEY, account TEXT);
+                    CREATE TABLE cc_attribution_decisions (decision_id INTEGER PRIMARY KEY AUTOINCREMENT, message_key TEXT, account TEXT);
                     CREATE TABLE cc_quota_readings (account_hash TEXT, limit_scope TEXT, observed_at TEXT, used_percent REAL, resets_at TEXT, is_active INTEGER);
                     """);
                 await run(db);
@@ -63,43 +64,44 @@ internal static class HeroKeptFiguresSpecs
         await command.ExecuteNonQueryAsync();
     }
 
-    // One account with a hundred Tokens, on a ledger of its own.
-    private static Task WithHistoryAsync(Func<Func<string, Task>, Func<string, Task<long>>, Task> run) =>
+    // One account with a hundred Tokens of input, on a ledger of its own. A million of them cost $4, of output $20, from
+    // the cache $0.20, so the price tells which messages it was read from.
+    private static Task WithHistoryAsync(Func<Func<string, Task>, Func<string, Task<decimal>>, Task> run) =>
         WithLedgerAsync(async db =>
         {
             var at = new DateTimeOffset(2026, 12, 21, 12, 0, 0, TimeSpan.Zero);
-            Task WriteAsync(string sql) => RunAsync(db, sql, ("$recent", ClaudeCodeStore.Format(at.AddDays(-5))));
-            async Task<long> TokensAsync(string account) =>
-                (await OverviewHeroEstimates.ReadAccountModelRatesKeptAsync(db, [account], at, default))[account]
-                    .Values.Sum(static rate => rate.Tokens);
+            Task WriteAsync(string sql) => RunAsync(db, sql, ("$recent", ClaudeCodeStore.Format(at.AddHours(-5))));
+            async Task<decimal> PriceAsync(string account) =>
+                Math.Round((await OverviewHeroEstimates.ReadAccountModelRatesKeptAsync(db, [account], at, default))[account]
+                    .Values.Single() * 1_000_000m, 2);
 
             await WriteAsync("""
                 INSERT INTO cc_messages VALUES ('a1',$recent,'claude-opus-5-5',100,0,0,0,0,NULL);
                 INSERT INTO cc_message_attribution VALUES ('a1','aaaaaaaaaa001122');
                 """);
-            Check(await TokensAsync(Known) == 100, "The first request did not read the account.");
+            Check(await PriceAsync(Known) == 4m, "The first request did not read the account.");
             await WriteAsync("""
                 INSERT INTO cc_messages VALUES
-                    ('a2',$recent,'claude-opus-5-5',50,0,0,0,0,NULL),
-                    ('b1',$recent,'claude-opus-5-5',7,0,0,0,0,NULL);
+                    ('a2',$recent,'claude-opus-5-5',0,50,0,0,0,NULL),
+                    ('b1',$recent,'claude-opus-5-5',0,0,0,0,7,NULL);
                 INSERT INTO cc_message_attribution VALUES ('a2','aaaaaaaaaa001122'),('b1','bbbbbbbbbb001122');
                 """);
-            await run(WriteAsync, TokensAsync);
+            await run(WriteAsync, PriceAsync);
         });
 
     private static long Renewals(RuntimeOperationMetrics metrics) => metrics.Snapshot().Operations
         .Where(static item => item.Operation == "overview.hero.renew").Sum(static item => item.Count);
 
-    public static Task AgedRatesAnswerAtOnceAsync() => WithHistoryAsync(async (run, tokens) =>
+    public static Task AgedRatesAnswerAtOnceAsync() => WithHistoryAsync(async (run, price) =>
     {
-        Check(await tokens(Known) == 100, "A figure a moment old was read again.");
+        Check(await price(Known) == 4m, "A figure a moment old was read again.");
 
         OverviewHeroEstimates.AgeKeptClaudeFigures(TimeSpan.FromMinutes(6));
-        Check(await tokens(Known) == 100, "The glance waited for a new walk through the history.");
-        Check(await tokens(Unread) == 7,
+        Check(await price(Known) == 4m, "The glance waited for a new walk through the history.");
+        Check(await price(Unread) == 0.2m,
             "An account that was never read must get its own figure, not wait or borrow one.");
         var waiting = Stopwatch.StartNew();
-        while (await tokens(Known) != 150)
+        while (await price(Known) != 9.33m)
         {
             Check(waiting.Elapsed < TimeSpan.FromSeconds(10), "The aged figure was never replaced.");
             await Task.Delay(10);
@@ -108,58 +110,58 @@ internal static class HeroKeptFiguresSpecs
         // Once the history cannot be read any more, the last figure must not stand in for it for ever.
         await run("ALTER TABLE cc_messages RENAME TO cc_messages_away;");
         OverviewHeroEstimates.AgeKeptClaudeFigures(TimeSpan.FromMinutes(6));
-        Check(await tokens(Known) == 150, "The glance waited for a new walk through the history.");
+        Check(await price(Known) == 9.33m, "The glance waited for a new walk through the history.");
         waiting.Restart();
         for (var told = false; !told; await Task.Delay(10))
         {
             Check(waiting.Elapsed < TimeSpan.FromSeconds(10), "An unreadable history kept answering with its last figure.");
-            try { await tokens(Known); }
+            try { await price(Known); }
             catch (SqliteException) { told = true; }
         }
 
         await run("ALTER TABLE cc_messages_away RENAME TO cc_messages;");
-        Check(await tokens(Known) == 150, "A history that can be read again was not.");
+        Check(await price(Known) == 9.33m, "A history that can be read again was not.");
     });
 
     // The page is closed for hours at a time. What it starts from is renewed meanwhile, for a day.
-    public static Task RenewedWhileNobodyLooksAsync() => WithHistoryAsync(async (run, tokens) =>
+    public static Task RenewedWhileNobodyLooksAsync() => WithHistoryAsync(async (run, price) =>
     {
         var metrics = new RuntimeOperationMetrics();
         long Reads() => Renewals(metrics);
         Task RenewAsync() => OverviewHeroEstimates.RenewKeptClaudeFiguresAsync(metrics, default);
 
-        OverviewHeroEstimates.AgeKeptClaudeFigures(TimeSpan.FromMinutes(20));
+        OverviewHeroEstimates.AgeKeptClaudeFigures(TimeSpan.FromMinutes(10));
         await RenewAsync();
-        Check(Reads() == 0, "A figure of twenty minutes was read again behind an idle page.");
-        OverviewHeroEstimates.AgeKeptClaudeFigures(TimeSpan.FromMinutes(20));
+        Check(Reads() == 0, "A figure of ten minutes was read again behind an idle page.");
+        OverviewHeroEstimates.AgeKeptClaudeFigures(TimeSpan.FromMinutes(10));
         await RenewAsync();
         Check(Reads() == 1, "The figure of the last visit was not renewed once.");
         await RenewAsync();
         Check(Reads() == 1, "A figure that had just been renewed was read again.");
-        Check(await tokens(Known) == 150, "The next glance still started from the figure of the last visit.");
+        Check(await price(Known) == 9.33m, "The next glance still started from the figure of the last visit.");
 
         await run("UPDATE cc_messages SET input_tokens = 200 WHERE message_key = 'a1';");
         for (var hour = 0; hour < 25; hour++) OverviewHeroEstimates.AgeKeptClaudeFigures(TimeSpan.FromHours(1));
         await RenewAsync();
         Check(Reads() == 1, "The history was still read for a page that had not been opened in a day.");
-        Check(await tokens(Known) == 150, "The first glance after a day waited for the whole walk.");
+        Check(await price(Known) == 9.33m, "The first glance after a day waited for the whole walk.");
 
         // That glance had the figure replaced behind it. The pass is over when the host can renew the figure by itself again.
         for (var waiting = Stopwatch.StartNew(); Reads() == 1; await Task.Delay(10))
         {
             Check(waiting.Elapsed < TimeSpan.FromSeconds(10), "The figure was never renewed again after the page was opened.");
-            await tokens(Known);
+            await price(Known);
             OverviewHeroEstimates.AgeKeptClaudeFigures(TimeSpan.FromHours(1));
             await RenewAsync();
         }
 
         // The renewal meets an unreadable history without ending the loop that called it.
-        Check(await tokens(Known) == 250, "The next glance did not start from the renewed figure.");
+        Check(await price(Known) == 7.2m, "The next glance did not start from the renewed figure.");
         await run("DROP TABLE cc_message_attribution;");
         OverviewHeroEstimates.AgeKeptClaudeFigures(TimeSpan.FromHours(1));
         await RenewAsync();
         var told = false;
-        try { await tokens(Known); }
+        try { await price(Known); }
         catch (SqliteException) { told = true; }
         Check(told, "A history that could not be renewed kept answering with its last figure.");
     });
@@ -222,6 +224,92 @@ internal static class HeroKeptFiguresSpecs
         catch (SqliteException) { told = true; }
         Check(told, "A history that could not be checked kept answering with its last round.");
     });
+
+    // After a start the answer of the last run comes first, as it was made: with its own percentage and time.
+    public static async Task SavedFiguresAnswerTheFirstGlanceAsync()
+    {
+        var source = await ClaudeForecastNativeSpecs.Source.CreateAsync();
+        OverviewHeroEstimates.ForgetKeptClaudeFigures();
+        try
+        {
+            await source.Signals.RunOnceAsync();
+            var status = new ClaudeCodeCollectorStatus("watching", [], 1, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow, 0, null);
+            var view = await ClaudeSchemeBService.ProjectAsync(source.Store, status, source.Signals, DateTimeOffset.UtcNow, default,
+                overviewDays: 1, includeHistory: false);
+            var live = view.Accounts.First(a => OverviewHeroEstimates.SelectClaudeWindow(a.Pools, DateTimeOffset.UtcNow)?.ResetAt is not null);
+            var pool = OverviewHeroEstimates.SelectClaudeWindow(live.Pools, DateTimeOffset.UtcNow)!;
+            var made = pool.ObservedAt.AddMinutes(-20);
+            var percent = Math.Min(100, pool.RemainingPercent!.Value + 5);
+
+            string Folder(string name, DateTimeOffset reset)
+            {
+                var folder = Directory.CreateDirectory(Path.Combine(source.Root, name)).FullName;
+                var account = new HeroAnthropicAccount(live.Slot, pool.Scope, "saved", percent, made, reset, 350m, 500m,
+                    [new(ClaudeModelPricing.CurrentOpus, "Opus 5.6", "saved", percent, reset, 700, 1000, 500_000m, 350m, 500m)]);
+                File.WriteAllText(Path.Combine(folder, "hero-calibration-cache.json"), JsonSerializer.Serialize(new
+                {
+                    AnthropicScopes = new Dictionary<string, string> { [live.Slot] = live.ScopeKey! },
+                    AnthropicBySlot = new Dictionary<string, HeroAnthropicAccount> { [live.Slot] = account }
+                }));
+                return folder;
+            }
+            async Task<(bool Saved, bool Refreshing, JsonElement Account)> AskAsync(string folder)
+            {
+                var answer = JsonSerializer.SerializeToElement(
+                    await OverviewHeroEstimates.BuildAsync(DateTimeOffset.UtcNow, null, null, null, null, folder, source.Store, status,
+                        source.Signals, null, new SnapshotRevisionTracker("saved"), OverviewT3.Missing, default),
+                    new JsonSerializerOptions(JsonSerializerDefaults.Web));
+                var account = answer.GetProperty("anthropic").GetProperty("accounts").EnumerateArray()
+                    .Single(a => a.GetProperty("slot").GetString() == live.Slot);
+                return (account.TryGetProperty("saved", out var mark) && mark.GetBoolean(),
+                    answer.TryGetProperty("refreshing", out var more) && more.GetBoolean(), account);
+            }
+
+            var same = Folder("same-round", pool.ResetAt!.Value);
+            var first = await AskAsync(same);
+            Check(first is { Saved: true, Refreshing: true }
+                && first.Account.GetProperty("remainingPercent").GetDouble() == percent
+                && first.Account.GetProperty("observedAt").GetDateTimeOffset() == made
+                && first.Account.GetProperty("models")[0].GetProperty("leftTokens").GetInt64() == 700,
+                $"The saved answer did not come first with its own percentage and time: {first}.");
+            Check(File.ReadAllText(Path.Combine(same, "hero-calibration-cache.json")).Contains("\"saved\"", StringComparison.Ordinal),
+                "Handing out the saved answer wrote it again.");
+            var waiting = Stopwatch.StartNew();
+            while ((await AskAsync(same)).Saved)
+            {
+                Check(waiting.Elapsed < TimeSpan.FromSeconds(20), "The saved answer was never replaced.");
+                await Task.Delay(20);
+            }
+
+            OverviewHeroEstimates.ForgetKeptClaudeFigures();
+            Check(!(await AskAsync(Folder("other-round", pool.ResetAt!.Value.AddDays(7)))).Saved, "A round took the answer of another one.");
+
+            OverviewHeroEstimates.ForgetKeptClaudeFigures();
+            var broken = Folder("broken", pool.ResetAt!.Value);
+            await using (var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = source.Store.DatabasePath, Pooling = false }.ToString()))
+            {
+                await db.OpenAsync();
+                await RunAsync(db, "ALTER TABLE cc_message_attribution RENAME TO gone;");
+            }
+            waiting.Restart();
+            for (var told = false; !told; await Task.Delay(20))
+            {
+                Check(waiting.Elapsed < TimeSpan.FromSeconds(20), "An unreadable ledger kept answering with the saved figure.");
+                try { Check((await AskAsync(broken)).Saved, "An unreadable ledger gave a figure of its own."); }
+                catch (SqliteException) { told = true; }
+            }
+        }
+        finally
+        {
+            OverviewHeroEstimates.ForgetKeptClaudeFigures();
+            SqliteConnection.ClearAllPools();
+            for (var attempt = 0; ; attempt++)
+            {
+                try { Directory.Delete(source.Root, recursive: true); break; }
+                catch (IOException) when (attempt < 100) { await Task.Delay(20); }
+            }
+        }
+    }
 
     // The page comes back for the new figure within the same glance only if the answer says there will be one.
     public static async Task AgedAnswerSaysSoAsync()

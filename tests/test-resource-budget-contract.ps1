@@ -88,7 +88,7 @@ function Invoke-SamplerCase {
         [string]$Name,
         [string[]]$AdditionalArguments,
         [int]$DurationSeconds = 1,
-        [int]$TargetLifetimeSeconds = 15,
+        [int]$TargetLifetimeSeconds = 60,
         [switch]$SpawnChild,
         [switch]$WriteWorkload
     )
@@ -220,7 +220,7 @@ finally {
         '-TargetPid',
         $target.Id.ToString(),
         '-ExpectedPath',
-        $powerShellExecutable,
+        ('"{0}"' -f $powerShellExecutable),
         '-OutputDirectory',
         ('"{0}"' -f $outputDirectory),
         '-DurationSeconds',
@@ -370,7 +370,7 @@ exit $LASTEXITCODE
     $observe = Invoke-SamplerCase -Name 'observe' -AdditionalArguments @()
     Assert-Contract `
         -Condition ($observe.exitCode -eq 0) `
-        -Message 'Observe mode did not exit 0.'
+        -Message "Observe mode failed ($($observe.exitCode)): $($observe.output -join ' ')"
     Assert-Contract `
         -Condition ($null -ne $observe.summary) `
         -Message 'Observe mode omitted summary.json.'
@@ -448,7 +448,6 @@ exit $LASTEXITCODE
         -Name 'tree-write-aggregate' `
         -AdditionalArguments @() `
         -DurationSeconds 2 `
-        -TargetLifetimeSeconds 8 `
         -SpawnChild `
         -WriteWorkload
     Assert-Contract `

@@ -16,14 +16,16 @@ internal sealed partial class DashboardPageFiles
 {
     internal const string AddressPrefix = "/build-";
     private readonly Dictionary<string, PageFile> _files;
-    private readonly byte[] _page;
+    private readonly byte[] _page, _englishPage, _browserPage;
 
     private sealed record PageFile(byte[] Content, string ContentType);
 
-    private DashboardPageFiles(Dictionary<string, PageFile> files, string version, byte[] page)
+    private DashboardPageFiles(Dictionary<string, PageFile> files, string version, string page)
     {
         _files = files;
-        _page = page;
+        _page = Encoding.UTF8.GetBytes(page);
+        _englishPage = WithLanguage(page, "en");
+        _browserPage = WithLanguage(page, "auto");
         Version = version;
         Base = AddressPrefix + version + "/";
     }
@@ -72,16 +74,21 @@ internal sealed partial class DashboardPageFiles
             match => files.ContainsKey(match.Groups["path"].Value)
                 ? $"{match.Groups["name"].Value}=\"{address}{match.Groups["path"].Value}"
                 : match.Value);
-        return new DashboardPageFiles(files, version, Encoding.UTF8.GetBytes(page));
+        return new DashboardPageFiles(files, version, page);
     }
 
+    // i18n.js reads it where the browser holds no choice of its own.
+    private static byte[] WithLanguage(string page, string language) =>
+        Encoding.UTF8.GetBytes(page.Replace("<html ", $"<html data-default-lang=\"{language}\" ", StringComparison.Ordinal));
+
     /// <summary>Answers "/" and this build's own addresses. Returns false for everything else.</summary>
-    public async Task<bool> TryServeAsync(HttpContext context)
+    public async Task<bool> TryServeAsync(HttpContext context, string? language = null)
     {
         var path = context.Request.Path.Value;
         if (path == "/")
         {
-            await WriteAsync(context, _page, "text/html", stored: false);
+            var page = language switch { "en" => _englishPage, "auto" => _browserPage, _ => _page };
+            await WriteAsync(context, page, "text/html", stored: false);
             return true;
         }
 

@@ -47,7 +47,7 @@ test("the ledger of a page that is opened again is named by its own time for as 
 
 test("the Claude quota card tells an old reading from a current one as soon as its page is opened", async () => {
   const { before, read, looks } = await tell("claudeAway");
-  assert.match(before, /^5 小时池 剩余 97\.3%/);
+  assert.match(before, /^5 小时额度 剩余 97\.3%/);
   for (const { card, pools } of looks) {
     assert.ok(pools.includes("上次 97.3% · " + read), pools);
     assert.ok(card.includes("上次 97.3% · " + read), card);
@@ -119,7 +119,7 @@ test("while the collector catches up all parts of the Claude page name the same 
 
 test("a pool has one number, one state and one reset, above and below on its page, also while the answer for the part below is late", async () => {
   const { told, errors } = await tell("sameBelow");
-  const share = text => text.match(/(\d+(?:\.\d+)?)%/)?.[1], reset = text => text.match(/\d\d\/\d\d \d\d:\d\d/)?.[0];
+  const share = text => text.match(/(\d+(?:\.\d+)?)%/)?.[1], reset = text => text.match(/(?:\d\d\/\d\d|今天|明天) \d\d:\d\d/)?.[0];
   const state = text => /已重置，等新读数/.test(text) ? "reset" : text.match(/上次 [\d.]+% · (?:\d\d\/\d\d )?\d\d:\d\d/)?.[0] ?? "current";
   assert.equal(told.length, 8);
   for (const { tab, when, above, below } of told) {

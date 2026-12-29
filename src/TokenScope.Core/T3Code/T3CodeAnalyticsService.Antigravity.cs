@@ -21,6 +21,9 @@ public sealed record T3AntigravityWindow(
 
 public sealed partial class T3CodeAnalyticsService
 {
+    // Small forward clock-skew tolerance aligned with cross-platform quota readers (no 0ms false rejection).
+    internal static readonly TimeSpan ClockSkewTolerance = TimeSpan.FromSeconds(60);
+
     // Serialize only these small file reads, not the independent T3 turn query.
     private readonly SemaphoreSlim _limitsGate = new(1, 1);
     private Dictionary<(string Root, string Id), T3AntigravityInstance> _lastLimits = [];
@@ -205,6 +208,7 @@ public sealed partial class T3CodeAnalyticsService
         if (error is not null) return Unavailable(error);
         if (cache?.Driver != "antigravity" || cache.InstanceId != id) return Unavailable("instance_mismatch");
         if (cache.Enabled == false) return Unavailable("disabled");
+        if (cache.Installed == false || cache.Status is not (null or "ready")) return Unavailable("not_ready");
         var limits = cache.UsageLimits;
         var at = limits is null ? null : ReadInstant(limits.CheckedAt);
         if (limits?.NeedsUsageAccess.ValueKind is JsonValueKind.True or JsonValueKind.Object)
@@ -216,9 +220,8 @@ public sealed partial class T3CodeAnalyticsService
                 "probeFailed" => "probe_failed",
                 _ => "unavailable"
             }, at);
-        if (cache.Installed == false || cache.Status is not (null or "ready")) return Unavailable("not_ready");
         if (limits is null) return Unavailable("not_probed");
-        if (at is null || at > now) return Unavailable("invalid_limits");
+        if (at is null || at > now + ClockSkewTolerance) return Unavailable("invalid_limits");
         if (limits.Windows is not { Length: > 0 }) return Unavailable("no_windows", at);
 
         observe?.Invoke(limits.Windows);
@@ -244,8 +247,13 @@ public sealed partial class T3CodeAnalyticsService
         var group = separator > 0 ? label[..separator].Trim() : null;
         var kind = window?.Kind is "session" or "weekly" ? window.Kind : "other";
         var duration = window?.WindowDurationMins ?? default;
-        var minutes = duration.ValueKind == JsonValueKind.Number && duration.TryGetInt32(out var n)
-                      && ((kind == "session" && n == 300) || (kind == "weekly" && n == 10080)) ? (int?)n : null;
+        int? minutes = null;
+        if (duration.ValueKind == JsonValueKind.Number && duration.TryGetInt32(out var n)
+            && n > 0 && n <= int.MaxValue / 60
+            && (kind == "session" ? n == 300 : kind != "weekly" || n == 10080))
+        {
+            minutes = n;
+        }
         var reset = window?.ResetsAt ?? default;
         var resetsAt = ReadInstant(reset);
         var used = window?.UsedPercent ?? default;

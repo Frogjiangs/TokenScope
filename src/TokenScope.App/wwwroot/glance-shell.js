@@ -1,4 +1,4 @@
-export const ACCOUNT_LABELS = Object.freeze({ school: "学校", personal: "个人" });
+export const ACCOUNT_LABELS = Object.freeze({ school: "机构", personal: "个人" });
 
 const svgNS = "http://www.w3.org/2000/svg";
 const viewSlots = ["r1a", "r1b", "r2a", "r2b"];

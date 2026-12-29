@@ -1,56 +1,70 @@
 name: Bug report
-description: Report a problem with the Windows app or a usage reading.
-title: "[Bug] "
-labels: [bug]
+description: Report a reproducible TokenScope defect without sharing private Codex data.
+title: "[Bug]: "
+labels:
+  - bug
 body:
   - type: markdown
     attributes:
       value: |
-        Public reports are visible to everyone. Use synthetic examples. For security issues, follow SECURITY.md and keep technical details private.
+        Please do not attach raw Codex session files, prompts, access tokens, or your production database.
   - type: input
-    id: version
+    id: tokenscope-version
     attributes:
-      label: TokenScope version and Windows build
-      description: You can check the installed version with `.\TokenScope.Cli.exe status`.
-      placeholder: "6.7.0-beta.62 portable, Windows 11 x64"
+      label: TokenScope version
+      placeholder: 6.6.3
     validations:
       required: true
-  - type: dropdown
-    id: area
+  - type: input
+    id: codex-version
     attributes:
-      label: Where did this happen?
+      label: Codex version
+      description: Codex app or CLI version, if relevant.
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Affected surface
       options:
-        - Dashboard
-        - Tray, compact window or overlay
-        - Usage, account attribution or quota history
+        - Web dashboard
+        - Tray or compact window
+        - Collector or history backfill
         - OpenTelemetry
-        - Startup or CLI
+        - Installation or startup
         - Other
     validations:
       required: true
-  - type: input
-    id: source
-    attributes:
-      label: Client and provider, if relevant
-      description: Include the client version and selected source. Omit account details.
-      placeholder: "T3 Code with Claude Code"
   - type: textarea
     id: steps
     attributes:
-      label: Steps to reproduce
-      description: For a discrepancy, include the time range, time zone and units.
+      label: Reproduction steps
+      description: Use a synthetic or redacted example.
+      placeholder: |
+        1. Start TokenScope...
+        2. Open...
+        3. Observe...
     validations:
       required: true
   - type: textarea
-    id: outcome
+    id: expected
     attributes:
-      label: What did you expect, and what happened instead?
+      label: Expected behavior
     validations:
       required: true
-  - type: checkboxes
-    id: privacy
+  - type: textarea
+    id: actual
     attributes:
-      label: Privacy
+      label: Actual behavior
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Redacted diagnostics
+      description: Include Source Doctor status or a focused verification summary, never private content.
+  - type: checkboxes
+    id: safety
+    attributes:
+      label: Data-safety check
       options:
-        - label: I removed personal paths, account names, prompts, responses, credentials and dashboard URLs. I did not attach raw sessions, logs or databases.
+        - label: I removed prompts, responses, credentials, session files, and personal paths.
           required: true

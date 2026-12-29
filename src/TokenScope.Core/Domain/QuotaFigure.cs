@@ -14,11 +14,18 @@ namespace TokenScope.Core.Domain;
 public sealed record QuotaFigure(string Id, string Provider, string Slot, int Minutes, string Source, double? Left,
     DateTimeOffset? ReadAt, DateTimeOffset? StaleAt, DateTimeOffset? ResetsAt, string? Hold = null)
 {
+    /// <summary>The clock that dated a reading may be this far ahead of ours. It has just been made then.</summary>
+    internal static readonly TimeSpan ClockTolerance = TimeSpan.FromSeconds(60);
+
     /// <summary>current, last, reset (a new round has begun, nothing read in it yet), conflict, idle (not begun), off (the source
     /// says that this limit does not count for the account) or none.</summary>
     public string State { get; private init; } = "none";
     /// <summary>When the state changes by itself if nothing new is read.</summary>
     public DateTimeOffset? Until { get; private init; }
+    /// <summary>What has not been confirmed, if it is not the account: plan_unverified, unknown_state or invalid_window. Null
+    /// with the hold "unconfirmed" means that nobody knows whose the reading is.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Reason { get; init; }
     /// <summary>Later readings up to this time have been taken back: they were somebody else's. A page may still show one.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public DateTimeOffset? TakenBack { get; init; }
@@ -40,12 +47,14 @@ public sealed record QuotaFigure(string Id, string Provider, string Slot, int Mi
     internal (DateTimeOffset At, double Left, DateTimeOffset? ResetsAt)? Named { get; init; }
     /// <summary>Known from the last run alone. Whether its account is still there has yet to be seen.</summary>
     internal bool LastRun { get; init; }
+    /// <summary>What it was held for before the login file of its account could not be read. Null: the file can be read.</summary>
+    internal (string? Hold, string? Reason)? Unread { get; init; }
 
     public QuotaFigure At(DateTimeOffset now)
     {
         var state = Hold == "conflict" ? "conflict"
             : Hold == "inactive" ? "off"
-            : Left is null || ReadAt is null || ReadAt > now ? "none"
+            : Left is null || ReadAt is null || ReadAt > now + ClockTolerance ? "none"
             : ResetsAt <= now ? "reset"
             : Hold is not null || StaleAt is null || StaleAt <= now ? "last"
             : ResetsAt is null && Left == 100 ? "idle"

@@ -42,7 +42,6 @@ public sealed class TrayIconController : IDisposable
         _application = application;
         _sampler = sampler;
         _settings = settings;
-        NativeStrings.LoadPreference(application.DataDirectory);
         _notifyIcon = new Forms.NotifyIcon
         {
             Visible = true,

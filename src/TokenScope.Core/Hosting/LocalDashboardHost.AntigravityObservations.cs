@@ -16,31 +16,80 @@ public sealed partial class LocalDashboardHost
     private Task? _agWorker;
     private OverviewQuotaReader? _agOverviewReader;
 
+    private readonly record struct AntigravityObservationGeneration(
+        CancellationTokenSource Lifetime,
+        AntigravityObservationPublisher? Publisher,
+        Task? Worker);
+
     private void StartAntigravityObservations(string dashboardDataDirectory, ISnapshotRevisionTracker tracker)
     {
         var store = new AntigravityObservationStore(
             Path.Combine(dashboardDataDirectory, "antigravity-observations"), tracker);
-        _agStore = store;
         var lifetime = new CancellationTokenSource();
-        _agLifetime = lifetime;
-        Volatile.Write(ref _agPublisher, new(store, tracker, lifetime.Token));
-        _agOverviewReader = (at, days, token) => ReadAntigravityOverviewAsync(store, tracker, at, days, token);
-        OverviewGoogleQuota ??= _agOverviewReader;
+        var publisher = new AntigravityObservationPublisher(store, tracker, lifetime.Token);
+        OverviewQuotaReader overviewReader = (at, days, token) => ReadAntigravityOverviewAsync(store, tracker, at, days, token);
         var worker = new AntigravityObservationWorker(_t3CodeAnalytics, store);
-        _agWorker = Task.Run(() => worker.RunAsync(lifetime.Token));
+        var workerTask = Task.Run(() => worker.RunAsync(lifetime.Token));
+
+        lock (_lifecycleGate)
+        {
+            _agStore = store;
+            _agLifetime = lifetime;
+            Volatile.Write(ref _agPublisher, publisher);
+            _agOverviewReader = overviewReader;
+            OverviewGoogleQuota ??= overviewReader;
+            _agWorker = workerTask;
+        }
     }
 
-    private async Task StopAntigravityObservationsAsync()
+    private AntigravityObservationGeneration? DetachAntigravityObservationsLocked()
     {
-        if (Interlocked.Exchange(ref _agLifetime, null) is not { } lifetime) return;
-        using (lifetime)
+        if (_agLifetime is not { } lifetime)
         {
-            var publisher = Interlocked.Exchange(ref _agPublisher, null);
-            if (ReferenceEquals(OverviewGoogleQuota, _agOverviewReader)) OverviewGoogleQuota = null;
-            _agOverviewReader = null;
-            await lifetime.CancelAsync();
-            if (_agWorker is { } worker) await worker;
-            publisher?.Dispose();
+            return null;
+        }
+
+        var publisher = Interlocked.Exchange(ref _agPublisher, null);
+        var worker = _agWorker;
+        var reader = _agOverviewReader;
+        _agLifetime = null;
+        _agWorker = null;
+        _agOverviewReader = null;
+        if (ReferenceEquals(OverviewGoogleQuota, reader))
+        {
+            OverviewGoogleQuota = null;
+        }
+
+        return new AntigravityObservationGeneration(lifetime, publisher, worker);
+    }
+
+    private Task StopAntigravityObservationsAsync()
+    {
+        AntigravityObservationGeneration? generation;
+        lock (_lifecycleGate)
+        {
+            generation = DetachAntigravityObservationsLocked();
+        }
+
+        return StopAntigravityObservationsAsync(generation);
+    }
+
+    private static async Task StopAntigravityObservationsAsync(AntigravityObservationGeneration? generation)
+    {
+        if (generation is not { } active)
+        {
+            return;
+        }
+
+        using (active.Lifetime)
+        {
+            await active.Lifetime.CancelAsync();
+            if (active.Worker is { } worker)
+            {
+                await worker;
+            }
+
+            active.Publisher?.Dispose();
         }
     }
 
@@ -54,23 +103,45 @@ public sealed partial class LocalDashboardHost
         DateTimeOffset? recordedThrough = null;
         foreach (var instance in view.Instances)
         {
+            var mergedLegacy = new Dictionary<string, AgPool>(StringComparer.Ordinal);
+            var absorbedKeys = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var candidate in instance.Pools)
+            {
+                var oldName = RenamedLegacyPoolName(candidate);
+                if (oldName is null) continue;
+                var matches = instance.Pools.Where(p =>
+                    p.PoolKey != candidate.PoolKey
+                    && p.MappingSource == "t3_cache_group_label"
+                    && string.Equals(p.GroupName, "Gemini Models", StringComparison.Ordinal)
+                    && string.Equals(p.PoolName, oldName, StringComparison.Ordinal)
+                    && p.WindowSeconds == candidate.WindowSeconds).ToArray();
+                if (matches.Length != 1) continue;
+                var legacy = matches[0];
+                if (!CanMergeRenamedPool(legacy, candidate)) continue;
+                mergedLegacy[candidate.PoolKey] = legacy;
+                absorbedKeys.Add(legacy.PoolKey);
+            }
+
             foreach (var pool in instance.Pools)
             {
+                if (absorbedKeys.Contains(pool.PoolKey)) continue;
+                mergedLegacy.TryGetValue(pool.PoolKey, out var legacy);
                 var current = pool.Current;
+                var lastKnown = pool.Last ?? (legacy is { CardEligible: true } ? legacy.Last : null);
                 var reasons = pool.Reasons.Concat(instance.Reasons).Distinct().ToArray();
-                balances.Add(new("google", instance.InstanceKey, null, pool.PoolKey, null,
-                    current?.CheckedAt, current?.ResetAt, current?.UsedPercent, current?.RemainingPercent,
-                    null, null, [], current?.State ?? "unavailable", current is null ? "gap" : "native",
-                    current is null ? null : AntigravityObservationStore.Expires(current), reasons)
+                if (pool.CardEligible)
                 {
-                    Owner = instance.Owner, Pool = new(GroupName: pool.GroupName, PoolName: pool.PoolName, WindowSeconds: pool.WindowSeconds),
-                    Last = pool.Last is { } known ? new(known.CheckedAt, known.UsedPercent, known.ResetAt, null) : null
-                });
+                    balances.Add(new("google", instance.InstanceKey, null, pool.PoolKey, null,
+                        current?.CheckedAt, current?.ResetAt, current?.UsedPercent, current?.RemainingPercent,
+                        null, null, [], current?.State ?? "unavailable", current is null ? "gap" : "native",
+                        current is null ? null : AntigravityObservationStore.Expires(current), reasons)
+                    {
+                        Owner = instance.Owner, Pool = new(GroupName: pool.GroupName, PoolName: pool.PoolName, WindowSeconds: pool.WindowSeconds),
+                        Last = lastKnown is { } known ? new(known.CheckedAt, known.UsedPercent, known.ResetAt, null) : null
+                    });
+                }
 
-                var cuts = pool.Transitions.Where(edge => edge.Kind == "gap").Select(edge => edge.To).ToHashSet();
-                var points = pool.History.Select(point => new OverviewPoint(point.CheckedAt, point.UsedPercent, point.ResetAt,
-                    point.State is "missing" or "conflict" ? point.State : cuts.Contains(point.CheckedAt) ? "gap" : null))
-                    .ToArray();
+                var points = BuildMergedPoolPoints(pool, legacy);
                 lines.Add(new("google", instance.InstanceKey, pool.PoolKey, points, reasons)
                 {
                     Pool = new(GroupName: pool.GroupName, PoolName: pool.PoolName, WindowSeconds: pool.WindowSeconds)
@@ -84,6 +155,65 @@ public sealed partial class LocalDashboardHost
         if (balances.Count == 0) balances.Add(new("google", null, null, null, null,
             null, null, null, null, null, null, [], "unavailable", "gap", null, view.Reasons));
         return Task.FromResult(new OverviewQuota(balances.ToArray(), lines.ToArray(), recordedThrough));
+    }
+
+    private static string? RenamedLegacyPoolName(AgPool pool)
+    {
+        if (pool.MappingSource != "t3_cache_window_id"
+            || !string.Equals(pool.GroupName, "Gemini Models", StringComparison.Ordinal))
+            return null;
+        return (pool.PoolName, pool.WindowSeconds) switch
+        {
+            ("Weekly", 604800) => "Gemini Models · Weekly",
+            ("Session", 18000) => "Gemini Models · 5-hour",
+            _ => null
+        };
+    }
+
+    private static bool CanMergeRenamedPool(AgPool legacy, AgPool target)
+    {
+        if (legacy.Current is not null || target.HasMixedEvidence || legacy.CardEligible != target.CardEligible)
+            return false;
+        if (legacy.History.Length > 0 && target.History.Length > 0
+            && legacy.History[^1].CheckedAt >= target.History[0].CheckedAt)
+            return false;
+        DateTimeOffset? targetEarliest = target.History.Length > 0
+            ? target.History[0].CheckedAt
+            : target.Current?.CheckedAt ?? target.Last?.CheckedAt;
+        DateTimeOffset? legacyLatest = legacy.History.Length > 0
+            ? legacy.History[^1].CheckedAt
+            : legacy.Last?.CheckedAt;
+        if (legacyLatest is { } oldEnd && targetEarliest is { } newStart && oldEnd >= newStart)
+            return false;
+        return true;
+    }
+
+    private static OverviewPoint[] BuildMergedPoolPoints(AgPool pool, AgPool? legacy)
+    {
+        static OverviewPoint[] ProjectSingle(AgPool source)
+        {
+            var cuts = source.Transitions.Where(edge => edge.Kind == "gap").Select(edge => edge.To).ToHashSet();
+            return source.History.Select(point => new OverviewPoint(point.CheckedAt, point.UsedPercent, point.ResetAt,
+                point.State is "missing" or "conflict" ? point.State : cuts.Contains(point.CheckedAt) ? "gap" : null))
+                .ToArray();
+        }
+
+        if (legacy is null || legacy.History.Length == 0) return ProjectSingle(pool);
+        var oldPoints = ProjectSingle(legacy);
+        var newPoints = ProjectSingle(pool);
+        if (newPoints.Length == 0) return oldPoints;
+
+        var seamKind = AntigravityObservationStore.Classify(legacy.History[^1], pool.History[0]);
+        if (seamKind == "gap" && newPoints[0].Gap is null)
+            newPoints[0] = newPoints[0] with { Gap = "gap" };
+        else if (seamKind != "gap" && newPoints[0].Gap == "gap"
+                 && !pool.Transitions.Any(edge => edge.To == pool.History[0].CheckedAt && edge.Kind == "gap"))
+            newPoints[0] = newPoints[0] with { Gap = null };
+
+        var combined = new OverviewPoint[oldPoints.Length + newPoints.Length];
+        Array.Copy(oldPoints, 0, combined, 0, oldPoints.Length);
+        Array.Copy(newPoints, 0, combined, oldPoints.Length, newPoints.Length);
+        return combined;
     }
 
     private void MapAntigravityObservationEndpoints(WebApplication app) =>

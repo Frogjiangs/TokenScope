@@ -32,6 +32,13 @@ var specs = new List<(string Name, Func<Task> Run)>
     ("Unavailable old sources retain quality gaps without blocking the current sweep", UnavailableOldSourceDoesNotBlockCurrentSweepAsync),
     ("Paginated rollouts merge sessions without inherited totals or ordinal collisions", PaginatedRolloutsAsync),
     ("Speed metadata reuse expires at 100 ms", SpeedRefreshDeadlineAsync),
+    ("Source stat: every reader sees an old session that grows behind an open handle", SourceFileStatSpecs.HeldOpenGrowthAsync),
+    ("Source stat: folder watchers hear of growth behind an open handle after a round", SourceFileStatSpecs.WatcherHearsHeldOpenGrowthAsync),
+    ("Source stat: random writes, moves, twins and replacements give the answers of a full refresh", SourceFileStatSpecs.SameAnswersAsync),
+    ("Source stat: a folder that was unreadable comes back with what was written meanwhile", SourceFileStatSpecs.UnreadableFolderAsync),
+    ("Source stat: concurrent readers never get an answer older than their question", SourceFileStatSpecs.NeverOlderThanTheQuestionAsync),
+    ("Source stat: existence is the framework's own answer", SourceFileStatSpecs.ExistsAsync),
+    ("Source stat: a file with an impossible creation time does not end the round", SourceFileStatSpecs.ImpossibleTimeAsync),
     ("Memoized and direct path checks agree on missing, restricted and linked ancestors", InventoryRegressionSpecs.CheckPathSemanticsAsync),
     ("Scheduled discovery remembers only regular directories of the current batch", BatchDirectoriesAsync),
     ("Batch-end coverage refreshes untouched files even within 100 ms", CoverageAfterGrowthAsync),
@@ -192,8 +199,8 @@ var specs = new List<(string Name, Func<Task> Run)>
         IncrementalVerificationSpecs.FileIdentityChangeForcesFullProofAsync),
     ("Cached prefix verification proves fully when the boundary moves behind the verified prefix",
         IncrementalVerificationSpecs.BoundaryBehindVerifiedPrefixForcesFullProofAsync),
-    ("Cached prefix verification keeps lanes independent for the same file",
-        IncrementalVerificationSpecs.LanesAreIndependentAsync),
+    ("Cached prefix verification shares verified prefixes between history and quota-history for the same file",
+        IncrementalVerificationSpecs.LanesShareVerifiedPrefixAsync),
     ("Cached prefix verification forgets the prefix after a failed check",
         IncrementalVerificationSpecs.FailedCheckForgetsPrefixAsync),
     ("Cached prefix verification notices a rewritten trailing block at the same boundary",
@@ -1306,6 +1313,20 @@ static async Task TokenFlowCustomAndAllHistoryWindowsAsync()
             "All-history did not retain every canonical exact token delta.");
         Expect(all.Points.Count <= TelemetryRepository.MaximumTokenFlowPoints,
             "All-history exceeded the bounded 500-point response.");
+
+        // "The last hour" counts its first bucket whole, also what came before the exact minute.
+        const long half = 30 * 60;
+        var firstBucket = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.AddHours(-3).ToUnixTimeSeconds() / half * half);
+        await repository.InsertTokenSampleAsync(
+            FlowSample(
+                "flow-first-bucket",
+                firstBucket,
+                new TokenUsage(7, 0, 0, 0, 0, 7),
+                new TokenUsage(7, 0, 0, 0, 0, 7)));
+        var relative = await repository.GetTokenFlowSeriesAsync(hours: 3, bucketMinutes: 30);
+        Expect(relative.Hours == 3 && relative.EffectiveFrom == firstBucket && relative.WindowStart == firstBucket
+            && relative.Points[0].BucketStart == firstBucket && relative.Points[0].TotalTokens == 7,
+            $"A relative window must begin with a whole bucket: {relative.EffectiveFrom:O}, {relative.Points[0].TotalTokens} Token.");
     }
     finally
     {

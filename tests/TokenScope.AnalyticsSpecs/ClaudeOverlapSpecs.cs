@@ -265,7 +265,7 @@ internal static class ClaudeOverlapSpecs
                   == new ClaudeExactTotals(2, 8, 2, 3, 4, 5, 1, 7)
                && selected.Totals == named.Rolling48HoursExact!.Totals
                && current.Overlap!.SelectedAccount is { Native.TotalTokens: 35, Intersection.Unavailable: true },
-            "School evidence, calibration, cache components or 16-to-64 identity resolution changed.");
+            "Organization evidence, calibration, cache components or 16-to-64 identity resolution changed.");
         await Current(personal);
         var other = await service.GetOverviewAsync(Now, accountScope: "current", range: "48h");
         Expect(other.AccountScope != fullKey && other.AccountScope.StartsWith(b, StringComparison.Ordinal)

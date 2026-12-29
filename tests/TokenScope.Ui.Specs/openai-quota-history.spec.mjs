@@ -21,7 +21,8 @@ const code = between("const quotaHistoryRanges =", "let initialHistoryRequestKey
   + between("async function refreshAdvancedAnalytics(", "function advancedAnalyticsPathData(")
   + between("function renderQuotaRates(", "// Keep the all-session burn windows")
   + between("function renderAdvancedRunway(", "function advancedAnalyticsDateValue(")
-  + between("function quotaHistoryWindowLabel(", "function initializeAdvancedAnalyticsControls(")
+  + between("function quotaWindowLabel(", "function quotaFetchedLabel(")
+    + between("function quotaHistoryWindowLabel(", "function initializeAdvancedAnalyticsControls(")
   + between("async function refreshForegroundVisibleSlices(", "function resumeDashboardFromForeground(")
   + between("let codexGlanceBridge;", "function redrawQuotaHistoryIfResized(")
   + `codexGlanceBridge = bridge;
@@ -560,4 +561,80 @@ for (const early of [false, true]) test(`with a known owner the parallel first r
   assert.equal(p.slices.quotaHistory.value, next);
   assert.doesNotMatch(p.node("#quota-history-badge").textContent, /上次|正在确认账户/);
   assert.equal(p.requests.length, 1);
+});
+
+test("setPlotReadout keeps collapsed disclosure focusable and mouse hover never drops summary focus", () => {
+  const readoutSrc = between("function setPlotReadout(", "function renderChartGridLines(");
+  const ctx = {};
+  const setPlotReadout = runInNewContext(readoutSrc + "\nsetPlotReadout", ctx);
+  const parent = { style: {}, closest: () => null };
+  const caption = { hidden: false, open: false, style: {} };
+  const readout = { hidden: true, style: {}, previousElementSibling: caption, parentElement: parent };
+  setPlotReadout(readout, true);
+  assert.equal(caption.hidden, false, "collapsed disclosure must stay in DOM/Tab order instead of hidden=true");
+  assert.equal(caption.style.display, "block", "override realtime's display:none while reading");
+  assert.equal(caption.style.visibility, "visible", "inline visibility overrides providers.css visibility:hidden");
+  assert.equal(caption.style.opacity, "0");
+  assert.equal(caption.style.pointerEvents, "none");
+  assert.equal(readout.hidden, false);
+  assert.equal(parent.style.display, "grid");
+  setPlotReadout(readout, false);
+  assert.equal(caption.hidden, false);
+  assert.equal(caption.style.display, "");
+  assert.equal(caption.style.opacity, "");
+  assert.equal(caption.style.visibility, "");
+  assert.equal(caption.style.pointerEvents, "");
+  assert.equal(readout.hidden, true);
+  // Opened details stays fully visible even while hovering a chart point.
+  caption.open = true;
+  setPlotReadout(readout, true);
+  assert.equal(caption.hidden, false);
+  assert.equal(caption.style.opacity, "");
+  assert.equal(readout.hidden, false);
+  // Summary focus and details toggle listeners are wired in app.js for both OpenAI charts.
+  assert.match(app, /bindChartDisclosureFocus\(\$\("#history-tooltip"\),\s*clearHistoryHover\)/);
+  assert.match(app, /bindChartDisclosureFocus\(\$\("#quota-history-tooltip"\),\s*clearQuotaHistoryHover\)/);
+});
+
+test("OpenAI quota history pointer hover inside an explicit missing-collection gap reports 缺采断档", () => {
+  const gapCode = between("function setPlotReadout(", "function renderChartGridLines(")
+    + between("function clearQuotaHistoryHover(", "function quotaReadingEvents(")
+    + between("function pickQuotaHistoryPoint(", '$("#quota-history-chart").addEventListener("pointermove"');
+  const nodes = new Map();
+  const node = id => {
+    if (!nodes.has(id)) nodes.set(id, {
+      style: {}, hidden: true, innerHTML: "", dataset: {},
+      setAttribute(k, v) { this[k] = v; }, removeAttribute(k) { delete this[k]; },
+    });
+    return nodes.get(id);
+  };
+  const t0 = Date.UTC(2026, 11, 24, 10, 0), t1 = Date.UTC(2026, 11, 24, 15, 0);
+  const before = { x: 100, y: 80, time: t0, source: { remainingPercent: 80, usedPercent: 20, source: "codex_app_server_v2" } };
+  const after = { x: 600, y: 120, time: t1, source: { remainingPercent: 60, usedPercent: 40, source: "codex_app_server_v2", breakBefore: true } };
+  const state = {
+    quotaHistoryPlot: [before, after],
+    quotaHistoryHover: null,
+    quotaHistoryBoundaries: null,
+  };
+  const pick = runInNewContext(gapCode + "\npickQuotaHistoryPoint", {
+    state, $: node, escapeHtml: String, quotaHistoryHasGap,
+    formatChartInstant: ms => new Date(ms).toISOString().slice(0, 16),
+    quotaReadingEvents: () => ({}),
+    quotaHistoryReadout: p => `<b>剩余 ${p.source.remainingPercent}%</b>`,
+  });
+  const chartEl = { getBoundingClientRect: () => ({ left: 0, width: 900 }) };
+  // Mid-gap hover (x=350, far from 100 and 600) reports 缺采断档 and hides point marker while showing crosshair.
+  pick({ target: { dataset: {} }, currentTarget: chartEl, clientX: 350 });
+  const tip = node("#quota-history-tooltip");
+  assert.equal(tip.hidden, false);
+  assert.match(tip.innerHTML, /缺采断档/);
+  assert.match(tip.innerHTML, /2026-12-24T12:30/);
+  assert.match(tip.innerHTML, /无观测读数/);
+  assert.match(tip.innerHTML, /80\.0% → 60\.0%/);
+  assert.equal(node("#quota-history-chart .quota-history-point").hidden, true);
+  assert.equal(node("#quota-history-chart .quota-history-crosshair").x1, "350.00");
+  // Near endpoint hover (x=103, within 6px snap radius of before.x=100) still snaps to the endpoint reading.
+  pick({ target: { dataset: {} }, currentTarget: chartEl, clientX: 103 });
+  assert.match(tip.innerHTML, /剩余 80%/);
+  assert.equal(state.quotaHistoryHover, before);
 });

@@ -161,14 +161,35 @@ internal static class T3LastTurnsSpecs
         });
     }
 
-    // Before T3 has been read once, the routes that are known without it look like the whole of DeepSeek.
+    // Before T3 has been read once, the routes that are known without it are a part of DeepSeek, and are called one. That
+    // nothing was used is not known then.
     public static Task PartOfDeepSeekIsNotTheWholeAsync()
     {
-        var claude = new OverviewLedger([], [], true) { DeepSeek = [new(At.AddMinutes(-5), "s", "DeepSeek V4.1 Flash 1214", 3, 5, 2)] };
-        OverviewPeriod[] Usage(OverviewT3 t3) => OverviewUsageProjector.Build(new("bootstrap", TimeZoneInfo.Utc), At,
-            new([], [], true), claude, t3, new([], [])).Deepseek.Usage;
-        Check(Usage(OverviewT3.Missing).All(period => period.Exact is null), "The sum of some routes stands as the sum of all.");
-        Check(Usage(new([], false))[0].Exact == 10 && Usage(new([], true))[0].Exact == 10, "Without T3 on this PC the other routes are all there is.");
+        OverviewViews Views(OverviewT3 t3, TimeSpan age, bool used = true) => OverviewUsageProjector.Build(new("bootstrap", TimeZoneInfo.Utc), At,
+            new([], [], true), new OverviewLedger([], [], true)
+                { DeepSeek = [new(At - age, "s", "DeepSeek V4.1 Flash 1214", used ? 3 : 0, used ? 5 : 0, used ? 2 : 0)] }, t3, new([], []));
+        var age = TimeSpan.FromHours(30);
+        var before = Views(OverviewT3.Missing, age);
+        foreach (var panel in new[] { before.Deepseek, before.Overview })
+        {
+            var (seen, empty) = (0, 0);
+            foreach (var period in panel.Usage)
+                if (period.From <= At - age)
+                {
+                    seen++;
+                    Check(period is { Exact: 10, Coverage: "partial" } && period.Reasons.Contains("t3_coverage_unknown"),
+                        $"{period.Period}: the 10 tokens that were counted are {period.Exact?.ToString() ?? "gone"}, {period.Coverage}");
+                }
+                else if (ReferenceEquals(panel, before.Deepseek))
+                {
+                    empty++;
+                    Check(period is { Exact: null, Coverage: "unavailable" }, $"{period.Period}: nothing was counted, and that passes for {period.Exact} used");
+                }
+            Check(seen > 1 && (empty > 0 || ReferenceEquals(panel, before.Overview)), $"Of the periods {seen} have usage and {empty} have none.");
+        }
+        Check(Views(OverviewT3.Missing, age, used: false).Deepseek.Usage.All(period => period is { Exact: null, Coverage: "unavailable" }), "A call without tokens stands for no usage at all.");
+        foreach (var t3 in new OverviewT3[] { new([], false), new([], true) })
+            Check(Views(t3, TimeSpan.FromMinutes(5)).Deepseek.Usage[0].Exact == 10, "Without T3 on this PC the other routes are all there is.");
         return Task.CompletedTask;
     }
 }
