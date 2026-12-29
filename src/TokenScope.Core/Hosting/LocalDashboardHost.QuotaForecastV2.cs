@@ -2,6 +2,8 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using TokenScope.Core.Analytics;
 using TokenScope.Core.Domain;
+using TokenScope.Core.History;
+using TokenScope.Core.Storage;
 
 namespace TokenScope.Core.Hosting;
 
@@ -17,7 +19,7 @@ public sealed partial class LocalDashboardHost
     // The input covered by a snapshot that an idle release dropped, or -1. Its display seed is kept.
     private long _releasedForecastRevision = -1;
     private sealed record DisplaySeed(DateTimeOffset GeneratedAt, ForecastWindow Window, CodexCapacity? Capacity,
-        IReadOnlyList<long> RawResetSeconds, OpenAiPerModelCalibration? Fit = null)
+        IReadOnlyList<long> RawResetSeconds, OpenAiPerModelCalibration? Fit = null, ForecastStamp? Evidence = null)
     {
         public static DisplaySeed From(QuotaForecastV2 snapshot) =>
             new(snapshot.GeneratedAt, snapshot.Window with { Unsettled = null, LocalReserve = null },
@@ -105,8 +107,29 @@ public sealed partial class LocalDashboardHost
     private CapacityPreview? LatestCapacity(QuotaWindowStatus? lead)
     {
         var display = Volatile.Read(ref _lastDisplay);
-        return display is null ? null : MatchCapacityPreview(display, lead, DateTimeOffset.UtcNow);
+        var now = DateTimeOffset.UtcNow;
+        var preview = display is null ? null : MatchCapacityPreview(display, lead, now);
+        if (preview is null || display?.Evidence is not { } stamp || lead is not { AccountKey: not null, Waiting: null }
+            || lead.ObservedAt > now || now - lead.ObservedAt >= QuotaForecastV2Service.ReadingLifetime
+            || preview.MatchedResetAt is not null || stamp.InputRevision != _repository.ForecastInputRevision
+            || stamp.Generation != Interlocked.Read(ref _usageCapacityInvalidationGeneration)
+            || _codexResponseLedger?.CaughtUp(now) != true || !_collector.WarmIndexCompletion.IsCompletedSuccessfully
+            || _collector.HasPendingChanges || _manualHistoryBackfillGate.CurrentCount == 0) return preview;
+        var manifest = _repository.ActiveManifest;
+        var scoped = manifest.ScopeEpoch == _snapshotRevisions.Capture().ScopeEpoch;
+        return LedgerReady(_collector.RateLimitObservations?.GetStatus(), now,
+            _getHistoryBackfillSchedulerStatus?.Invoke(), _settings.Current.HistoryBackfillEnabled,
+            scoped ? manifest : ActiveHistoryManifest.Empty)
+            ? preview with { PossibleOffLedger = true } : preview;
     }
+
+    internal static bool LedgerReady(CodexRateLimitObservationCollectorStatus? status, DateTimeOffset now,
+        HistoryBackfillSchedulerStatus? scheduler, bool enabled, ActiveHistoryManifest manifest) =>
+        status is { State: "following", InitialBackfillCompletedAt: not null, FilesComplete: > 0, FilesPending: 0,
+            FilesFailed: 0, CoveragePercent: 100, LastPassCompletedAt: { } at }
+        && status.LastPassStartedAt <= at && at <= now && now - at <= TimeSpan.FromMinutes(1)
+        && scheduler?.State is not ("running" or "failed") && !manifest.PendingBaseline && !manifest.Overflow
+        && (!enabled || manifest is { ManifestAt: not null, Token.State: "complete", Quota.State: "complete" });
 
     internal static CapacityPreview? MatchCapacityPreview(
         QuotaForecastV2 snapshot, QuotaWindowStatus? lead, DateTimeOffset now) =>
@@ -187,12 +210,24 @@ public sealed partial class LocalDashboardHost
         var service = _liveForecast ??= new QuotaForecastV2Service(_repository);
         var (snapshot, fit) = await _runtimeMetrics.MeasureAsync("dashboard.query.quota_forecast_v2",
             () => service.GetSnapshotWithHeroAsync(now, token));
+        ForecastStamp? evidence = null;
+        if (fit?.PossibleOffLedgerAt is not null && TelemetryRepository.ActiveCodexUsageLedgerGeneration == 2)
+        {
+            try
+            {
+                if (await _repository.HasCleanCodexLedgerAsync(now.AddHours(-4), token)) evidence = taken;
+            }
+            catch (Exception ex) when (ex is Microsoft.Data.Sqlite.SqliteException or IOException)
+            {
+                // The optional explanation must never withhold the forecast.
+            }
+        }
         lock (_quotaPublication)
         {
             if (taken.Generation == Interlocked.Read(ref _usageCapacityInvalidationGeneration))
             {
                 Volatile.Write(ref _cachedQuotaV2, new ForecastCacheEntry(snapshot, taken.InputRevision, taken.Generation));
-                Volatile.Write(ref _lastDisplay, DisplaySeed.From(snapshot) with { Fit = fit });
+                Volatile.Write(ref _lastDisplay, DisplaySeed.From(snapshot) with { Fit = fit, Evidence = evidence });
             }
             else
             {

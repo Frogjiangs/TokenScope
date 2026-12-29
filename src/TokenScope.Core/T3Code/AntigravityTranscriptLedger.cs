@@ -237,7 +237,8 @@ internal sealed class AntigravityTranscriptLedger
             long ticks;
             try
             {
-                var info = new FileInfo(path);
+                if (SourceFileStat.IsDrivePath(path) && _asked.TryGetValue(path, out var info)) info.RefreshLive();
+                else info = new FileInfo(path);
                 length = info.Length;
                 ticks = info.LastWriteTimeUtc.Ticks;
             }
@@ -370,7 +371,15 @@ internal sealed class AntigravityTranscriptLedger
             try
             {
                 // Asked again without opening the file. What the last round saw only tells whether that has changed.
-                if (!_asked.TryGetValue(path, out var info)) _asked[path] = info = new FileInfo(path);
+                if (!_asked.TryGetValue(path, out var info))
+                {
+                    if (SourceFileStat.KnownMissing(path, conversation))
+                    {
+                        seen.Remove(path);
+                        continue;
+                    }
+                    _asked[path] = info = new FileInfo(path);
+                }
                 else info.RefreshLive();
                 length = info.Length;
                 ticks = info.LastWriteTimeUtc.Ticks;

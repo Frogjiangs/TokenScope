@@ -164,6 +164,8 @@ internal readonly record struct OpenAiPerModelCalibration(
     // still waiting for its forecast. A saved point must not override it.
     internal bool AstraAmbiguous { get; init; }
     internal bool SolAmbiguous { get; init; }
+    // Transient evidence, never part of the price history or the saved card.
+    internal DateTimeOffset? PossibleOffLedgerAt { get; init; }
     // 0: the figures of this model are measured in the round on screen alone. Otherwise that round has too few of its
     // calls so far, and the figures are, whole and unmixed, those of the round before it (1) or of an earlier one (2).
     internal int AstraBack { get; init; }
@@ -900,8 +902,10 @@ internal static partial class OverviewHeroEstimates
         if (from is not null && known?.GetValueOrDefault(rounds) is { } past && (past.Offers ?? []).SequenceEqual(offers.Stated))
             earlier = OrEarlier(earlier, past with { AstraBack = Back(past.AstraEnd, past.AstraBack), SolBack = Back(past.SolEnd, past.SolBack) }, back: 0);
         if (known is not null) known[rounds] = offers.Stated.Length == 0 ? earlier : earlier with { Offers = offers.Stated };
-        return cycles.Count == 0 && earlier == default ? null
-            : offers.Stated.Length == 0 ? OrEarlier(result, earlier, back: 0) : OrEarlier(result, earlier, back: 0) with { Offers = offers.Stated };
+        if (cycles.Count == 0 && earlier == default) return null;
+        var fit = OrEarlier(result, earlier, back: 0);
+        if (offers.Stated.Length != 0) fit = fit with { Offers = offers.Stated };
+        return fit with { PossibleOffLedgerAt = OffLedgerAt(input, window, fit, at) };
 
         int First(int index)
         {
@@ -915,6 +919,119 @@ internal static partial class OverviewHeroEstimates
         // The end of a window can be restated by days, so the one it names is no proof that it began after the first row.
         bool Whole(int first) => from is null || cycles[first] is var c && c.MinReset.AddDays(-7) >= from
             && (first > 0 || c.Steps is [(_, 0), ..] || c.FirstAt >= from.Value.AddDays(1));
+    }
+
+    // This is an explanation of a recent change, never an input to the estimate. Only
+    // the weekly Codex meter has evidence for this threshold and these model ratios.
+    internal static DateTimeOffset? OffLedgerAt(ForecastInput input, ForecastWindow window,
+        OpenAiPerModelCalibration fit, DateTimeOffset now)
+    {
+        if (RoundsOf(window, now) is not { } owner || owner.Plan is not ("pro" or "plus")
+            || window is not { Phase: "active", Freshness.State: "fresh", WindowKey: not null,
+                ResetsAt: { } reset, ObservedAt: { } observed, UsedPercent: > 0 and < 100 }
+            || observed > now || window.FetchedAt is null || window.FetchedAt > now
+            || now - observed >= QuotaForecastV2Service.ReadingLifetime
+            || fit.Astra63RoundUsd is not > 0 || fit.AstraAmbiguous) return null;
+
+        var since = now.AddHours(-4);
+        var readings = input.Readings.Where(r => r.At >= since && r.At <= now && r.Limit == "codex"
+            && r.Window == "primary" && r.Minutes == 10080).OrderBy(r => r.At).ToArray();
+        var gaps = input.Gaps.Where(t => t >= since && t <= now).ToList();
+        foreach (var r in readings)
+            if (!r.HasNativeAccountId || r.Account != owner.Account || r.Plan != owner.Plan || r.ConfirmedReset
+                || r.Step is not (null or 1) || (r.Reset - reset).Duration() > TimeSpan.FromMinutes(3)
+                || r.AvailableAt > now || r.Fetched > now || r.Source is not ("codex_app_server" or "codex_rollout"))
+                gaps.Add(r.At);
+        // A session can echo a previous plateau as the next poll arrives. Only
+        // discard a single late echo bracketed by direct, agreeing polls. A
+        // simultaneous disagreement, a fall in the polls or a reset is a gap.
+        var cycles = OpenAiCycles(readings.Where((r, i) => !LateEcho(i, r)).ToArray(), owner.Plan, gaps);
+        if (cycles.Count == 0 || cycles[^1] is not { Until: null, FullAt: null } round || !Near(round, reset)
+            || round.LastAt != observed || round.Steps.Count < 2 || round.Steps[^1].Used != window.UsedPercent) return null;
+        var steps = round.Steps;
+        var after = gaps.Count == 0 ? DateTimeOffset.MinValue : gaps.Max();
+        if (input.Unanchored is { } lost && lost.At > after && lost.At <= now) after = lost.At;
+
+        // Compare the same baseline twice. Count even calls after the last tick:
+        // a local response settling on a flat meter can erase the entire difference.
+        var calls = input.Calls.Where(c => c.At >= since && c.At <= now && c.Limit == "codex").OrderBy(c => c.At).ToArray();
+        var debit = new decimal[calls.Length + 1];
+        for (int i = 0; i < calls.Length; i++)
+        {
+            var c = calls[i];
+            if (Points(c) is { } points) debit[i + 1] = debit[i] + points;
+            else if (c.At > after) after = c.At;
+        }
+
+        // 'start' and 'end' index meter steps, the other cursors index calls.
+        // Do not carry an old discrepancy past three hours or a later settlement.
+        int start = 0, end = 0, first = 0, last = 0, held = 0, reading = 0;
+        for (int i = 1; i < steps.Count; i++)
+        {
+            var (at, used) = steps[i];
+            var confirm = at.AddMinutes(30);
+            if (confirm > observed) break;
+            if (at < now.AddHours(-3) || at.AddHours(-1) <= after) continue;
+            while (reading + 1 < readings.Length && readings[reading + 1].At <= at.AddHours(-1)) reading++;
+            if (at.AddHours(-1) - readings[reading].At >= QuotaForecastV2Service.ReadingLifetime) continue;
+            while (steps[start + 1].At <= at.AddHours(-1)) start++;
+            var (from, level) = steps[start];
+            if (from <= after || from > at.AddHours(-1) || level <= 0 || used - level < 2
+                || fit.Offers?.Any(o => OfficialOffers.Unsettled(o, from, confirm)) == true) continue;
+            while (end + 1 < steps.Count && steps[end + 1].At <= confirm) end++;
+            while (first < calls.Length && calls[first].At <= from) first++;
+            while (last < calls.Length && calls[last].At <= at) last++;
+            while (held < calls.Length && calls[held].At <= confirm) held++;
+            if ((decimal)(used - level) - (debit[last] - debit[first]) >= 2m
+                && (decimal)(steps[end].Used - level) - (debit[held] - debit[first]) >= 2m
+                && (decimal)(steps[^1].Used - level) - (debit[^1] - debit[first]) >= 2m) return at;
+        }
+        return null;
+
+        bool LateEcho(int i, ForecastReading r)
+        {
+            if (r.Source != "codex_rollout" || r.Break || r.ClockAmbiguous || r.Session is null || i == 0
+                || i + 1 >= readings.Length || readings[i + 1].Source != "codex_app_server") return false;
+            var next = readings[i + 1];
+            var prev = readings[i - 1];
+            if (prev.At >= r.At || r.At >= next.At || r.Reset != next.Reset || r.Used < 0
+                || prev.Used - r.Used is <= 0 or > 2 || next.Used - prev.Used is < 0 or > 1) return false;
+            // Other sessions can repeat the preceding poll. This one must not
+            // have seen that higher value, and the low value must be a known one.
+            var poll = false;
+            for (int j = i - 1; j >= 0 && next.At - readings[j].At <= TimeSpan.FromMinutes(5); j--)
+            {
+                var row = readings[j];
+                if (row.Reset != r.Reset) return false;
+                if (poll && row.Used == r.Used) return true;
+                if (poll) continue;
+                if (row.Used != prev.Used || row.Session == r.Session || next.At - row.At > TimeSpan.FromMinutes(2)) return false;
+                poll = row.Source == "codex_app_server";
+            }
+            return false;
+        }
+
+        decimal? Points(ForecastCall c)
+        {
+            // A fully priced response without a meter receipt can only reduce
+            // the discrepancy. Charge it all locally, never infer an owner.
+            var unpaired = !c.HasNativeAccountId && c.Account is null && c.PairedReset is null;
+            if (!unpaired && (!c.HasNativeAccountId || c.Account != owner.Account || c.PairedReset is not { } named
+                    || (named - reset).Duration() > TimeSpan.FromMinutes(3) || !Near(round, named))
+                || c.AvailableAt > now || c.Tokens <= 0 || c.Reasoning < 0 || c.Reasoning > c.Output
+                || c.Input + c.Output != c.Tokens) return null;
+            var price = CodexRateLedger.Quote(c.Model, c.At, owner.Plan, c.Tier);
+            var usd = price.ApiEquivalent(c.Input, c.Cached, c.CacheWrite, c.Output);
+            var budget = c.Model switch
+            {
+                OpenAiAstra63 => fit.Astra63RoundUsd,
+                OpenAiSol62 when !fit.SolAmbiguous => fit.Sol62RoundUsd,
+                "gpt-6.2-astra" => fit.Astra63RoundUsd / 3,
+                _ => null
+            };
+            return usd > 0 && budget > 0 && price.IncludedMultiplier == price.ApiMultiplier
+                ? usd * 100 / budget / OfficialOffers.Factor(fit.Offers, c.At) : null;
+        }
     }
 
     private static TimeSpan Off(OpenAiQuotaCycle c, DateTimeOffset reset) =>

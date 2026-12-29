@@ -91,8 +91,7 @@ internal static class SourceFileStat
     internal static SourceFolderStamp? ReadFolder(string path)
     {
         if (!TryRead(path, out var live, out _) || !IsPlainFolder(live) || live.ChangeTime <= 0
-            || live.DeviceType != FileDeviceDisk || (live.DeviceCharacteristics & FileRemoteDevice) != 0
-            || !NtfsVolumes.GetOrAdd(live.VolumeSerialNumber, static (_, folder) => IsNtfs(folder), path)) return null;
+            || !LocalNtfs(path, live)) return null;
         return new(live.VolumeSerialNumber, live.FileIdLow, live.FileIdHigh, live.CreationTime, live.LastWriteTime, live.ChangeTime, live.FileAttributes);
     }
 
@@ -101,6 +100,39 @@ internal static class SourceFileStat
 
     private static bool IsPlainFolder(in FileStatBasicInformation live) =>
         ((FileAttributes)live.FileAttributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) == FileAttributes.Directory;
+
+    private static bool LocalNtfs(string path, in FileStatBasicInformation live) =>
+        live.DeviceType == FileDeviceDisk && (live.DeviceCharacteristics & FileRemoteDevice) == 0
+        && NtfsVolumes.GetOrAdd(live.VolumeSerialNumber, static (_, name) => IsNtfs(name), path);
+
+    // These probes are for normal drive paths only. In particular don't issue an extra
+    // request to a UNC provider (including WSL), or interpret a device path ourselves.
+    internal static bool IsDrivePath(string path) =>
+        path.Length >= 3 && char.IsAsciiLetter(path[0]) && path[1] == ':' && path[2] == '\\';
+
+    internal static bool TryPlainAttributes(string path, out FileAttributes attributes)
+    {
+        attributes = default;
+        if (!IsDrivePath(path) || !TryRead(path, out var live, out _)
+            || ((FileAttributes)live.FileAttributes & FileAttributes.ReparsePoint) != 0
+            || !LocalNtfs(path, live)) return false;
+        attributes = (FileAttributes)live.FileAttributes;
+        return true;
+    }
+
+    // A denied query is not evidence of absence. Stop at the first missing component
+    // below the conversation, before any junction can change the volume or provider.
+    internal static bool KnownMissing(string path, string conversation)
+    {
+        if (!IsDrivePath(path) || path.Length > LongestPlainPath || ReadFolder(conversation) is null) return false;
+        for (var end = path.IndexOf('\\', conversation.Length + 1); end >= 0; end = path.IndexOf('\\', end + 1))
+        {
+            if (!TryRead(path[..end], out var folder, out var error))
+                return error is ErrorFileNotFound or ErrorPathNotFound;
+            if (!IsPlainFolder(folder)) return false;
+        }
+        return !TryRead(path, out _, out var lastError) && lastError is ErrorFileNotFound or ErrorPathNotFound;
+    }
 
     private static bool IsNtfs(string path)
     {

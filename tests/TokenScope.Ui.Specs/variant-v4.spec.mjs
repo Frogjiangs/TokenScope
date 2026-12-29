@@ -2182,3 +2182,17 @@ test("v4 provider flow views and extended ranges use the active curve's own cuto
   fire(ovFlow.querySelector('button[data-filter="all"]'), "click");
   assert.match(ovFlow.querySelector(".glance-caption").textContent, /截至 12\/13 21:00/);
 });
+
+test("Google summary card keeps timestamp and 读数 joined so 读 and 数 never split across lines", t => {
+  t.mock.method(Date, "now", () => end);
+  const gemini = (windowSeconds, remainingPercent) => ({
+    provider: "google", scopeKey: "g", state: "active", basis: "native",
+    observedAt: at(-1), resetAt: at(300), remainingPercent,
+    pool: { groupName: "Gemini Models", windowSeconds },
+  });
+  const { column } = heroMatrix(t, {}, { rows: [gemini(604800, 66.8), gemini(18000, 72.5)] });
+  const meter = column("google").querySelector(".balance-meter");
+  assert.match(meter?.querySelector("span")?.textContent ?? "", /7 天额度 66\.8% · 5 小时额度 72\.5% · 20:59 读数/);
+  const sharedCss = readFileSync(new URL("../../src/TokenScope.App/wwwroot/shared-cards-ui.css", import.meta.url), "utf8");
+  assert.match(sharedCss, /\.ts-balance-overview\s+\.balance-meter\s*>\s*div\s*>\s*span\s*\{[^}]*word-break:\s*keep-all;[^}]*text-wrap:\s*pretty;/);
+});

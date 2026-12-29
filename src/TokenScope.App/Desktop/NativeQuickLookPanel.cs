@@ -135,19 +135,33 @@ internal sealed class NativeQuickLookPanel : StackPanel
         _ => value.ToString("0.#", CultureInfo.InvariantCulture) + "%"
     };
 
-    // As on the pages (formatTokens in t3-dashboard.js).
-    private static string Tokens(long value) => NativeStrings.IsEnglish ? value switch
+    // As on the pages (formatTokens in t3-dashboard.js, plus i18n-translate.js in English).
+    internal static string Tokens(long value)
     {
-        >= 1_000_000_000 => $"{value/1_000_000_000d:0.00}B",
-        >= 1_000_000 => $"{value/1_000_000d:0.0}M",
-        >= 10_000 => $"{value/1_000d:0.0}K",
-        _ => $"{value:N0}"
-    } : value switch
-    {
-        >= 100_000_000 => $"{value/100_000_000d:0.00} 亿",
-        >= 10_000 => $"{value/10_000d:#,##0.0} 万",
-        _ => $"{value:N0}"
-    };
+        if (!NativeStrings.IsEnglish)
+        {
+            return value switch
+            {
+                >= 100_000_000 => $"{value / 100_000_000d:0.00} 亿",
+                >= 10_000 => $"{value / 10_000d:#,##0.0} 万",
+                _ => $"{value:N0}"
+            };
+        }
+        static string Compact(decimal n, string suffix) =>
+            Math.Round(n, 2, MidpointRounding.AwayFromZero).ToString("0.##", CultureInfo.InvariantCulture) + suffix;
+        decimal amount = value;
+        if (Math.Abs(amount) >= 100_000_000m)
+        {
+            var yi = Math.Round(amount / 100_000_000m, 2, MidpointRounding.AwayFromZero);
+            return Math.Abs(yi) >= 10m ? Compact(yi / 10m, "B") : Compact(yi * 100m, "M");
+        }
+        if (Math.Abs(amount) >= 10_000m)
+        {
+            var wan = Math.Round(amount / 10_000m, 1, MidpointRounding.AwayFromZero);
+            return Math.Abs(wan) >= 100m ? Compact(wan / 100m, "M") : Compact(wan * 10m, "K");
+        }
+        return value.ToString("N0", CultureInfo.InvariantCulture);
+    }
 
     private static string Source(QuotaFigure row) => row.Source switch
     {

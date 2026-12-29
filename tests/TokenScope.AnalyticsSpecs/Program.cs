@@ -207,6 +207,8 @@ var specs = new List<(string Name, Func<Task> Run)>
     ("token flow: the overview has the gaps of the OpenAI page and shows them as no zero", FlowGridSpecs.GapsAsOnTheOpenAiPageAsync),
     ("token flow: finished points stand still for every provider and range", FlowGridSpecs.FinishedPointsStandStillAsync),
     ("overview projection keeps its days equal to one from the start through random histories", OverviewProjectionSpecs.RandomHistoriesAsync),
+    ("overview projection DeepSeek slices follow the current inputs and clock", OverviewProjectionSpecs.DeepSeekSlicesAsync),
+    ("overview projection DeepSeek skips unrelated turns", OverviewProjectionSpecs.DeepSeekCostAsync),
     ("overview projection charges a new response the same on a month and on a year", OverviewProjectionSpecs.CostFollowsTheNewRowAsync),
     ("overview projection follows plain arrays that keep their rows", OverviewProjectionSpecs.PlainArraysAreFollowedAsync),
     ("page files are kept by browsers under addresses of their own build", PageFilesSpecs.AddressesAsync),
@@ -664,6 +666,7 @@ var specs = new List<(string Name, Func<Task> Run)>
         OpenAiMeterSegmentsSpecs.Run();
         return Task.CompletedTask;
     }),
+    ("OpenAI off-ledger hints require a sustained gap and complete local evidence", OpenAiOffLedgerSpecs.RunAsync),
     ("OpenAI model estimates never mix two rounds, two accounts or refused calls", OpenAiMeterRoundSpecs.RunAsync),
     ("OpenAI projection chooses the right billing schedule and withdraws stale quotes", OpenAiProjectionSpecs.RunAsync),
     ("OpenAI separation respects the meter resolution and independent columns", () =>

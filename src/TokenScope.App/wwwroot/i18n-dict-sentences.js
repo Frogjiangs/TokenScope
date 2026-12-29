@@ -11,6 +11,7 @@
   dicts.sentences = {
     exact: {
       // Limits
+      "这段时间的额度消耗高于本机记录，差额可能来自网页版 ChatGPT 或其他设备。": "Quota usage was higher than local records show. The difference may come from ChatGPT on the web or another device.",
       "额度": "Quota",
       "5 小时额度": "5h quota",
       "7 天额度": "7d quota",
@@ -821,6 +822,7 @@
       ["预估截至 {a}", "estimated to {a}"],
       ["{a} 读数", "Read {a}"],
       ["读数 {a}", "Read {a}"],
+      ["{a}，{b} 的读数", "{a}, read {b}"],
       ["{a} 的读数", "read {a}"],
       ["{a} 读数 · 当时余 {b}", "Read {a} · {b} left then"],
       ["最近读数 {a}", "Last reading {a}"],
@@ -886,6 +888,8 @@
       ["近 48 小时已用 {a}", "{a} in the last 48h"],
       ["近 48 小时已核 {a} Token", "{a} verified tokens in the last 48h"],
       ["近 48 小时已核：{a}", "Verified, last 48h: {a}"],
+      ["未归属 {#a} Token", "unassigned {a} tokens"],
+      ["其他账户 {#a} Token", "other accounts {a} tokens"],
       ["近 48 小时全机 {a} 另列。", "Last 48h on this PC: {a}, listed apart."],
       ["{a} · 近 48 小时用量", "{a} · use in the last 48h"],
       ["{a} · 近 48 小时已核用量", "{a} · verified use in the last 48h"],

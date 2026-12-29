@@ -103,8 +103,8 @@ internal sealed class OverviewProjection
     private OverviewTurn[] _turnsFrom = [];
     private DeepSeekReading[]? _deepSeekFrom;
     private DeepSeekSource? _openCodeFrom;
-    private OverviewTurn[]? _deepSeekTurns;
-    private DeepSeekUsage.Entry[] _deepSeek = [];
+    private OverviewTurn[] _deepSeekTurns = [];
+    private DeepSeekUsage.Details _deepSeek = new([]);
 
     /// <summary>Conversations set against their native rows so far. Grows only by those that changed.</summary>
     internal long ConversationsRead { get; private set; }
@@ -120,7 +120,7 @@ internal sealed class OverviewProjection
             new("48h", at.AddHours(-48), at), new("all", null, at)];
 
         Side openaiSide, anthropicSide, googleSide, deepSeekSide;
-        DeepSeekUsage.Entry[] entries;
+        DeepSeekUsage.Details entries;
         googleLedger ??= OverviewLedger.Missing;
         lock (_gate)
         {
@@ -132,7 +132,7 @@ internal sealed class OverviewProjection
             entries = _deepSeek;
         }
 
-        OverviewPanel Panel(string provider, Side side, bool covered, DeepSeekUsage.Entry[]? deepSeek = null)
+        OverviewPanel Panel(string provider, Side side, bool covered, DeepSeekUsage.Details? deepSeek = null)
         {
             // Google is native only once the Antigravity transcript ledger has supplied steps.
             bool native = provider != "google" || side.Native.First is not null;
@@ -172,7 +172,7 @@ internal sealed class OverviewProjection
                     : complete && !hasPending && !reasons.Contains("overflow") ? "complete" : "partial";
                 var part = new OverviewPart(provider, exact, nativeExact, independent, known,
                     totals.Mismatches, coverage, [.. reasons])
-                    { Details = deepSeek is null ? null : DeepSeekUsage.Breakdown(deepSeek, window.From, window.To) };
+                    { Details = deepSeek?.Between(window.From, window.To) };
                 return new(window.Name, window.From ?? side.FirstBefore(at), window.To,
                     exact, delta, [part], coverage, [.. reasons]);
             }
@@ -282,7 +282,11 @@ internal sealed class OverviewProjection
     private Side UpdateDeepSeek(OverviewLedger claude, OverviewT3 t3)
     {
         if (_sides.TryGetValue("deepseek", out var before) && ReferenceEquals(_deepSeekFrom, claude.DeepSeek)
-            && ReferenceEquals(_openCodeFrom, t3.OpenCode) && ReferenceEquals(_deepSeekTurns, t3.Turns)) return before;
+            && ReferenceEquals(_openCodeFrom, t3.OpenCode) && DeepSeekUsage.SameTurns(_deepSeekTurns, t3.Turns))
+        {
+            _deepSeekTurns = t3.Turns;
+            return before;
+        }
         var entries = DeepSeekUsage.Resolve(claude, t3);
         var facts = entries.Select(r => new Fact(r.At, r.Model, r.Total,
             r.Total is null ? Kind.Pending : r.Fallback ? Kind.Independent : Kind.Native)).ToList();
@@ -291,7 +295,7 @@ internal sealed class OverviewProjection
             Turns = _turns.GetValueOrDefault("deepseek") ?? ProviderTurns.None,
             Beside = (before ?? Side.Empty).Beside.Replace([new("", facts)])
         };
-        (_deepSeek, _deepSeekFrom, _openCodeFrom, _deepSeekTurns) = (entries, claude.DeepSeek, t3.OpenCode, t3.Turns);
+        (_deepSeek, _deepSeekFrom, _openCodeFrom, _deepSeekTurns) = (new DeepSeekUsage.Details(entries), claude.DeepSeek, t3.OpenCode, t3.Turns);
         return _sides["deepseek"] = side;
     }
 

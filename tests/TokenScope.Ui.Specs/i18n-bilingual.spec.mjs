@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readdir, readFile } from "node:fs/promises";
 import { test } from "node:test";
 import { createContext, runInContext } from "node:vm";
+import { formatTokens } from "../../src/TokenScope.App/wwwroot/t3-dashboard.js";
 
 const webRoot = new URL("../../src/TokenScope.App/wwwroot/", import.meta.url);
 const [i18nSource, translateSource, dictCore, dictProviders, dictDev, sentences, i18nCss, indexHtml] = await Promise.all([
@@ -630,6 +631,22 @@ test("in-place dynamic update during English mode tracks fresh original for loss
   assert.equal(elements.heading.textContent, "余额预测");
 });
 
+test("OpenAI off-ledger note stays Chinese without an observer and translates in both directions", async () => {
+  const env = createMockEnv({ dictionaries: true, storedLang: "zh" });
+  const text = "这段时间的额度消耗高于本机记录，差额可能来自网页版 ChatGPT 或其他设备。";
+  const note = env.document.createElement("p");
+  note.textContent = text;
+  env.document.body.appendChild(note);
+  await Promise.resolve();
+  assert.equal(note.textContent, text);
+  assert.equal(env.getObserverInvocations(), 0);
+  env.i18n.setLang("en");
+  assert.equal(note.textContent, "Quota usage was higher than local records show. The difference may come from ChatGPT on the web or another device.");
+  assert.doesNotMatch(note.textContent, /\p{Script=Han}/u);
+  env.i18n.setLang("zh");
+  assert.equal(note.textContent, text);
+});
+
 test("MutationObserver re-entrancy guard prevents infinite loops even under synchronous delivery", async () => {
   const env = createMockEnv({ storedLang: "zh" });
   // Force synchronous MutationObserver delivery to stress-test loop resistance
@@ -942,4 +959,88 @@ test("r58-pages wording changes translate cleanly with zero residual CJK and cov
   await i18n.setLang("zh", { persist: false, silent: true });
   assert.equal(btn.getAttribute("data-why"), "只有近 1 小时分账号");
   assert.equal(btn.getAttribute("aria-label"), "机构，只有近 1 小时分账号");
+});
+
+test("r59-polish i18n fixes unassigned/other 48h clauses, natural all-accounts reading order, and claudeGaps combinations", () => {
+  const { i18n } = createMockEnv({ dictionaries: true });
+  const cjkRe = /[\u4e00-\u9fff]/;
+  const cases = [
+    ["近 48 小时全机未归属 41.3 万 Token 另列。", "Last 48h on this PC: unassigned 413K tokens, listed apart."],
+    ["近 48 小时全机未归属 41.3 万 Token、其他账户 12.1 万 Token 另列。", "Last 48h on this PC: unassigned 413K tokens, other accounts 121K tokens, listed apart."],
+    ["近 48 小时全机其他账户 12.1 万 Token 另列。", "Last 48h on this PC: other accounts 121K tokens, listed apart."],
+    ["近 48 小时全机未归属 1,234 Token 另列。", "Last 48h on this PC: unassigned 1,234 tokens, listed apart."],
+    ["所有账号今日共 精确 1,234,567 Token，13:53 的读数", "All accounts today: exactly 1,234,567 tokens, read 13:53"],
+    ["所有账号今日共 精确 1,234,567 Token，12/27 13:53 的读数", "All accounts today: exactly 1,234,567 tokens, read 12/27 13:53"],
+    ["个人缺新的 5 小时额度读数", "Personal: 5h quota reading old"],
+    ["缺新的 7 天额度读数、缺新的 5 小时额度读数、缺新的专用额度读数 · 13:53", "7d quota reading old, 5h quota reading old, dedicated quota reading old · 13:53"],
+  ];
+  for (const [zh, expected] of cases) {
+    const actual = i18n.translateText(zh);
+    assert.equal(actual, expected, `r59-polish mismatch for ${JSON.stringify(zh)}`);
+    assert.doesNotMatch(actual, cjkRe);
+    assert.equal(i18n.translateText(zh, "zh"), zh, "Chinese mode must remain untouched");
+  }
+});
+
+test("English formatTokens + i18n-translate matches NativeQuickLookPanel.Tokens at every rounding midpoint", () => {
+  const { i18n } = createMockEnv({ dictionaries: true });
+  // Shared cross-end parity vector with NativeWindowSpecs.WindowMatchesFrontendTokenPrecisionAsync.
+  const parity = [
+    [0, "0"],
+    [999, "999"],
+    [1_000, "1,000"],
+    [9_999, "9,999"],
+    [10_000, "10K"],
+    [11_500, "12K"],
+    [413_200, "413K"],
+    [999_499, "999K"],
+    [999_500, "1M"],
+    [999_995, "1M"],
+    [999_999, "1M"],
+    [1_000_000, "1M"],
+    [1_004_501, "1.01M"],
+    [1_005_000, "1.01M"],
+    [1_005_499, "1.01M"],
+    [1_015_001, "1.02M"],
+    [31_200_000, "31.2M"],
+    [31_240_000, "31.24M"],
+    [31_244_000, "31.24M"],
+    [31_245_000, "31.25M"],
+    [99_999_500, "100M"],
+    [100_500_000, "101M"],
+    [123_456_789, "123M"],
+    [999_499_999, "999M"],
+    [999_500_000, "1B"],
+    [999_999_999, "1B"],
+    [1_000_000_000, "1B"],
+    [1_234_567_890, "1.24B"],
+    [2_200_000_000, "2.2B"],
+    [-999, "-999"],
+    [-10_000, "-10K"],
+    [-11_500, "-12K"],
+    [-1_005_000, "-1.01M"],
+    [-31_240_000, "-31.24M"],
+    [-100_500_000, "-101M"],
+  ];
+  for (const [value, expected] of parity) {
+    const zh = formatTokens(value);
+    assert.equal(i18n.translateText(zh), expected, `formatTokens(${value}) => ${zh}`);
+    assert.equal(i18n.translateText(`${zh} Token`), `${expected} tokens`, `formatTokens(${value}) + Token`);
+  }
+});
+
+test("sourceAttr exposes the untranslated attribute in English and detects later program writes", async () => {
+  const env = createMockEnv({ dictionaries: true, storedLang: "en" });
+  const btn = env.elements.themeBtn;
+  assert.equal(btn.getAttribute("title"), "Toggle theme");
+  assert.equal(env.i18n.sourceAttr(btn, "title"), "切换主题");
+  assert.equal(env.i18n.sourceAttr(btn, "aria-label"), "切换主题");
+  // A direct write before MutationObserver flushes is returned as the current program value.
+  btn.setAttribute("title", "快照已更新");
+  assert.equal(env.i18n.sourceAttr(btn, "title"), "快照已更新");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(btn.getAttribute("title"), "Snapshot updated");
+  assert.equal(env.i18n.sourceAttr(btn, "title"), "快照已更新");
+  env.i18n.setLang("zh", { persist: false, silent: true });
+  assert.equal(env.i18n.sourceAttr(btn, "title"), "快照已更新");
 });

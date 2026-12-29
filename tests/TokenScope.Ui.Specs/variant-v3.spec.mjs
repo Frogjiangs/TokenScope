@@ -3111,6 +3111,27 @@ test("the heads of the cards warn of what these cards lack, by name, and of noth
   view.render("store");
   assert.deepEqual(head("an-r1a"), ["还有记录没读完 · 19:00", true]);
   assert.deepEqual(head("an-r1b"), ["缺新的 7 天额度读数、还有记录没读完 · 19:00", true]);
+
+  // Legacy dedicated pool aged/conflicted/reset and personal 5h reset must turn the card badge orange,
+  // while personal 5h none remains green without a warning.
+  rows[1].state = "current";
+  for (const account of ctx.schemeB.accounts) account.reasons = ["pool_unavailable"];
+  rows.push(figure("claude.personal.5h", 300, "none"));
+  view.render("store");
+  assert.deepEqual(head("an-r1b"), ["更新于 19:00 · 没有 5 小时读数", false]);
+
+  rows[2].state = "reset";
+  view.render("store");
+  assert.deepEqual(head("an-r1b"), ["缺新的 5 小时额度读数 · 19:00", true]);
+
+  rows[2].state = "current";
+  rows.push(figure("claude.personal.7d.opus", 10080, "last"));
+  view.render("store");
+  assert.deepEqual(head("an-r1b"), ["缺新的专用额度读数 · 19:00", true]);
+
+  rows[3].state = "reset";
+  view.render("store");
+  assert.deepEqual(head("an-r1b"), ["缺新的专用额度读数 · 19:00", true]);
 });
 
 test("a number of an account that is clicked brings the tables of that account", async t => {

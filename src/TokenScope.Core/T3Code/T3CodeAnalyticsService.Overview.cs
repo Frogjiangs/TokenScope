@@ -1,6 +1,7 @@
 using Microsoft.Data.Sqlite;
 using TokenScope.Core.Analytics;
 using TokenScope.Core.ClaudeCode;
+using TokenScope.Core.Configuration;
 using TokenScope.Core.Hosting;
 using TokenScope.Core.Storage;
 
@@ -56,7 +57,21 @@ public sealed partial class T3CodeAnalyticsService
                 (r.Location.Root, i.Provider, i.InstanceId, i.Enabled)))
             .OrderBy(x => x.Root, StringComparer.Ordinal).ThenBy(x => x.InstanceId, StringComparer.Ordinal).ToArray();
         var openCode = DeepSeekSource.Empty;
-        if (_fixture is null && _sourceRoots is null)
+        if (_fixture is not null && _sourceRoots is null)
+        {
+            var fixturePath = TryResolveFixtureOpenCodePath(_fixture);
+            if (fixturePath is not null)
+            {
+                _openCodeReader ??= new(fixturePath, immutableWhenNoWal: true);
+                openCode = _openCodeReader.Read(_groupedOpenCode, token);
+            }
+            else
+            {
+                _openCodeReader = null;
+                if (turns.Any(t => t.OpenCode)) openCode = DeepSeekSource.Unavailable;
+            }
+        }
+        else if (_fixture is null && _sourceRoots is null)
         {
             _openCodeReader ??= new(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
                 ".local", "share", "opencode", "opencode.db"));
@@ -95,6 +110,20 @@ public sealed partial class T3CodeAnalyticsService
     }
 
     // A fixture or an explicit source root never reaches this host's own Antigravity brain directories.
+    private static string? TryResolveFixtureOpenCodePath(FixtureSources fixture)
+    {
+        var path = Path.Combine(fixture.Root, ".local", "share", "opencode", "opencode.db");
+        try
+        {
+            var resolved = fixture.RequireProjectionPath(path);
+            return File.Exists(resolved) ? resolved : null;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
     private AntigravityTranscriptLedger EnsureAgLedger()
     {
         if (_agLedger is null)

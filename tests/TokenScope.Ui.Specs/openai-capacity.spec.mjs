@@ -202,6 +202,34 @@ test("until the first conversion both cards stand with the percentage of the sha
   assert.doesNotMatch(headline(h), /data-waiting|换算中/u);
 });
 
+test("only a current matching weekly preview can explain unaccounted usage on the OpenAI page", async t => {
+  const h = harness(), d = fixture({windowMinutes:10080});
+  d.capacity.models[0].historyMix = historyMix();
+  const live = h.liveQuota.current = {...ring(d.window), preview:{window:d.window, capacity:d.capacity,
+    generatedAt:stamp(-9000), possibleOffLedger:true}};
+  const figure = {provider:"openai", minutes:10080, state:"current", left:46, resetsAt:d.window.resetsAt, readAt:d.window.observedAt};
+  pageFigures.current = { all:() => [figure] };
+  t.after(() => { pageFigures.current = null; });
+  await h.request(d);
+  const text = "这段时间的额度消耗高于本机记录，差额可能来自网页版 ChatGPT 或其他设备。";
+  assert.ok(headline(h).includes(text));
+  assert.match(headline(h), /46%/);
+  const before = headline(h).replace(/<p [^>]*>这段时间的额度消耗[^<]*<\/p>/u, "");
+  delete live.preview.possibleOffLedger;
+  h.renderForecast();
+  assert.equal(headline(h), before);
+  live.preview.possibleOffLedger = true;
+  for (const change of [{hasConflict:true}, {accountKey:"elsewhere"}, {isLastGood:true}, {waiting:{}}, {resetsAt:stamp(-1)}]) {
+    h.liveQuota.current = {...live, lead:{...live.lead, ...change}};
+    h.renderForecast();
+    assert.ok(!headline(h).includes(text));
+  }
+  h.liveQuota.current = live;
+  figure.state = "last";
+  h.renderForecast();
+  assert.ok(!headline(h).includes(text));
+});
+
 test("live first paint uses matching capacity without populating forecast, billing or usage state", async () => {
   const h = harness();
   const d = fixture();

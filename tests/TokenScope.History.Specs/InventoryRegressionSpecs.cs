@@ -30,6 +30,9 @@ internal static class InventoryRegressionSpecs
         {
             var root = home.CreateSubdirectory("sessions");
             var options = new HistoryBackfillOptions { SessionsRoot = root.FullName };
+            // Check the gate with strings only. Even a failed network stat can start WSL.
+            foreach (var path in new[] { @"\\wsl.localhost\fixture\x", @"\\wsl$\fixture\x", @"\\?\C:\x", @"C:x" })
+                Expect(!SourceFileStat.IsDrivePath(path), "A provider or device path entered the drive fast path.");
             void Compare(string path, bool activePath, long discovered, string? forbiddenMemo = null)
             {
                 var memo = new HashSet<string>(StringComparer.Ordinal);
@@ -69,6 +72,48 @@ internal static class InventoryRegressionSpecs
             Directory.Delete(leaf);
             File.Move(leaf + ".moved", leaf);
             CheckLeaf(1);
+            // The parent is already in the batch. A leaf can still disappear, reappear
+            // as a directory, or point to a different file between successive checks.
+            var random = new Random(59);
+            for (var step = 0; step < 48; step++)
+            {
+                if (File.Exists(leaf)) File.Delete(leaf);
+                else if (Directory.Exists(leaf)) Directory.Delete(leaf);
+                switch (random.Next(4))
+                {
+                    case 0: File.WriteAllText(leaf, ""); break;
+                    case 1: File.WriteAllText(leaf, "more"); break;
+                    case 2: Directory.CreateDirectory(leaf); break;
+                }
+                var expected = File.Exists(leaf) && (File.GetAttributes(leaf) & FileAttributes.ReparsePoint) == 0;
+                CheckLeaf(expected ? 1 : 0);
+                Compare(leaf, true, expected ? 1 : 0);
+            }
+            if (Directory.Exists(leaf)) Directory.Delete(leaf);
+            File.WriteAllText(leaf, "back");
+            var target = Path.Combine(normal.FullName, "target.jsonl");
+            File.WriteAllText(target, "linked");
+            var symbolic = Path.Combine(normal.FullName, "symbolic.jsonl");
+            try { File.CreateSymbolicLink(symbolic, target); }
+            catch (UnauthorizedAccessException) when (OperatingSystem.IsWindows()) { }
+            catch (IOException error) when (OperatingSystem.IsWindows() && (error.HResult & 0xffff) == 1314)
+            {
+                Console.WriteLine("SKIP file symlink creation requires a Windows privilege.");
+            }
+            if (File.Exists(symbolic))
+            {
+                Compare(symbolic, false, 0);
+                Expect(!ActiveHistoryLane.IsPresentActiveFile(symbolic, options, checkedDirectories),
+                    "A checked parent hid a symbolic link.");
+                File.Delete(symbolic);
+            }
+            var deep = normal.FullName;
+            while (deep.Length < 260) deep = Path.Combine(deep, new string('d', 40));
+            Directory.CreateDirectory(deep);
+            var far = Path.Combine(deep, "long.jsonl");
+            File.WriteAllText(far, "long");
+            Expect(!SourceFileStat.TryPlainAttributes(far, out _), "A long path bypassed the framework.");
+            Compare(far, true, 1);
             if (OperatingSystem.IsWindows())
             {
                 File.Move(leaf, leaf + ".moved");
@@ -94,6 +139,8 @@ internal static class InventoryRegressionSpecs
                 try
                 {
                     Compare(Path.Combine(link, "child.jsonl"), false, 0, link);
+                    Expect(!SourceFileStat.KnownMissing(Path.Combine(link, "absent.jsonl"), root.FullName),
+                        "A junction was used to prove a transcript missing.");
                 }
                 finally
                 {

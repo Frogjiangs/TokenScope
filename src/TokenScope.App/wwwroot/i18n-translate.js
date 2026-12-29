@@ -633,13 +633,37 @@
     "仅指 OpenAI，未计入合计": "OpenAI only; excluded from total",
   });
 
-  function formatCompactDecimal(value) {
-    const rounded = Math.round(value * 100) / 100;
-    return rounded.toFixed(2).replace(/\.?0+$/, "");
+  // Exact base-10 scaling by 10^shift with half-away-from-zero rounding to at most 2 decimals,
+  // matching NativeQuickLookPanel.Tokens so English UI and quick-look panel never diverge at midpoints.
+  function scaleCompactDecimal(clean, shift) {
+    const dot = clean.indexOf(".");
+    const intPart = dot < 0 ? clean : clean.slice(0, dot);
+    const fracPart = dot < 0 ? "" : clean.slice(dot + 1);
+    const digits = BigInt((intPart + fracPart) || "0");
+    const exp = shift + 2 - fracPart.length;
+    let hundredths;
+    if (exp >= 0) {
+      hundredths = digits * (10n ** BigInt(exp));
+    } else {
+      const divisor = 10n ** BigInt(-exp);
+      const q = digits / divisor;
+      const r = digits % divisor;
+      hundredths = q + (r * 2n >= divisor ? 1n : 0n);
+    }
+    const whole = hundredths / 100n;
+    const rem = Number(hundredths % 100n);
+    if (rem === 0) return String(whole);
+    return rem % 10 === 0 ? `${whole}.${rem / 10}` : `${whole}.${String(rem).padStart(2, "0")}`;
   }
 
-  function parseGroupedNumber(raw) {
-    return parseFloat(String(raw).replace(/,/g, ""));
+  function compactUnit(raw, threshold, bigShift, bigUnit, smallShift, smallUnit) {
+    const clean = String(raw).replace(/,/g, "");
+    if (!/^\d+(?:\.\d+)?$/.test(clean)) return null;
+    const dot = clean.indexOf(".");
+    const intVal = BigInt(dot < 0 ? clean : clean.slice(0, dot));
+    return intVal >= threshold
+      ? `${scaleCompactDecimal(clean, bigShift)}${bigUnit}`
+      : `${scaleCompactDecimal(clean, smallShift)}${smallUnit}`;
   }
 
 
@@ -855,22 +879,18 @@
     [
       /([-+−]?)(\d[\d,]*(?:\.\d+)?)\s*亿(?=\s*([\u4e00-\u9fffA-Za-z])?)/g,
       (_, sign, raw, nextChar) => {
-        const n = parseGroupedNumber(raw);
-        if (!Number.isFinite(n)) return _;
-        const out = n >= 10
-          ? `${sign}${formatCompactDecimal(n / 10)}B`
-          : `${sign}${formatCompactDecimal(n * 100)}M`;
+        const body = compactUnit(raw, 10n, -1, "B", 2, "M");
+        if (body === null) return _;
+        const out = `${sign}${body}`;
         return nextChar && CJK_RE.test(nextChar) ? `${out} ` : out;
       },
     ],
     [
       /([-+−]?)(\d[\d,]*(?:\.\d+)?)\s*万(?=\s*([\u4e00-\u9fffA-Za-z])?)/g,
       (_, sign, raw, nextChar) => {
-        const n = parseGroupedNumber(raw);
-        if (!Number.isFinite(n)) return _;
-        const out = n >= 100
-          ? `${sign}${formatCompactDecimal(n / 100)}M`
-          : `${sign}${formatCompactDecimal(n * 10)}K`;
+        const body = compactUnit(raw, 100n, -2, "M", 1, "K");
+        if (body === null) return _;
+        const out = `${sign}${body}`;
         return nextChar && CJK_RE.test(nextChar) ? `${out} ` : out;
       },
     ],

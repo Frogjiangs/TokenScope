@@ -1,5 +1,5 @@
 import { glanceReason, nearDay } from "../../t3-dashboard.js";
-import { liveMeteredQuote } from "../../openai-capacity.js?v=point4";
+import { liveMeteredQuote, offLedgerNote } from "../../openai-capacity.js?v=point4";
 import { paintSlot } from "../../paint-slot.js";
 import { claudeLimit, codexLimit, leftText, quotaWords, tighterLimit, tighterText, usedSince, windowName } from "../../quota-figures.js";
 import { countOf } from "../../usage-hold.js";
@@ -191,6 +191,7 @@ function renderProviderMatrix(slotEl, ctx, dates) {
   const poolUsd = oa.made?.previous ? "" : formatUsd(oa.made?.poolRoundUsd?.value);
   const oaUsd = poolUsd && !Object.keys(openaiModels).some(id => formatUsd(oaModel(id)?.apiRefRoundUsd) === poolUsd)
     ? "整份额度 API 等值 " + poolUsd : "";
+  const oaNote = offLedgerNote(ctx.liveQuota, oa.figure);
   const oaHeader = `<div class="v4-col-meter" data-brand="openai">
     ${cards.renderBalanceOverview({
       remainingPercent: oaWords.shown ? oa.figure.left : null, state: oaWords.ring,
@@ -199,6 +200,7 @@ function renderProviderMatrix(slotEl, ctx, dates) {
       resetsAtLabel: resetText(oa),
     })}
     ${oaUsd ? `<p class="v4-usd-note">${esc(oaUsd)}</p>` : ""}
+    ${oaNote ? `<p class="v4-usd-note">${esc(oaNote)}</p>` : ""}
   </div>`;
 
   const oaCards = ["gpt-6.3-astra", "gpt-6.2-sol"].map(id => {

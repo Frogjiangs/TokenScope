@@ -2,7 +2,7 @@
 // its own client-level projection rather than adding to either native ledger.
 import * as t3Glance from "./t3-dashboard.js";
 import { createT3Dashboard, localZone, idleClaudeSnapshot, claudeAccountName, known, number, formatTokens, formatUsd, formatPercent, modelSeries, resetLabel, reasonText, liveQuota, sourceCoverage, overlapMarkup, waitSteps, waitNote, firstNote, failNote } from "./t3-dashboard.js";
-import { verifiedAccount, sameQuotaSlot, previewCapacity, capacityPayloadProblem, capacityPercent, shownPercent, capacitySections, ratedModel, capacityOverview, capacityWindowLabel, capacityWindows, capacityEvidence, capacityRates } from "./openai-capacity.js?v=point4";
+import { verifiedAccount, sameQuotaSlot, previewCapacity, offLedgerNote, capacityPayloadProblem, capacityPercent, shownPercent, capacitySections, ratedModel, capacityOverview, capacityWindowLabel, capacityWindows, capacityEvidence, capacityRates } from "./openai-capacity.js?v=point4";
 
 import { createSupplierStore, storeKey } from "./supplier-store.js";
 import { createShelf } from "./last-replies.js";
@@ -262,15 +262,19 @@ function syncSourceStatus(options) {
     const level = failed ? "error" : missing || expired ? "stale"
       : impaired ? severity : gaps.length ? "degraded" : "healthy";
     const checking = busy && !failed && !expired && !missing;
-    link.title = checking ? "正在后台核对新读数" : mark;
+    const title = checking ? "正在后台核对新读数" : mark;
     const reading = warming ? "等待读数" : quota ? (failed || expired || missing ? "上次 " : "") + formatClock(quota.asOf) : "暂无读数";
     const purpose = $("#provider-reading-label");
-    if (purpose.textContent !== "额度快照") purpose.textContent = "额度快照";
-    if (time.textContent !== reading) time.textContent = reading;
-    if (badge.lastElementChild.textContent !== mark) badge.lastElementChild.textContent = mark;
-    badge.className = "status-pill " + level;
-    link.href = claude ? "#claude-account-scope" : "#t3-sources";
-    link.setAttribute("aria-label", [mark, "额度快照", reading, checking && "后台核对", claude ? "查看账户和采集范围" : "查看本机来源"].filter(Boolean).join(" · "));
+    const className = "status-pill " + level;
+    const href = claude ? "#claude-account-scope" : "#t3-sources";
+    const aria = [mark, "额度快照", reading, checking && "后台核对", claude ? "查看账户和采集范围" : "查看本机来源"].filter(Boolean).join(" · ");
+    if ((globalThis.__tsI18n?.sourceAttr?.(link, "title") ?? link.title) !== title) link.title = title;
+    if ((globalThis.__tsI18n?.sourceText(purpose) ?? purpose.textContent) !== "额度快照") purpose.textContent = "额度快照";
+    if ((globalThis.__tsI18n?.sourceText(time) ?? time.textContent) !== reading) time.textContent = reading;
+    if ((globalThis.__tsI18n?.sourceText(badge.lastElementChild) ?? badge.lastElementChild.textContent) !== mark) badge.lastElementChild.textContent = mark;
+    if (badge.className !== className) badge.className = className;
+    if (link.getAttribute?.("href") !== href && link.href !== href) link.href = href;
+    if ((globalThis.__tsI18n?.sourceAttr?.(link, "aria-label") ?? link.getAttribute?.("aria-label")) !== aria) link.setAttribute("aria-label", aria);
     return;
   }
   if (options?.switched) {
@@ -1205,7 +1209,9 @@ function renderForecast() {
     : reason || gap || scope ? "partial" : "derived");
   panel.dataset.emptyFailure = String(emptyFailure && !sections.unified);
   const feedbackHtml = sections.unified && !error && !scope ? "" : message;
-  if (draw(panel, `${feedbackHtml}${earlier ? `<p class="oa-cap-last">${escapeHtml(earlier)}</p>` : ""}${emptyFailure && !sections.unified ? "" : sections.headline}`)) {
+  const note = !error && !scope && !issue && offLedgerNote(liveQuota.current, figure);
+  const explanation = note ? `<p class="oa-cap-note">${escapeHtml(note)}</p>` : "";
+  if (draw(panel, `${feedbackHtml}${earlier ? `<p class="oa-cap-last">${escapeHtml(earlier)}</p>` : ""}${emptyFailure && !sections.unified ? "" : sections.headline}${explanation}`)) {
     panel.querySelector("#capacity-tariff")?.addEventListener("change", event => {
       providerState.chosenTariff = event.currentTarget.value;
       renderForecast();
@@ -3195,6 +3201,8 @@ function initializeGlance() {
     if (ids.some(id => id.startsWith("claude.")) && providerState.provider === "claude" && claudePoolsDrawn) renderClaudePools(claudePoolsDrawn);
     if (ids.some(id => id.startsWith("claude.")) && providerState.provider === "claude") claudeForecast?.paint();
     if (ids.some(id => id.startsWith("google"))) t3Dashboard?.redrawLimits();
+    if (activeGlanceView === "anthropic" && ids.some(id => id.startsWith("claude."))
+      || activeGlanceView === "google" && ids.some(id => id.startsWith("google"))) syncSourceStatus();
   });
   window.addEventListener("tokenscope:quota", ({ detail }) => glanceStore.receiveQuota(detail));
   recallForecast();

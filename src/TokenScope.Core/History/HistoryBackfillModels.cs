@@ -1,6 +1,7 @@
 using System.Collections.ObjectModel;
 using TokenScope.Core.Configuration;
 using TokenScope.Core.Domain;
+using TokenScope.Core.IO;
 using TokenScope.Core.Parsing;
 
 namespace TokenScope.Core.History;
@@ -353,7 +354,8 @@ internal sealed class ActiveHistoryLane
         if (!CodexHistoryBackfill.IsActivePath(path, options, checkReparse: false)) return false;
         try
         {
-            return (File.GetAttributes(path) & (FileAttributes.Directory | FileAttributes.ReparsePoint)) == 0;
+            if (!SourceFileStat.TryPlainAttributes(path, out var attributes)) attributes = File.GetAttributes(path);
+            return (attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) == 0;
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException
             or System.Security.SecurityException or ArgumentException or NotSupportedException)

@@ -6,6 +6,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [6.8.0-beta.8] - 2026-12-28
+
+> **中文摘要**
+>
+> - 新增：OpenAI 已核实实时卡片在官方周额度连续多降出至少 2 个百分点、且 30 分钟后仍未回退时，提示“可能有账本外用量（例如其他设备或网页端）”；仅作说明，不改官方百分比或剩余预估，中英双语均支持。
+> - 改进：总览中的 DeepSeek 按日切片缓存并复用未变动的回合，同时热转录复查、历史清点与重解析点检查改用轻量文件属性查询，进一步降低后台处理器占用与内存分配。
+> - 修正：英文快捷面板与网页总览的 DeepSeek 今日用量统一十进制舍入规则，消除中点附近的尾数差异；英文顶栏状态在读数过期时立刻变橙，无变化时不再重复改写属性。
+> - 修正：Anthropic 全部已列专用池与个人 5 小时池在过期、冲突或重置后逐项点名提醒；补齐近 48 小时未归属/其他账户与全账号读数英文译文；修复中文 Google 总览汇总卡“读数”二字折行拆开；模拟数据模式可直接只读加载夹具内的 OpenCode 数据库而不生成旁文件。
+
+### Added
+
+- OpenAI live quota cards now note possible off-ledger usage (such as another device or web chat) when the official weekly limit drops by at least 2 points beyond local ledger usage and holds for 30 minutes. Official percentages and remaining estimates are unchanged.
+
+### Changed
+
+- Cached daily DeepSeek overview slices and switched hot transcript checks, history inventory, and reparse-point checks to lightweight Windows file attribute queries, cutting background CPU and allocations on unrelated updates.
+- Fixture mode now reads a local OpenCode database inside the fixture root read-only without creating WAL/SHM sidecar files or reading the host user profile.
+
+### Fixed
+
+- Unified decimal half-away-from-zero token rounding between the web dashboard and the English quick-look panel so both surfaces show the same numbers at rounding midpoints, and guarded extreme signed values against overflow.
+- Top-bar quota status now updates immediately when a reading ages from current to last without waiting for the next fetch, and skips redundant English attribute writes when unchanged.
+- Listed Anthropic scoped pools and the personal 5h pool now report aged, conflicting, or reset states consistently; filled remaining English phrasing for 48h unassigned/other-account lines and all-account timestamps; kept the Chinese Google summary timestamp suffix on one line.
+
 ## [6.8.0-beta.7] - 2026-12-28
 
 > **中文摘要**

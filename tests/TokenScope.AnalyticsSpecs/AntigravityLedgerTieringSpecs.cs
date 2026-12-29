@@ -27,6 +27,7 @@ internal static class AntigravityLedgerTieringSpecs
         await UnlistableDirectoryForcesFullRoundAsync();
         await ClockRollbackForcesFullRoundAsync();
         await EveryFullRoundSeesLiveValuesAsync();
+        await MissingAndMovedAsync();
     }
 
     private static Task SwitchOffAlwaysFullAsync() => WithLedgerAsync(false, (root, ledger, clock) =>
@@ -268,6 +269,32 @@ internal static class AntigravityLedgerTieringSpecs
         Expect(Total() == 5, "live/deleted: a deleted transcript still counts.");
         WriteTranscript(root, "conv-a", Step(At.AddMinutes(-50), 40));
         Expect(Total() == 45, "live/back: a transcript that came back was not read.");
+        return Task.CompletedTask;
+    });
+
+    private static Task MissingAndMovedAsync() => WithLedgerAsync(false, (root, ledger, _) =>
+    {
+        void Compare()
+        {
+            var current = ledger.ReadSnapshot(At);
+            var fresh = new AntigravityTranscriptLedger([root]).ReadSnapshot(At);
+            Expect(current.Ledger.Complete == fresh.Ledger.Complete && current.Steps.SequenceEqual(fresh.Steps),
+                "A full listing disagreed with a fresh transcript reader.");
+        }
+        var folder = Directory.CreateDirectory(Path.Combine(root, "first"));
+        Compare();
+        var file = WriteTranscript(root, "first", Step(At.AddMinutes(-2), 6), Step(At.AddMinutes(-1), 2));
+        Compare();
+        Expect(ledger.ReadSnapshot(At).Steps.Length == 2, "The first transcript was missed.");
+        File.WriteAllText(file, "");
+        Compare();
+        File.Move(file, file + ".old");
+        Compare();
+        WriteTranscript(root, "first", Step(At.AddMinutes(-1), 12));
+        Compare();
+        folder.MoveTo(Path.Combine(root, "second"));
+        Compare();
+        Expect(ledger.ReadSnapshot(At).Steps.Single().TotalTokens == 12, "Lost the renamed conversation.");
         return Task.CompletedTask;
     });
 

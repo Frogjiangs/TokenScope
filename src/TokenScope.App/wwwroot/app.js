@@ -2053,6 +2053,8 @@ async function refresh({
         state.instanceExpired ||= error?.code === "stale_dashboard_token";
         renderStaleDashboardBlocker();
         state.overviewError = String(error?.message || error || "总览暂不可用");
+        if (state.capacityPreview?.possibleOffLedger)
+          state.capacityPreview = { ...state.capacityPreview, possibleOffLedger: false };
         renderLiveOverview();
       });
     const refreshProcesses = api("/api/v1/processes", {
@@ -2884,6 +2886,7 @@ function renderQuota(codex) {
       lead.windowMinutes,lead.resetsAt,remainingPercent,lead.isStale,lead.isLastGood,lead.hasConflict,lead.source,
       Boolean(state.overviewError), quota.windows.map(w => [w.windowName,w.accountKey,w.isStale,w.isLastGood,w.hasConflict])]);
     const changed = liveQuota.current?.key !== key ||
+      liveQuota.current?.preview?.possibleOffLedger !== state.capacityPreview?.possibleOffLedger ||
       liveQuota.current?.preview?.generatedAt !== state.capacityPreview?.generatedAt;
     liveQuota.current = { key, remainingPercent, lead, windows:quota.windows, preview:state.capacityPreview,
       snapshotAt:state.overview?.generatedAt };

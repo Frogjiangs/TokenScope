@@ -15,7 +15,7 @@ const meter = { observedAt, resetsAt, windowName: "primary", windowMinutes: 1008
 // The reading on the card, as the server's list of figures has it.
 const reading = (remainingPercent = 60, at = observedAt) => [{ provider: "openai", scopeKey: "account-a", remainingPercent, observedAt: at, resetAt: resetsAt }];
 
-function statuses(live, noted, shown = reading()) {
+function statuses(live, noted, shown = reading(), offLedger = false) {
   const slot = { dataset: {}, innerHTML: "", firstElementChild: null, querySelector: () => null, contains: () => false,
     ownerDocument: { activeElement: null } };
   const extra = noted ? { note: words, weightRatio: 1.25 } : { weightRatio: 1.25 };
@@ -29,13 +29,26 @@ function statuses(live, noted, shown = reading()) {
   const heroEstimates = { asOf: observedAt, anthropic: { accounts: [] }, google: { windows: [] },
     openai: live ? { models: [] } : { windowLabel: "7 天主窗", observedAt, resetsAt, remainingPercent: 60,
       models: [quote("gpt-6.3-astra", 5000, { weightRatio: 1 }), quote("gpt-6.2-sol", 3000, extra)] } };
+  if (offLedger) preview.possibleOffLedger = true;
   renderHeroModels(slot, { tz: "Etc/UTC", cards, heroStatus: "ready", heroEstimates, ...drawnFrom(shown, heroEstimates),
     liveQuota: live ? { remainingPercent: 60, windows: [], lead, preview } : null,
     panel: { nativeQuota: [], balances: [], usage: [] },
     format: { formatTokens: String, number: String, modelSeries: () => "model-1" } });
+  if (offLedger) return slot.innerHTML;
   assert.match(slot.innerHTML, /约 3000/u, "the card of the second model has its figures");
   return [...slot.innerHTML.matchAll(/ts-hero-status[^>]*>(.*?)<\//gsu)].map(match => match[1].replaceAll("\u00a0", " ").replaceAll("\u2060", ""));
 }
+
+test("the off-ledger note belongs to the OpenAI meter alone and never follows an old conversion", t => {
+  t.mock.timers.enable({ apis: ["Date"], now });
+  const text = "这段时间的额度消耗高于本机记录，差额可能来自网页版 ChatGPT 或其他设备。";
+  const html = statuses(true, true, reading(), true);
+  assert.equal(html.split(text).length, 2);
+  assert.ok(html.split('data-brand="anthropic"')[0].includes(text));
+  assert.match(html, /官方剩余 60%/u);
+  assert.ok(!statuses(true, true, reading(59, iso(now)), true).includes(text));
+  assert.ok(!statuses(false, true, reading(), true).includes(text));
+});
 
 for (const [source, live] of [["the overview reply", false], ["the live quota reply", true]])
   test("an earlier round is named on the card: " + source, t => {

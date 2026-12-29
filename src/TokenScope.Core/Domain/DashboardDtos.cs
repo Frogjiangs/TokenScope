@@ -27,6 +27,9 @@ internal sealed record CapacityPreview(DateTimeOffset GeneratedAt, ForecastWindo
     // quota cycle. Never rewrite the forecast's own reset or observation.
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public DateTimeOffset? MatchedResetAt { get; init; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool PossibleOffLedger { get; init; }
 }
 
 /// <summary>How many conversations of Codex are at work, and how full the fullest of them is.</summary>

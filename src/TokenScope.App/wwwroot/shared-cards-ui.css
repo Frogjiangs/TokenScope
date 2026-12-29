@@ -24,6 +24,7 @@
   gap: 9px;
 }
 .ts-balance-overview .balance-meter strong { font-size: calc(19px * var(--ui-scale)); }
+.ts-balance-overview .balance-meter > div > span { word-break: keep-all; text-wrap: pretty; }
 .ts-balance-overview .balance-reset { text-align: end; }
 .ts-balance-overview .balance-reset b { font-size: var(--fs-num-sm); }
 

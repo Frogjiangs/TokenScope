@@ -28,6 +28,7 @@ internal static class OverviewBootstrapSpecs
         await CachedModelsAsync();
         await SessionRefreshAsync();
         await LedgerAsync();
+        await FixtureOpenCodeAsync();
         DeepSeek();
         Calendar();
         FrozenDays();
@@ -660,6 +661,104 @@ internal static class OverviewBootstrapSpecs
         Check(read.Complete && read.Covered.Contains("g") && read.Rows.Length == 2 &&
             read.Rows[0] is { Input: 6, Cached: 3, Output: 6, Total: 15 } && read.Rows[1].Total is null &&
             ReferenceEquals(read, reader.Read(["g"], default)), "OpenCode counter mapping, gaps or reuse.");
+    }
+
+    private static async Task FixtureOpenCodeAsync()
+    {
+        var root = Directory.CreateTempSubdirectory("overview-fixture-opencode-");
+        try
+        {
+            var t3Home = Path.Combine(root.FullName, "t3_home");
+            var t3Path = Path.Combine(Directory.CreateDirectory(Path.Combine(t3Home, "userdata")).FullName, "statev2.sqlite");
+            var at = At.AddMinutes(-10);
+            await using (var db = new SqliteConnection($"Data Source={t3Path};Pooling=False"))
+            {
+                await db.OpenAsync();
+                await using var sql = db.CreateCommand();
+                sql.CommandText = """
+                    CREATE TABLE orchestration_v2_projection_provider_threads (
+                        provider_thread_id TEXT PRIMARY KEY, driver TEXT, provider_instance_id TEXT, payload_json TEXT);
+                    CREATE TABLE orchestration_v2_projection_provider_turns (
+                        provider_turn_id TEXT PRIMARY KEY, provider_thread_id TEXT, run_attempt_id TEXT,
+                        status TEXT, started_at TEXT, completed_at TEXT, payload_json TEXT);
+                    CREATE TABLE orchestration_v2_projection_run_attempts (attempt_id TEXT, run_id TEXT);
+                    CREATE TABLE orchestration_v2_projection_runs (run_id TEXT, payload_json TEXT);
+                    INSERT INTO orchestration_v2_projection_provider_threads VALUES ('oc1','opencode','opencode',$thread);
+                    INSERT INTO orchestration_v2_projection_provider_turns VALUES ('oc1','oc1',NULL,'completed',$at,$at,$payload);
+                    """;
+                sql.Parameters.AddWithValue("$at", at.ToString("O"));
+                sql.Parameters.AddWithValue("$thread", JsonSerializer.Serialize(new { nativeThreadRef = new { nativeId = "oc-sess-1" } }));
+                sql.Parameters.AddWithValue("$payload", JsonSerializer.Serialize(new
+                {
+                    nativeTurnRef = new { nativeId = "oc-turn-1" },
+                    observedModels = new[] { "opencode-go/deepseek-v4.1-flash" },
+                    turnTokenUsage = new { usageScope = "main_agent", usageStatus = "complete", inputTokens = 100, outputTokens = 20, cachedInputTokens = 50 }
+                }));
+                await sql.ExecuteNonQueryAsync();
+            }
+
+            var fixture = FixtureSources.Open(root.FullName);
+            var service = new T3CodeAnalyticsService(fixture: fixture);
+            var tracker = new SnapshotRevisionTracker();
+
+            // 1. Without fixture opencode.db: stays Unavailable and never reads host profile.
+            await service.RefreshOverviewTurnsAsync(tracker, default);
+            var missing = service.OverviewTurns.OpenCode;
+            Check(!missing.Complete && missing.Rows.Length == 0 && missing.Covered.Count == 0,
+                "Fixture mode without fixture opencode.db must keep OpenCode Unavailable.");
+
+            // 2. With fixture opencode.db in both rollback and WAL modes: loads strictly read-only without sidecar files.
+            var ocDir = Directory.CreateDirectory(Path.Combine(root.FullName, ".local", "share", "opencode")).FullName;
+            var ocDb = Path.Combine(ocDir, "opencode.db");
+            foreach (var journalMode in new[] { "DELETE", "WAL" })
+            {
+                SqliteConnection.ClearAllPools();
+                foreach (var leftover in Directory.GetFiles(ocDir)) File.Delete(leftover);
+                await using (var db = new SqliteConnection($"Data Source={ocDb};Pooling=False"))
+                {
+                    await db.OpenAsync();
+                    await using var sql = db.CreateCommand();
+                    sql.CommandText = "PRAGMA journal_mode=" + journalMode + ";\n" + """
+                        CREATE TABLE session_v2(id TEXT PRIMARY KEY, time_updated,tokens_input,tokens_output,tokens_cache_read,tokens_reasoning,tokens_cache_write);
+                        CREATE TABLE session_message(session_id,type,seq,time_updated,data,time_created DEFAULT 500);
+                        INSERT INTO session_v2 VALUES ('oc-sess-1',1,10,20,30,40,50);
+                        INSERT INTO session_message(session_id,type,seq,time_updated,data) VALUES
+                          ('oc-sess-1','assistant',1,$ms,'{"model":{"id":"opencode-go/deepseek-v4.1-flash"},"tokens":{"input":10,"output":20,"cache":{"read":30,"write":50},"reasoning":40}}');
+                        """;
+                    sql.Parameters.AddWithValue("$ms", at.ToUnixTimeMilliseconds());
+                    await sql.ExecuteNonQueryAsync();
+                }
+                SqliteConnection.ClearAllPools();
+                var beforeFiles = Directory.GetFiles(ocDir).Select(Path.GetFileName).OrderBy(n => n, StringComparer.Ordinal).ToArray();
+                Check(beforeFiles.SequenceEqual(["opencode.db"]), $"Setup ({journalMode}) expected only opencode.db.");
+                var beforeWrite = File.GetLastWriteTimeUtc(ocDb);
+                var modeService = new T3CodeAnalyticsService(fixture: fixture);
+                await modeService.RefreshOverviewTurnsAsync(new SnapshotRevisionTracker(), default);
+                var loaded = modeService.OverviewTurns.OpenCode;
+                Check(loaded.Complete && loaded.Covered.Contains("oc-sess-1") && loaded.Rows.Length == 1
+                    && loaded.Rows[0] is { Input: 60, Cached: 30, Output: 60, Total: 150 },
+                    $"Fixture mode ({journalMode}) did not load DeepSeek readings from <fixtureRoot>\\.local\\share\\opencode\\opencode.db.");
+                var afterFiles = Directory.GetFiles(ocDir).Select(Path.GetFileName).OrderBy(n => n, StringComparer.Ordinal).ToArray();
+                Check(afterFiles.SequenceEqual(beforeFiles) && File.GetLastWriteTimeUtc(ocDb) == beforeWrite,
+                    $"Fixture OpenCode read ({journalMode}) created sidecar files or modified the db: {string.Join(", ", afterFiles)}");
+            }
+
+            // 3. Removing fixture opencode.db falls back to Unavailable cleanly.
+            await service.RefreshOverviewTurnsAsync(tracker, default);
+            Check(service.OverviewTurns.OpenCode.Complete && service.OverviewTurns.OpenCode.Rows.Length == 1,
+                "Reused service did not load fixture opencode.db.");
+            SqliteConnection.ClearAllPools();
+            File.Delete(ocDb);
+            await service.RefreshOverviewTurnsAsync(tracker, default);
+            var removed = service.OverviewTurns.OpenCode;
+            Check(!removed.Complete && removed.Rows.Length == 0,
+                "Removing fixture opencode.db must fall back to Unavailable.");
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            root.Delete(recursive: true);
+        }
     }
 
     private static async Task HttpAsync(FixtureSources fixture, TelemetryRepository repository, ClaudeCodeStore store)

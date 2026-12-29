@@ -6,7 +6,7 @@ namespace TokenScope.Core.T3Code;
 // Called by the existing serialized T3 monitor, never by an HTTP request. Only
 // sessions linked to the selected T3 turns are read. Neither prompts nor response
 // bodies are selected. Replace a changed session atomically, never append totals.
-internal sealed class OpenCodeUsageReader(string path)
+internal sealed class OpenCodeUsageReader(string path, bool immutableWhenNoWal = false)
 {
     private sealed record Stamp(long Updated, long LastSeq, long Input, long Output, long Cached, long Reasoning, long Written);
     private sealed record Session(Stamp Stamp, DeepSeekReading[] Rows);
@@ -36,9 +36,11 @@ internal sealed class OpenCodeUsageReader(string path)
         try
         {
             if (!File.Exists(path)) throw new FileNotFoundException();
+            var immutable = immutableWhenNoWal && !File.Exists(path + "-wal") && !File.Exists(path + "-shm");
             using var db = new SqliteConnection(new SqliteConnectionStringBuilder
             {
-                DataSource = path, Mode = SqliteOpenMode.ReadOnly, Pooling = false, DefaultTimeout = 1
+                DataSource = immutable ? $"{new Uri(Path.GetFullPath(path)).AbsoluteUri}?immutable=1" : path,
+                Mode = SqliteOpenMode.ReadOnly, Pooling = false, DefaultTimeout = 1
             }.ToString());
             db.Open();
             using var tx = db.BeginTransaction(deferred: true);

@@ -161,6 +161,14 @@
     return text;
   }
 
+  /** An attribute as the program wrote it. */
+  function sourceAttr(element, attr) {
+    const current = element?.getAttribute?.(attr);
+    if (currentLang !== "en") return current;
+    const record = attrOriginals.get(element)?.get(attr);
+    return record && current === record.lastTranslated ? record.orig : current;
+  }
+
   // Programs leave a part of the page alone while its markup is the one they would write. Under English it never is:
   // so the last one that was asked about, and then written, is kept.
   const lastMarkup = new WeakMap();
@@ -433,7 +441,7 @@
   }
 
   globalObj.__tsI18n = { getLang: () => currentLang, setLang, toggle, translateText, apply, findUntranslatedCjk,
-    sourceText, sameMarkup };
+    sourceText, sourceAttr, sameMarkup };
 
   // ---- Start ----
 

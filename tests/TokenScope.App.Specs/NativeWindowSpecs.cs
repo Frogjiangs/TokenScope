@@ -31,6 +31,7 @@ internal static partial class NativeWindowSpecs
         ("a native window is filled before it is shown", WindowIsFilledBeforeItIsShownAsync),
         ("a native window says what a number is worth", WindowSaysWhatANumberIsWorthAsync),
         ("a native window keeps the reset of an old reading outside", WindowKeepsTheResetOfAnOldReadingAsync),
+        ("a native quick-look panel matches frontend token precision in English and keeps Chinese unchanged", WindowMatchesFrontendTokenPrecisionAsync),
     ];
 
     private static Task HostLoopsLeaveTheUiThreadAsync() => OnPrivateDesktop(root =>
@@ -186,6 +187,89 @@ internal static partial class NativeWindowSpecs
             var ended = now.AddMinutes(-1);
             var over = Draw(Of(true, today, ended)).Text;
             Expect(over.Contains("已重置|等新读数|", StringComparison.Ordinal) && !over.Contains($"|{At(ended)} 重置|", StringComparison.Ordinal), $"{name} names a reset that is past: {over}");
+        }
+    });
+
+    private static Task WindowMatchesFrontendTokenPrecisionAsync() => OnPrivateDesktop(root =>
+    {
+        var langProp = typeof(NativeStrings).GetProperty("Language", Any)!;
+        var prefField = typeof(NativeStrings).GetField("_preference", Any)!;
+        var priorLang = (string)langProp.GetValue(null)!;
+        var priorPref = (string?)prefField.GetValue(null);
+        var tokensMethod = typeof(NativeQuickLookPanel).GetMethod("Tokens", Any)!;
+        string Format(long value) => (string)tokensMethod.Invoke(null, [value])!;
+        var settings = new SettingsStore(Path.Combine(root, "settings.json"));
+        var now = DateTimeOffset.Now;
+        try
+        {
+            langProp.SetValue(null, "en");
+            prefField.SetValue(null, "en");
+            foreach (var (value, expected) in new (long, string)[]
+            {
+                (0, "0"),
+                (999, "999"),
+                (1_000, "1,000"),
+                (9_999, "9,999"),
+                (10_000, "10K"),
+                (11_500, "12K"),
+                (413_200, "413K"),
+                (999_499, "999K"),
+                (999_500, "1M"),
+                (999_995, "1M"),
+                (999_999, "1M"),
+                (1_000_000, "1M"),
+                (1_004_501, "1.01M"),
+                (1_005_000, "1.01M"),
+                (1_005_499, "1.01M"),
+                (1_015_001, "1.02M"),
+                (31_200_000, "31.2M"),
+                (31_240_000, "31.24M"),
+                (31_244_000, "31.24M"),
+                (31_245_000, "31.25M"),
+                (99_999_500, "100M"),
+                (100_500_000, "101M"),
+                (123_456_789, "123M"),
+                (999_499_999, "999M"),
+                (999_500_000, "1B"),
+                (999_999_999, "1B"),
+                (1_000_000_000, "1B"),
+                (1_234_567_890, "1.24B"),
+                (2_200_000_000, "2.2B"),
+                (-999, "-999"),
+                (-10_000, "-10K"),
+                (-11_500, "-12K"),
+                (-1_005_000, "-1.01M"),
+                (-31_240_000, "-31.24M"),
+                (-100_500_000, "-101M"),
+                (long.MaxValue, "9223372036.86B"),
+                (long.MinValue, "-9223372036.86B"),
+            })
+            {
+                var actual = Format(value);
+                Expect(actual == expected, $"English QuickLook Tokens({value}) expected {expected}, got {actual}.");
+            }
+            var enLook = new QuickLookSnapshot(now, now.AddDays(1), [], 31_240_000, "complete") { Quota = [] };
+            var enWin = new NativeCompactWindow(Sampler(root, () => enLook), settings, () => { });
+            enWin.ShowWithoutActivation();
+            var enText = Texts((DependencyObject)enWin.Content);
+            enWin.Close();
+            Expect(enText.Contains("|31.24M|", StringComparison.Ordinal), $"English QuickLook panel did not render 31.24M: {enText}");
+
+            langProp.SetValue(null, "zh");
+            prefField.SetValue(null, "zh");
+            Expect(Format(31_240_000) == "3,124.0 万", $"Chinese QuickLook Tokens(31240000) changed: {Format(31_240_000)}");
+            Expect(Format(29_291_000) == "2,929.1 万", $"Chinese QuickLook Tokens(29291000) changed: {Format(29_291_000)}");
+            Expect(Format(123_456_789) == "1.23 亿", $"Chinese QuickLook Tokens(123456789) changed: {Format(123_456_789)}");
+            var zhWin = new NativeCompactWindow(Sampler(root, () => enLook), settings, () => { });
+            zhWin.ShowWithoutActivation();
+            var zhText = Texts((DependencyObject)zhWin.Content);
+            zhWin.Close();
+            Expect(zhText.Contains("|3,124.0 万|", StringComparison.Ordinal), $"Chinese QuickLook panel did not render 3,124.0 万: {zhText}");
+        }
+        finally
+        {
+            langProp.SetValue(null, priorLang);
+            prefField.SetValue(null, priorPref);
         }
     });
 

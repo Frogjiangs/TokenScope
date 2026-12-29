@@ -100,9 +100,13 @@ export function claudeGaps(figures, slot, reasons = [], word = String) {
   const why = reasons.filter(code => !besideTheCards.has(code)).map(code => claudeGapWords[code] ?? word(code));
   if (!slot) return told(why);
   const lead = figures.get(claudeFigureId(slot, slot === "school" ? "five_hour" : "weekly_all"));
-  const own = figures.all().filter(row => row.id.startsWith(`claude.${slot}.7d.scoped`) && listedClaudeScope(slot, "weekly_scoped"));
+  const session = slot === "school" ? null : figures.get(claudeFigureId(slot, "five_hour"));
+  const ownPrefix = `claude.${slot}.7d.`;
+  const own = figures.all().filter(row => row.id.startsWith(ownPrefix)
+    && listedClaudeScope(slot, "weekly_" + row.id.slice(ownPrefix.length).split("-")[0]));
   return told([lead ? noReading(lead) : `缺 ${windowName(slot === "school" ? 300 : 10080)}读数`,
-    own.some(row => ["last", "conflict"].includes(row.state)) && "缺新的专用额度读数", ...why]);
+    session && ["last", "conflict", "reset"].includes(session.state) && noReading(session),
+    own.some(row => ["last", "conflict", "reset"].includes(row.state)) && "缺新的专用额度读数", ...why]);
 }
 
 // T3 may keep the pools of an account that has left. The cards show the one that was read last of each limit.

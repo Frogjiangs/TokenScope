@@ -4,7 +4,7 @@
 
 Windows 托盘小程序。Codex、Claude Code、Gemini 和 DeepSeek 还剩多少额度、几点重置、今天用了多少 Token，放在一处看。
 
-<!--dl--><a href="https://github.com/Frogjiangs/TokenScope/releases/download/v6.8.0-beta.7/TokenScope-win-x64.zip">下载 6.8.0-beta.7</a><!--/dl--> · [网页](https://frogjiangs.github.io/TokenScope/zh/)
+<!--dl--><a href="https://github.com/Frogjiangs/TokenScope/releases/download/v6.8.0-beta.8/TokenScope-win-x64.zip">下载 6.8.0-beta.8</a><!--/dl--> · [网页](https://frogjiangs.github.io/TokenScope/zh/)
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/zh-overview-dark.png"><img src="docs/assets/zh-overview-light.png" alt="TokenScope 总览页：四家的剩余额度、重置时间和用量"></picture>
 

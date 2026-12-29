@@ -391,3 +391,166 @@ test("a partial DeepSeek reading and a cold first request are not reported as he
   state="failed";assert.match(mark(),/失败/u);
   assert.match($("#provider-reading").getAttribute("aria-label"),/DeepSeek/u);
 });
+
+test("topbar source status turns orange immediately when pageFigures ticks a reading from current to last without redundant DOM writes", async () => {
+  const { claudeGaps, createQuotaFigures, googleGaps, partialWhy } = await import("../../src/TokenScope.App/wwwroot/quota-figures.js");
+  const start = Date.parse("2026-12-22T12:00:00Z");
+  const iso = m => new Date(start + m * 60000).toISOString();
+  let now = start, timer = null;
+  const figures = createQuotaFigures({
+    now: () => now,
+    setTimer: (fn, ms) => { timer = { fn, due: now + ms }; return timer; },
+    clearTimer: () => { timer = null; },
+  });
+  const subscribeSnippet = part("figures.subscribe(ids => {", "window.addEventListener(\"tokenscope:quota\"");
+
+  for (const brand of ["anthropic", "google"]) {
+    const writes = { title: 0, className: 0, aria: 0, text: 0, href: 0 };
+    const nodes = new Map();
+    const makeNode = () => {
+      const attrs = {};
+      let _title = "", _className = "", _text = "读取中", _href = "";
+      return {
+        hidden: false, dataset: {},
+        lastElementChild: {
+          get textContent() { return _text; },
+          set textContent(v) { writes.text++; _text = v; },
+        },
+        get textContent() { return _text; },
+        set textContent(v) { writes.text++; _text = v; },
+        get title() { return _title; },
+        set title(v) { writes.title++; _title = v; },
+        get className() { return _className; },
+        set className(v) { writes.className++; _className = v; },
+        get href() { return _href; },
+        set href(v) { writes.href++; _href = v; attrs.href = v; },
+        getAttribute(name) { return attrs[name]; },
+        setAttribute(name, value) { if (name === "aria-label") writes.aria++; attrs[name] = value; },
+      };
+    };
+    const $ = key => { if (!nodes.has(key)) nodes.set(key, makeNode()); return nodes.get(key); };
+    const header = { asOf: iso(0), refreshState: "ready", coverage: "complete", reasons: [] };
+    const pageFigures = { current: figures };
+    const ctx = {
+      $, activeGlanceView: brand, providerState: { provider: brand === "google" ? "t3" : "claude" },
+      formatClock: () => "12:00", pageFigures, claudeGaps, googleGaps, partialWhy,
+      t3Glance: { glanceReason: c => c }, Date,
+      glanceStore: {
+        header: route => route.includes(brand === "google" ? "antigravity" : "scheme-b") ? header : null,
+        outcome: () => ({ status: "accepted" }),
+      },
+      figures, lastReplies: { put() {} }, window: { dispatchEvent() {} }, Event,
+      renderForecast() {}, claudePoolsDrawn: null, renderClaudePools() {}, claudeForecast: null, t3Dashboard: null,
+    };
+    const sync = runInNewContext(
+      part("function syncSourceStatus(", "function controlsFor(") + "\n" + subscribeSnippet + "\nsyncSourceStatus",
+      ctx,
+    );
+    const initial = brand === "google"
+      ? [{ id: "google.gemini.7d", provider: "google", slot: "gemini", minutes: 10080, left: 66.8, readAt: iso(0), staleAt: iso(15), resetsAt: iso(120), hold: null }]
+      : [{ id: "claude.personal.7d", provider: "anthropic", slot: "personal", minutes: 10080, left: 61.4, readAt: iso(0), staleAt: iso(15), resetsAt: iso(120), hold: null }];
+    now = start;
+    figures.take(initial, brand + "/1");
+    sync();
+    assert.equal($("#provider-health").className, "status-pill healthy");
+    assert.equal($("#provider-health").lastElementChild.textContent, "快照已更新");
+
+    // A no-op re-sync must not rewrite DOM properties.
+    const snapshotWrites = { ...writes };
+    sync();
+    assert.deepEqual(writes, snapshotWrites, `${brand}: unchanged syncSourceStatus must not rewrite DOM`);
+
+    // Advance 15 minutes so figures.tick() ages current -> last without any new server packet.
+    now = start + 15 * 60000;
+    figures.tick();
+    assert.equal($("#provider-health").className, "status-pill degraded", `${brand}: topbar must turn orange on tick aging`);
+    assert.match($("#provider-health").lastElementChild.textContent, /缺新的 7 天额度读数/);
+    figures.dispose();
+  }
+});
+
+test("English topbar syncSourceStatus skips redundant title, aria-label, and text writes after translation settles", async () => {
+  const { claudeGaps, createQuotaFigures, googleGaps, partialWhy } = await import("../../src/TokenScope.App/wwwroot/quota-figures.js");
+  const start = Date.parse("2026-12-22T12:00:00Z");
+  const iso = m => new Date(start + m * 60000).toISOString();
+  const figures = createQuotaFigures({ now: () => start, setTimer: () => 1, clearTimer() {} });
+  const writes = { title: 0, className: 0, aria: 0, text: 0, href: 0 };
+  const originals = new WeakMap();
+  const attrOriginals = new WeakMap();
+  const translate = text => `[EN] ${text}`;
+  const makeNode = () => {
+    const attrs = {};
+    let _className = "", _text = "读取中", _childText = "读取中", _href = "";
+    const node = {
+      hidden: false, dataset: {},
+      get textContent() { return _text; },
+      set textContent(v) { writes.text++; _text = v; },
+      get title() { return attrs.title ?? ""; },
+      set title(v) { writes.title++; attrs.title = v; },
+      get className() { return _className; },
+      set className(v) { writes.className++; _className = v; },
+      get href() { return _href; },
+      set href(v) { writes.href++; _href = v; attrs.href = v; },
+      getAttribute(name) { return attrs[name] ?? null; },
+      setAttribute(name, value) { if (name === "aria-label") writes.aria++; attrs[name] = value; },
+    };
+    node.lastElementChild = {
+      get textContent() { return _childText; },
+      set textContent(v) { writes.text++; _childText = v; },
+    };
+    return node;
+  };
+  const nodes = new Map();
+  const $ = key => { if (!nodes.has(key)) nodes.set(key, makeNode()); return nodes.get(key); };
+  const flushEnglish = () => {
+    for (const node of nodes.values()) {
+      const link = node;
+      for (const attr of ["title", "aria-label"]) {
+        const cur = link.getAttribute(attr);
+        if (cur && !cur.startsWith("[EN] ")) {
+          const t = translate(cur);
+          let map = attrOriginals.get(link);
+          if (!map) attrOriginals.set(link, map = new Map());
+          map.set(attr, { orig: cur, lastTranslated: t });
+          if (attr === "title") link.title = t;
+          else link.setAttribute(attr, t);
+        }
+      }
+      for (const target of [node, node.lastElementChild]) {
+        const cur = target.textContent;
+        if (cur && !cur.startsWith("[EN] ")) {
+          const t = translate(cur);
+          originals.set(target, { orig: cur, lastTranslated: t });
+          target.textContent = t;
+        }
+      }
+    }
+  };
+  const i18n = {
+    sourceText(el) {
+      const rec = originals.get(el);
+      return rec && el.textContent === rec.lastTranslated ? rec.orig : el.textContent;
+    },
+    sourceAttr(el, attr) {
+      const cur = el?.getAttribute?.(attr);
+      const rec = attrOriginals.get(el)?.get(attr);
+      return rec && cur === rec.lastTranslated ? rec.orig : cur;
+    },
+  };
+  const header = { asOf: iso(0), refreshState: "ready", coverage: "complete", reasons: [] };
+  const sync = runInNewContext(part("function syncSourceStatus(", "function controlsFor(") + "\nsyncSourceStatus", {
+    $, activeGlanceView: "anthropic", providerState: { provider: "claude" }, formatClock: () => "12:00",
+    pageFigures: { current: figures }, claudeGaps, googleGaps, partialWhy, t3Glance: { glanceReason: c => c }, Date,
+    glanceStore: { header: route => route.includes("scheme-b") ? header : null, outcome: () => ({ status: "accepted" }) },
+    globalThis: { __tsI18n: i18n },
+  });
+  figures.take([{ id: "claude.personal.7d", provider: "anthropic", slot: "personal", minutes: 10080, left: 61.4, readAt: iso(0), staleAt: iso(15), resetsAt: iso(120), hold: null }], "anthropic/1");
+  sync();
+  flushEnglish();
+  assert.match($("#provider-reading").title, /^\[EN\] /);
+  assert.match($("#provider-reading").getAttribute("aria-label"), /^\[EN\] /);
+  const settled = { ...writes };
+  sync();
+  assert.deepEqual(writes, settled, "Unchanged English topbar sync must not rewrite title, aria-label, or text");
+  figures.dispose();
+});

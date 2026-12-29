@@ -309,6 +309,28 @@ public sealed partial class TelemetryRepository
                     .Select(equivalent => equivalent.Aggregate(EarlierObservation));
             }).ToArray();
 
+    // Only a candidate needs this check. The ordinary usage projection picks
+    // one variant of each response, which alone cannot establish completeness.
+    internal async Task<bool> HasCleanCodexLedgerAsync(DateTimeOffset since, CancellationToken token)
+    {
+        await using var db = await OpenForecastMeterDbAsync(token);
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = """
+            SELECT EXISTS (SELECT 1 FROM codex_response_ledger_sources)
+              AND NOT EXISTS (SELECT 1 FROM codex_response_ledger_sources
+                              WHERE records_invalid > 0 OR oversized_lines_skipped > 0 OR owner_metadata_mismatch <> 0)
+              AND NOT EXISTS (
+                SELECT 1 FROM codex_response_ledger r
+                WHERE r.observed_at >= $since AND r.ledger_epoch = $epoch AND EXISTS (
+                    SELECT 1 FROM codex_response_ledger v
+                    WHERE v.issuer = r.issuer AND v.response_id = r.response_id
+                      AND v.ledger_epoch = r.ledger_epoch AND v.content_fingerprint <> r.content_fingerprint))
+            """;
+        AddParameter(cmd, "$since", since.UtcDateTime.ToString("O", CultureInfo.InvariantCulture));
+        AddParameter(cmd, "$epoch", CodexResponseLedgerEpoch);
+        return Convert.ToInt64(await cmd.ExecuteScalarAsync(token)) == 1;
+    }
+
     private async Task<SqliteConnection> OpenForecastMeterDbAsync(CancellationToken token)
     {
         var builder = new SqliteConnectionStringBuilder(_connectionString)

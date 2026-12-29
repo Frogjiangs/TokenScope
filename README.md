@@ -4,7 +4,7 @@ English · [简体中文](README.zh-CN.md)
 
 A Windows tray app. It shows in one place what is left of your Codex, Claude Code and Gemini plans, when each one resets, and how many tokens you have used today, DeepSeek included.
 
-<!--dl--><a href="https://github.com/Frogjiangs/TokenScope/releases/download/v6.8.0-beta.7/TokenScope-win-x64.zip">Download 6.8.0-beta.7</a><!--/dl--> · [Web page](https://frogjiangs.github.io/TokenScope/)
+<!--dl--><a href="https://github.com/Frogjiangs/TokenScope/releases/download/v6.8.0-beta.8/TokenScope-win-x64.zip">Download 6.8.0-beta.8</a><!--/dl--> · [Web page](https://frogjiangs.github.io/TokenScope/)
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/en-overview-dark.png"><img src="docs/assets/en-overview-light.png" alt="The TokenScope overview: quota left, reset times and usage of four providers"></picture>
 

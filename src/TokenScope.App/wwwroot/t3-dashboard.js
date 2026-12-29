@@ -14,8 +14,20 @@ export const sameMarkup = (element, markup) =>
 
 export function formatTokens(value, reason = "未知") {
   if (!known(value)) return reason;
-  if (Math.abs(value) >= 1e8) return `${(value / 1e8).toFixed(2)} 亿`;
-  if (Math.abs(value) >= 1e4) {
+  const abs = Math.abs(value), sign = value < 0 ? "-" : "";
+  if (abs >= 1e8) {
+    if (Number.isSafeInteger(abs)) {
+      // Exact base-10 half-away-from-zero so binary64 drift never disagrees with NativeQuickLookPanel.Tokens.
+      const q = Math.floor(abs / 1e6), scaled = q + (abs - q * 1e6 >= 5e5 ? 1 : 0);
+      return `${sign}${Math.floor(scaled / 100)}.${String(scaled % 100).padStart(2, "0")} 亿`;
+    }
+    return `${(value / 1e8).toFixed(2)} 亿`;
+  }
+  if (abs >= 1e4) {
+    if (Number.isSafeInteger(abs)) {
+      const q = Math.floor(abs / 1e3), scaled = q + (abs - q * 1e3 >= 500 ? 1 : 0);
+      return `${sign}${counts.format(Math.floor(scaled / 10))}.${scaled % 10} 万`;
+    }
     // Group the integer part after rounding, including a carry to 10,000.0.
     const [whole,fraction] = (value / 1e4).toFixed(1).split(".");
     return `${counts.format(Number(whole))}.${fraction} 万`;

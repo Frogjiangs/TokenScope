@@ -123,6 +123,15 @@ export function previewCapacity(live, now = Date.now()) {
   return capacityPayloadProblem(preview) ? null : preview;
 }
 
+// Only the live packet can speak for ledger coverage. A saved conversion cannot.
+export function offLedgerNote(live, figure, now = Date.now()) {
+  if (live?.preview?.possibleOffLedger !== true || !verifiedAccount(live.lead) || live.lead.waiting ||
+      figure?.provider !== "openai" || figure.minutes !== 10080 || figure.state !== "current" || figure.hold ||
+      figure.left !== live.remainingPercent || Date.parse(figure.resetsAt) !== Date.parse(live.lead.resetsAt)) return "";
+  const win = meteredWindow(previewCapacity(live, now), false, now);
+  return win?.phase === "active" ? "这段时间的额度消耗高于本机记录，差额可能来自网页版 ChatGPT 或其他设备。" : "";
+}
+
 // A foreground flush can publish a recent percentage before the independent
 // collector has committed its account evidence. An event may be older than
 // the flush that published it. Keep the normal lifetime, not an arrival guess.

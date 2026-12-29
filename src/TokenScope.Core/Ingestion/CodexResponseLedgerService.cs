@@ -122,9 +122,21 @@ public sealed partial class CodexResponseLedgerService
     /// <summary>Monotonic millisecond clock for the full-sweep interval; injectable for specs.</summary>
     internal Func<long> MonotonicMilliseconds { get; set; } = static () => Environment.TickCount64;
 
+    // A notification can already have been consumed while the loop waits for
+    // the write burst to finish. Keep it pending until the next sweep starts.
+    private volatile bool _notified;
+    internal bool CaughtUp(DateTimeOffset now)
+    {
+        lock (_statusGate)
+            return !_notified && _state == "watching" && _filesSeen > 0 && _filesPending == _filesBlank
+                && _failedSources.Count == 0 && _compressedFilesUnread == 0 && _lastSweepCompletedAt is { } at
+                && at <= now && now - at <= PeriodicSweep * 2;
+    }
+
     /// <summary>Wakes the loop; cheap and safe to call from any thread.</summary>
     public void NotifySourcesChanged()
     {
+        _notified = true;
         if (_signal.CurrentCount == 0)
         {
             try
@@ -911,6 +923,7 @@ public sealed partial class CodexResponseLedgerService
         lock (_statusGate)
         {
             _state = state;
+            if (state == "scanning") _notified = false;
         }
     }
 }

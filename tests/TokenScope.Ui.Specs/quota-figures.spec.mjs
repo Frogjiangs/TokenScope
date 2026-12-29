@@ -277,3 +277,37 @@ test("a pool of T3 that has another name by now is no gap, an old reading of a G
   assert.deepEqual(gaps([row(300, 0, "current")], partialWhy("partial", [])), ["部分读数"]);
   assert.deepEqual([partialWhy("complete", []), partialWhy("partial", ["unavailable"])], [[], ["unavailable"]]);
 });
+
+test("claudeGaps flags all listed dedicated pools and reset/aged/conflicted personal 5h, while personal 5h none stays silent", async () => {
+  const { claudeGaps } = await import("../../src/TokenScope.App/wwwroot/quota-figures.js");
+  const row = (id, state, minutes = id.endsWith(".5h") ? 300 : 10080) =>
+    ({ id, provider: "anthropic", slot: id.split(".")[1], minutes, state });
+  const gaps = (slot, rows, reasons = []) =>
+    claudeGaps({ all: () => rows, get: id => rows.find(item => item.id === id) ?? null }, slot, reasons);
+  const weekLive = row("claude.personal.7d", "current");
+
+  // Legacy weekly_opus / weekly_sonnet and modern weekly_scoped in last / conflict / reset must all report a gap.
+  for (const id of ["claude.personal.7d.opus", "claude.personal.7d.sonnet", "claude.personal.7d.scoped-fable-5"]) {
+    for (const state of ["last", "conflict", "reset"]) {
+      assert.deepEqual(gaps("personal", [weekLive, row(id, state)]), ["缺新的专用额度读数"], `${id} ${state}`);
+    }
+    assert.deepEqual(gaps("personal", [weekLive, row(id, "current")]), [], `${id} current`);
+    assert.deepEqual(gaps("personal", [weekLive, row(id, "off")]), [], `${id} off`);
+  }
+
+  // Personal 5h in last / conflict / reset reports a gap; absent / none / off / current stay silent.
+  for (const state of ["last", "conflict", "reset"]) {
+    assert.deepEqual(gaps("personal", [weekLive, row("claude.personal.5h", state)]), ["缺新的 5 小时额度读数"], `personal 5h ${state}`);
+  }
+  for (const state of ["none", "off", "current", "idle"]) {
+    assert.deepEqual(gaps("personal", [weekLive, row("claude.personal.5h", state)]), [], `personal 5h ${state}`);
+  }
+
+  // Lead pool reset reports a gap for both personal and school.
+  assert.deepEqual(gaps("personal", [row("claude.personal.7d", "reset")]), ["缺新的 7 天额度读数"]);
+  assert.deepEqual(gaps("school", [row("claude.school.5h", "reset")]), ["缺新的 5 小时额度读数"]);
+
+  // Unlisted pools (cowork, oauth_apps, and school weekly pools) never produce warnings.
+  assert.deepEqual(gaps("personal", [weekLive, row("claude.personal.7d.cowork", "last"), row("claude.personal.7d.oauth_apps", "reset")]), []);
+  assert.deepEqual(gaps("school", [row("claude.school.5h", "current"), row("claude.school.7d", "reset"), row("claude.school.7d.opus", "last")]), []);
+});

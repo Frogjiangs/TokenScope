@@ -124,6 +124,86 @@ internal static class OverviewProjectionSpecs
         return Task.CompletedTask;
     }
 
+    public static Task DeepSeekSlicesAsync()
+    {
+        var projection = new OverviewProjection();
+        var midnight = new DateTimeOffset(2026, 11, 1, 4, 0, 0, TimeSpan.Zero);
+        var claude = new OverviewLedger([], [], true)
+        {
+            DeepSeek = [new(midnight.AddDays(-100), "a", "m", 5, 0, 3), new(midnight, "a", "m", 2, 1, 1),
+                new(midnight.AddTicks(-1), "a", "m", 8, 6, 0), new(midnight.AddDays(-1), "b", "m", null, 7, 6)]
+        };
+        OverviewTurn binding = new("anthropic", "claudeAgent", "a", "t", "id", midnight, "other", 3, true);
+        OverviewTurn fallback = new("deepseek", "opencode", "c", "t", "k", midnight.AddHours(-2), "deepseek-test", 2, true)
+            { OpenCode = true };
+        var source = new OverviewT3([binding, fallback], true)
+        {
+            OpenCode = new([new(midnight.AddDays(-3), "c", "deepseek-test", 2, 4, 8)], [], true)
+        };
+        void Compare(DateTimeOffset at, string zone)
+        {
+            var query = new OverviewQuery("bootstrap", TimeZoneInfo.FindSystemTimeZoneById(zone));
+            OverviewQuota none = new([], []);
+            Same(ReferenceOverviewProjector.Build(query, at, OverviewLedger.Missing, claude, source, none),
+                projection.Build(query, at, OverviewLedger.Missing, claude, source, none), $"{zone} at {at:O}");
+        }
+        foreach (var ticks in new long[] { -1, 0, 1, TimeSpan.TicksPerHour * 3, -1 })
+            foreach (var zone in Zones) Compare(midnight.AddTicks(ticks), zone);
+        var saved = (claude, source);
+        source = source with { Turns = [binding with { Provider = "other", Instance = "claudeAgent_ollama_1" }, fallback] };
+        Compare(midnight.AddHours(4), "UTC");
+        source = source with { Turns = [binding, binding with { Conflict = true }, fallback] };
+        Compare(midnight.AddHours(4), "UTC");
+        source = source with { OpenCode = source.OpenCode with { Covered = ["c"] } };
+        Compare(midnight.AddHours(4), "UTC");
+        claude = claude with { DeepSeek = [.. claude.DeepSeek, new(midnight.AddDays(-100), "a", "m", OverviewUsageProjector.MaxSafe, 0, 1)] };
+        Compare(midnight.AddHours(4), "UTC");
+        (claude, source) = saved;
+        Compare(midnight.AddHours(4), "UTC");
+        var random = new Random(591);
+        for (var i = 0; i < 80; i++)
+        {
+            var at = midnight.AddMinutes(random.Next(-5000, 5000));
+            switch (i % 5)
+            {
+                case 0:
+                    claude = claude with { DeepSeek = [.. claude.DeepSeek, new(at.AddDays(-i), "a", "m", i, 1, 3)] };
+                    break;
+                case 1:
+                    source = source with { OpenCode = source.OpenCode with { Rows = [new(at.AddHours(-1), "c", "x", i, null, 2)] } };
+                    break;
+                case 2:
+                    source = source with { Turns = [binding, fallback with { Known = i, Conflict = random.Next(2) == 0 }] };
+                    break;
+                case 3:
+                    claude = claude with { DeepSeek = [.. claude.DeepSeek.Skip(1)] };
+                    break;
+            }
+            Compare(at, Zones[random.Next(Zones.Length)]);
+        }
+        return Task.CompletedTask;
+    }
+
+    public static Task DeepSeekCostAsync()
+    {
+        var projection = new OverviewProjection();
+        var query = new OverviewQuery("bootstrap", TimeZoneInfo.Utc);
+        var ledger = new OverviewLedger([], [], true)
+        {
+            DeepSeek = Enumerable.Range(0, 20_000).Select(i =>
+                new DeepSeekReading(Start.AddMinutes(-10 * i), "a", "m", i, 3, 8)).ToArray()
+        };
+        void Read(int i) => projection.Build(query, Start.AddSeconds(i), OverviewLedger.Missing, ledger,
+            new([new("openai", "codex", "s", "t", "k", Start, "codex", i, true)], true), new([], []));
+        Read(1);
+        Read(2);
+        var start = GC.GetAllocatedBytesForCurrentThread();
+        Read(3);
+        var bytes = GC.GetAllocatedBytesForCurrentThread() - start;
+        Expect(bytes < 400_000, $"An unrelated turn allocated {bytes:N0} bytes with 20,000 DeepSeek readings.");
+        return Task.CompletedTask;
+    }
+
     private static void Same(OverviewViews expected, OverviewViews actual, string where)
     {
         var a = JsonSerializer.Serialize(expected);

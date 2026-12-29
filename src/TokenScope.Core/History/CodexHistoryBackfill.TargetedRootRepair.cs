@@ -484,11 +484,18 @@ public sealed partial class CodexHistoryBackfill
                 // commit checks still walk the entire path without a memo.
                 if (checkedDirectories?.Contains(root) != true)
                 {
-                    var directory = new DirectoryInfo(root);
-                    if (directory.Exists)
+                    if (SourceFileStat.TryPlainAttributes(root, out var attributes))
                     {
-                        if ((directory.Attributes & FileAttributes.ReparsePoint) != 0) return true;
-                        checkedDirectories?.Add(root);
+                        if ((attributes & FileAttributes.Directory) != 0) checkedDirectories?.Add(root);
+                    }
+                    else
+                    {
+                        var directory = new DirectoryInfo(root);
+                        if (directory.Exists)
+                        {
+                            if ((directory.Attributes & FileAttributes.ReparsePoint) != 0) return true;
+                            checkedDirectories?.Add(root);
+                        }
                     }
                 }
 
@@ -503,9 +510,11 @@ public sealed partial class CodexHistoryBackfill
                     if (ancestor && checkedDirectories?.Contains(current) == true) continue;
                     // Both modes stop at a missing or unobservable component.
                     // A traversable child can still exist under a restricted parent.
-                    if (!File.Exists(current) && !Directory.Exists(current)) break;
-
-                    var attributes = File.GetAttributes(current);
+                    if (!SourceFileStat.TryPlainAttributes(current, out var attributes))
+                    {
+                        if (!File.Exists(current) && !Directory.Exists(current)) break;
+                        attributes = File.GetAttributes(current);
+                    }
                     if ((attributes & FileAttributes.ReparsePoint) != 0) return true;
                     if (ancestor && (attributes & FileAttributes.Directory) != 0)
                         checkedDirectories?.Add(current);
